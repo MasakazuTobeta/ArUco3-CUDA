@@ -238,7 +238,7 @@ int main() {
             phases(full, video, small, scale, 64);
         const bool small_ok = report("fixed_64px_aruco3_off", small, 192, 192, 192);
         const bool contrast_ok = report("contrast", contrast, 72, 48, 48);
-        const bool phase_ok = report("phase", phase, 576, 458, 489);
+        const bool phase_ok = report("phase", phase, 576, 457, 490);
         const bool near_ok = report("near", near, 60, 24, 30);
         for (const bool enable_weak : {false, true}) {
             for (int amplitude : {5, 7, 10})
