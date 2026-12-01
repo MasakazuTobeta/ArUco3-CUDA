@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_video_detector.hpp"
 
+#include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -69,7 +70,39 @@ bool changed_regions(const cv::Mat& current, const cv::Mat& previous, const cv::
     };
     for (int y = 0; y < current.rows; y += kSamplesPerTile) {
         const int y_end = std::min(y + kSamplesPerTile, current.rows);
-        for (int x = 0; x < current.cols; x += kSamplesPerTile) {
+        const auto add_tile = [&](int x, int x_end) {
+            const cv::Point first(cell_begin(x, frame.width, current.cols),
+                                  cell_begin(y, frame.height, current.rows));
+            const cv::Point last(cell_begin(x_end, frame.width, current.cols),
+                                 cell_begin(y_end, frame.height, current.rows));
+            return add_region(regions, expand(cv::Rect(first, last), options.padding_px_, frame),
+                              options, area_limit);
+        };
+        int x = 0;
+#if CV_SIMD128
+        // One vector covers four adjacent tiles. The four mask bits for each tile
+        // preserve the scalar insertion order, including early region-budget exits.
+        constexpr int kVectorSamples = 16;
+        const auto threshold =
+                cv::v_setall_u8(static_cast<std::uint8_t>(options.change_threshold_));
+        for (; x <= current.cols - kVectorSamples; x += kVectorSamples) {
+            auto maximum = cv::v_setzero_u8();
+            for (int sy = y; sy < y_end; ++sy) {
+                const auto now = cv::v_load(current.ptr<std::uint8_t>(sy) + x);
+                const auto prior = cv::v_load(previous.ptr<std::uint8_t>(sy) + x);
+                maximum = cv::v_max(maximum, cv::v_absdiff(now, prior));
+            }
+            const auto changed = cv::v_ge(maximum, threshold);
+            if (!cv::v_check_any(changed))
+                continue;
+            const int mask = cv::v_signmask(changed);
+            for (int lane = 0; lane < kVectorSamples; lane += kSamplesPerTile) {
+                if (((mask >> lane) & 0xf) != 0 && !add_tile(x + lane, x + lane + kSamplesPerTile))
+                    return false;
+            }
+        }
+#endif
+        for (; x < current.cols; x += kSamplesPerTile) {
             const int x_end = std::min(x + kSamplesPerTile, current.cols);
             bool changed = false;
             for (int sy = y; sy < y_end && !changed; ++sy) {
@@ -83,14 +116,7 @@ bool changed_regions(const cv::Mat& current, const cv::Mat& previous, const cv::
                     }
                 }
             }
-            if (!changed)
-                continue;
-            const cv::Point first(cell_begin(x, frame.width, current.cols),
-                                  cell_begin(y, frame.height, current.rows));
-            const cv::Point last(cell_begin(x_end, frame.width, current.cols),
-                                 cell_begin(y_end, frame.height, current.rows));
-            if (!add_region(regions, expand(cv::Rect(first, last), options.padding_px_, frame),
-                            options, area_limit))
+            if (changed && !add_tile(x, x_end))
                 return false;
         }
     }

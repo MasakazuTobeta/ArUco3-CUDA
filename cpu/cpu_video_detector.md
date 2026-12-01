@@ -43,7 +43,9 @@ measured against full-image detection and the rendered marker labels.
 
 ### Measurement
 
-The six-host measurement used a standalone Release build with OpenCV
+The [change-tile scan comparison](../docs/measurements/2026-12-02-aruco-video-tile-scan/README.md) records the subsequent SIMD optimization and paired measurements on the same six hosts.
+
+The original six-host measurement used a standalone Release build with OpenCV
 4.14.0 and `-O3 -DNDEBUG`. Each run used one OpenCV thread and one pinned
 logical CPU. These hosts retained their existing frequency policies and
 services. Jetson power mode reported MAXN on both boards. The Orin query

@@ -83,23 +83,25 @@ One-core median detector-call latency (p50, ms) for a moving marker over
 fixed texture. All routes process the same 24 rendered frames with ArUco3
 enabled. “Single image” uses the project's full-frame detector. “No history”
 resets the video detector before every frame. Ordered mode retains history
-within the sequence. OpenCV 4.14.0 uses matching ArUco3 settings.
+within the sequence. Single-image and ordered timings come from the latest
+six-host run. OpenCV and no-history timings come from the preceding run
+with the same inputs and settings.
 
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DGX Spark | 2.317 | 1.440 | 1.452 | 0.307 | 4.144 | 2.332 | 2.470 | 0.765 |
-| Jetson AGX Orin | 5.107 | 3.459 | 3.564 | 0.839 | 10.631 | 6.051 | 6.466 | 2.475 |
-| Jetson AGX Thor | 3.894 | 2.421 | 2.453 | 0.542 | 8.123 | 4.095 | 4.252 | 1.424 |
-| Xeon w7-3565X | 2.663 | 1.988 | 2.035 | 0.419 | 5.342 | 3.107 | 3.316 | 1.122 |
-| Core i9-12900KS | 2.273 | 1.818 | 1.847 | 0.385 | 4.399 | 2.839 | 2.938 | 1.023 |
-| Core Ultra 7 265 | 2.159 | 1.737 | 1.772 | 0.355 | 4.185 | 2.700 | 2.803 | 0.937 |
+| DGX Spark | 2.317 | 1.426 | 1.452 | 0.294 | 4.144 | 2.309 | 2.470 | 0.690 |
+| Jetson AGX Orin | 5.107 | 3.411 | 3.564 | 0.825 | 10.631 | 5.967 | 6.466 | 2.321 |
+| Jetson AGX Thor | 3.894 | 2.389 | 2.453 | 0.525 | 8.123 | 4.054 | 4.252 | 1.319 |
+| Xeon w7-3565X | 2.663 | 1.978 | 2.035 | 0.408 | 5.342 | 3.085 | 3.316 | 1.033 |
+| Core i9-12900KS | 2.273 | 1.790 | 1.847 | 0.371 | 4.399 | 2.814 | 2.938 | 0.925 |
+| Core Ultra 7 265 | 2.159 | 1.745 | 1.772 | 0.348 | 4.185 | 2.698 | 2.803 | 0.875 |
 
 Across the three textured sequences, the video detector delivered
-1.89–3.71× full-frame FPS. All four
+1.95–3.77× full-frame FPS. All four
 sequences had zero missed tags, extra detections, or first-appearance delays.
 Full searches can raise tail latency. Small tags can also change detection
 status when region and full-frame search use different scales.
-[FPS, tail latency, detection quality and conditions](cpu/cpu_video_detector.md#measurement)
+[Paired FPS, tail latency and detection quality](docs/measurements/2026-12-02-aruco-video-tile-scan/README.md) · [OpenCV and no-history conditions](cpu/cpu_video_detector.md#opencv-and-no-history-baselines)
 
 ### AprilTag
 

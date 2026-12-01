@@ -5,6 +5,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -107,6 +108,77 @@ TEST_F(CpuVideoDetectorTest, DetectsNewAndExistingMarkersFromCurrentPixels) {
         draw_marker(frame, 63, {892, 543});
         compare_frame("losing one of two instances forces full search", true, 1U);
         compare_frame("unchanged remaining instance uses regional search again", false, 1U);
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, SingleSampleChangeAtThresholdProposesOneRegion) {
+    // A four-pixel tile samples every pixel. Odd dimensions leave a partial tile
+    // on each axis, and a borrowed ROI gives the input a non-contiguous stride.
+    cv::Mat parent(139, 271, CV_8UC1, cv::Scalar(173));
+    cv::Mat frame = parent(cv::Rect(5, 3, 259, 131));
+    for (const int threshold : {1, 16, 128, 255}) {
+        SCOPED_TRACE(threshold);
+        CpuVideoOptions options;
+        options.tile_side_px_ = 4;
+        options.change_threshold_ = threshold;
+        CpuVideoDetector video;
+        ASSERT_EQ(video.initialize(kDictionaryName, DetectorConfig{}, nullptr, options),
+                  Status::kOk);
+        const auto check_frame = [&](bool full, std::size_t regions) {
+            CpuVideoResult result;
+            ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+            EXPECT_EQ(result.full_frame_, full);
+            EXPECT_EQ(result.roi_count_, regions);
+            EXPECT_TRUE(result.detections_.ids_.empty());
+        };
+        for (const cv::Point location : {cv::Point(32, 48), cv::Point(47, 51), cv::Point(258, 49),
+                                         cv::Point(46, 130), cv::Point(258, 130)}) {
+            SCOPED_TRACE(location);
+            video.reset();
+            frame.setTo(0);
+            check_frame(true, 0U);
+            auto& sample = frame.at<std::uint8_t>(location);
+            sample = static_cast<std::uint8_t>(threshold - 1);
+            check_frame(false, 0U);
+            sample = 0;
+            check_frame(false, 0U);
+            sample = static_cast<std::uint8_t>(threshold);
+            check_frame(false, 1U);
+            check_frame(false, 0U);
+            sample = 0;
+            check_frame(false, 1U);
+        }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, AppliesRegionBudgetInTileScanOrder) {
+    CpuVideoOptions options;
+    options.max_rois_ = 1;
+    options.tile_side_px_ = 8;
+    options.padding_px_ = 10;
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize(kDictionaryName, DetectorConfig{}, nullptr, options), Status::kOk);
+    cv::Mat frame(168, 224, CV_8UC1, cv::Scalar(200));
+    CpuVideoResult result;
+    for (const bool bridge_first : {false, true}) {
+        SCOPED_TRACE(bridge_first);
+        video.reset();
+        frame.setTo(200);
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        ASSERT_TRUE(result.full_frame_);
+
+        // The same two tile rows either exceed the budget at the second isolated
+        // tile or stay connected throughout, depending on which row is seen first.
+        const int ends_y = bridge_first ? 64 : 56;
+        const int bridge_y = bridge_first ? 56 : 64;
+        frame.at<std::uint8_t>(ends_y, 48) = 216;
+        frame.at<std::uint8_t>(ends_y, 144) = 216;
+        for (int x = 48; x <= 144; x += options.tile_side_px_)
+            frame.at<std::uint8_t>(bridge_y, x) = 216;
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, !bridge_first);
+        EXPECT_EQ(result.roi_count_, bridge_first ? 1U : 0U);
+        EXPECT_TRUE(result.detections_.ids_.empty());
     }
 }
 
