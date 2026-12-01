@@ -47,6 +47,10 @@ add_executable(aruco3cuda_cpu_video_tracking_trial video_tracking_trial.cpp)
 target_link_libraries(aruco3cuda_cpu_video_tracking_trial
   PRIVATE aruco3cuda::cpu aruco3cuda::util aruco3cuda::warnings aruco3cuda::coverage)
 
+add_executable(aruco3cuda_cpu_video_entry_audit ../tools/cpu_quality/video_entry_audit.cpp)
+target_link_libraries(aruco3cuda_cpu_video_entry_audit
+  PRIVATE aruco3cuda::cpu aruco3cuda::warnings aruco3cuda::coverage)
+
 # Architecture tuning is explicit and never changes floating-point semantics.
 option(ARUCO3CPU_NATIVE "Tune the experimental CPU library for the build host" OFF)
 set(aruco3cpu_native_flag "")
