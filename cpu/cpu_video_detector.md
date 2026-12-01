@@ -37,8 +37,8 @@ patch, and support from two nearby changed tiles in a five-by-five tile window.
 For a mostly unchanged background the detector also checks small local changes.
 It samples up to 64 points across the frame. If at most 1/16 differ, local
 pairs and a neighborhood changing predominantly in one direction can support
-a proposal even when the marker is too small to cover three tiles. The quiet support checks clipping so a global exposure shift can pass
-without a proposal. A low-dynamic-range weak proposal that the regional
+a proposal even when the marker is too small to cover three tiles. The quiet
+support checks clipping so a global exposure shift can pass without a proposal. A low-dynamic-range weak proposal that the regional
 results do not cover can request full-frame confirmation. Set
 `weak_change_threshold_` to zero to disable weak proposals.
 
