@@ -21,6 +21,15 @@ then reverses the appended result range to reproduce `RETR_LIST` discovery order
 Point coordinates, cyclic starting point, approximation epsilon, convexity and
 minimum corner-distance tests retain the previous implementation's arithmetic.
 
+For full point paths, the filtered detector can reuse the packed transition
+scanner first used for AprilTag. It samples adjacent binary pixels across four
+rows to estimate run density. The default crossover is a transition in 1/16
+of sampled pairs. A zero `packed_contour_transition_fraction_` disables this
+selection. When the minimum eligible perimeter exceeds four, the packed route
+also applies the tracer's exact visited marks to single-pixel holes and skips
+their four-step outlines. A 64-pixel group preserves ascending transition order
+on little-endian Arm64 and SSE2. The row guard closes a run at the right edge.
+
 Independent threshold windows can still run in parallel. This helper deliberately
 does not use the upstream contour finder's internal stripe scheduler: tracing
 from a stripe can write visited flags below that stripe, overlapping another

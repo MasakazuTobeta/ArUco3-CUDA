@@ -606,6 +606,12 @@ TEST_F(CpuDetectorTest, validates_numerical_cpu_options) {
     CpuDetector detector;
     std::string message;
     CpuOptions options;
+    for (double fraction : {-0.01, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
+        options.packed_contour_transition_fraction_ = fraction;
+        EXPECT_EQ(detector.initialize("DICT_ARUCO_MIP_36h12", DetectorConfig{}, &message, options),
+                  Status::kInvalidConfig);
+    }
+    options.packed_contour_transition_fraction_ = 0.0;
     options.threshold_parallel_min_pixels_ = -1;
     EXPECT_EQ(detector.initialize("DICT_ARUCO_MIP_36h12", DetectorConfig{}, &message, options),
               Status::kInvalidConfig);

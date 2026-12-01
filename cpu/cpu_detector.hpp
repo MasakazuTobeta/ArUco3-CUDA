@@ -56,6 +56,8 @@ struct CpuOptions {
     bool search_frame_edges_ = false;
     /// Total original-image area considered by supplemental edge searches in one frame.
     std::size_t frame_edge_max_pixels_ = 720000U;
+    /// Sampled adjacent-pixel transition fraction for packed contour scans. Zero disables them.
+    double packed_contour_transition_fraction_ = 1.0 / 16.0;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.
