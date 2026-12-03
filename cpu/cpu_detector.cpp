@@ -399,6 +399,12 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
         message(out_message, "component edge support band must be finite and within 0..64 pixels");
         return Status::kInvalidConfig;
     }
+    if (!std::isfinite(options.packed_contour_transition_fraction_) ||
+        options.packed_contour_transition_fraction_ < 0.0 ||
+        options.packed_contour_transition_fraction_ > 1.0) {
+        message(out_message, "packed contour transition fraction must be within [0,1]");
+        return Status::kInvalidConfig;
+    }
     if (options.threshold_parallel_min_pixels_ < 0) {
         message(out_message, "threshold_parallel_min_pixels must be nonnegative");
         return Status::kInvalidConfig;
@@ -1101,9 +1107,10 @@ Status CpuDetector::Impl::detect_pass(const cv::Mat& image, CpuResult* out,
                                                              window_candidates[w],
                                                              window_contours[w]);
                             } else if (this->options_.filtered_contours_) {
-                                this->contour_workspaces_[w].append(this->binary_[w], this->config_,
-                                                                    window_candidates[w],
-                                                                    window_contours[w]);
+                                this->contour_workspaces_[w].append(
+                                        this->binary_[w], this->config_, window_candidates[w],
+                                        window_contours[w],
+                                        this->options_.packed_contour_transition_fraction_);
                             } else {
                                 find_quad_candidates(this->binary_[w], this->config_,
                                                      window_candidates[w], window_contours[w]);
@@ -1131,8 +1138,9 @@ Status CpuDetector::Impl::detect_pass(const cv::Mat& image, CpuResult* out,
                 } else if (this->options_.simple_contours_) {
                     find_compact_quad_candidates(filtered, this->config_, candidates, contours);
                 } else if (this->options_.filtered_contours_) {
-                    this->contour_workspaces_[w].append(filtered, this->config_, candidates,
-                                                        contours);
+                    this->contour_workspaces_[w].append(
+                            filtered, this->config_, candidates, contours,
+                            this->options_.packed_contour_transition_fraction_);
                 } else {
                     find_quad_candidates(filtered, this->config_, candidates, contours);
                 }

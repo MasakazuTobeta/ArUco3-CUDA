@@ -31,19 +31,39 @@ refresh interval is 30 frames, tiles target 32 px, the sample change cutoff
 is 16 gray levels, padding is 40 px, and the crop budget is 16 regions or
 35% of the frame. The benchmark can choose a shorter refresh interval.
 
-If the crop results contain fewer instances of any previously detected ID,
-the wrapper reruns detection on the full frame and uses that result. A tag
-leaving the frame can trigger this check once. The next frame uses the newly
-observed IDs and corners, so the departed tag is removed from history.
+A second change cutoff defaults to 8 gray levels. Below the single-sample
+cutoff, a tile needs a four-sample line or square moving together, a quiet
+patch, and support from two nearby changed tiles in a five-by-five tile window.
+For a mostly unchanged background the detector also checks small local changes.
+It samples up to 64 points across the frame. If at most 1/16 differ, local
+pairs and a neighborhood changing predominantly in one direction can support
+a proposal even when the marker is too small to cover three tiles. The quiet
+support checks clipping so a global exposure shift can pass without a proposal. A low-dynamic-range weak proposal that the regional
+results do not cover can request full-frame confirmation. Set
+`weak_change_threshold_` to zero to disable weak proposals.
 
-Changed pixels between sample locations or below the cutoff can escape local
-search until a periodic refresh. Crop dimensions affect ArUco3 search scaling
-and corner refinement. Detection counts and corner drift are therefore
-measured against full-image detection and the rendered marker labels.
+When fewer instances of a prior ID are decoded, the detector confirms the
+frame at full scale. It keeps additional current-frame regional detections
+at distinct locations. Full-frame geometry takes precedence when the two
+detections' centers lie within each other's quadrilateral. If a full search
+recovers a prior tag at the same location after a crop misses it, the next
+crop reduces positive padding by one pixel to shift the sampling grid.
+A scheduled or budget-triggered full search can also miss a small tag.
+The detector rechecks unmatched prior locations within the configured area
+and count limits. A recheck always decodes the new frame. In the diagnostics,
+`full_frame_` identifies calls with a full search and `roi_count_` counts
+regions only on regional-only calls.
+
+Changes between sparse samples or without sufficient local contrast can still
+escape search until refresh. Crop dimensions affect ArUco3 scaling and corner
+refinement. The [quality and timing study](../docs/measurements/2026-12-02-aruco-video-quality/README.md)
+compares the revised routes with full-image detection and rendered labels.
 
 ### Measurement
 
-The six-host measurement used a standalone Release build with OpenCV
+The [change-tile scan comparison](../docs/measurements/2026-12-02-aruco-video-tile-scan/README.md) records the subsequent SIMD optimization and paired measurements on the same six hosts.
+
+The original six-host measurement used a standalone Release build with OpenCV
 4.14.0 and `-O3 -DNDEBUG`. Each run used one OpenCV thread and one pinned
 logical CPU. These hosts retained their existing frequency policies and
 services. Jetson power mode reported MAXN on both boards. The Orin query
@@ -133,13 +153,13 @@ against full search was 3.542 px on the 4K cut. The full retry on missing
 prior IDs recovered a tag that the initial prototype missed after the cut.
 Full searches and retries remain visible in p95 and p99 on some sequences.
 
-A separate regression fixture places an entering tag below the sample
-change threshold. With a four-frame refresh interval, the tag is first
-detected three frames after entry. The zero delay in the timing fixtures
+In the original single-cutoff implementation, a regression fixture placed
+an entering tag below the sample change threshold. With a four-frame
+refresh interval the detector found it three frames after entry. The zero delay in the timing fixtures
 applies to those inputs. The regression suite also exercises strided input,
 invalid inputs, cut, resize, reset and marker disappearance.
 
-An independent 720p probe found a 64 px marker at the crop's ArUco3 scale.
+In the original implementation, an independent 720p probe found a 64 px marker at the crop's ArUco3 scale.
 The same pixels produced no detection during the next full refresh or the
 following unchanged regional frame. Keep minimum marker size and detection
 stability in the evaluation of any deployment configuration.

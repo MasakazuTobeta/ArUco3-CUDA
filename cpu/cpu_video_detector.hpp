@@ -18,6 +18,8 @@ struct CpuVideoOptions {
     int padding_px_ = 40;        ///< Context around changes and previously detected markers.
     std::size_t max_rois_ = 16;  ///< Jump to a full search above this many disjoint regions.
     double max_region_fraction_ = 0.35;  ///< Jump to a full search above this area fraction.
+    /// Minimum Gray8 difference for coherent weak proposals. Zero disables this search.
+    int weak_change_threshold_ = 8;
 };
 
 /// A frame's detections with search diagnostics.
@@ -32,8 +34,10 @@ struct CpuVideoResult {
 };
 
 /// Experimental CPU detector using history only to propose current-frame search regions.
-/// Ownership: owns both detectors, sparse image samples and the previous marker geometry.
-/// Synchronization: synchronous host operations. Serialize calls to each instance.
+/// Ownership applies to all public member functions. The instance owns both detectors,
+/// sparse image samples and previous marker geometry.
+/// Synchronization applies to all public member functions. Host calls are synchronous.
+/// Serialize calls to each instance.
 /// Example input: a fixed-size sequence of CV_8UC1 video frames.
 /// Example output: IDs and ordered corners in full-image coordinates.
 class CpuVideoDetector {
@@ -65,6 +69,8 @@ public:
     void reset() noexcept;
 
 private:
+    void recheck_prior_regions(const cv::Mat& image, CpuResult* full);
+
     CpuDetector full_;
     CpuDetector regional_;
     CpuVideoOptions options_;
@@ -73,7 +79,8 @@ private:
     cv::Mat current_samples_;
     std::vector<std::vector<cv::Point2f>> previous_corners_;
     std::vector<int> previous_ids_;
-    std::vector<int> current_ids_;
+    std::vector<int> previous_sorted_ids_;
+    std::vector<std::size_t> adjusted_tracks_;
     int frames_since_full_ = 0;
     bool initialized_ = false;
 };

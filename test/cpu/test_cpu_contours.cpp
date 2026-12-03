@@ -141,6 +141,33 @@ TEST_F(CpuContoursTest, isolated_pixels_keep_order_at_padded_scan_word_boundarie
     }
 }
 
+TEST_F(CpuContoursTest, packed_transitions_preserve_ordered_full_paths_above_four_pixels) {
+    aruco3cuda::cpu::detail::ContourScanner scanner;
+    cv::RNG random(20261202);
+    for (int width : {63, 64, 65, 127, 128, 129}) {
+        cv::Mat owner(42, width + 8, CV_8UC1, cv::Scalar(255));
+        cv::Mat image = owner(cv::Rect(3, 2, width, 37));
+        for (int sample = 1; sample < 32; ++sample) {
+            random.fill(image, cv::RNG::UNIFORM, 0, 32);
+            cv::threshold(image, image, sample, 255, cv::THRESH_BINARY);
+            Contours expected;
+            Contours actual;
+            // A closed full path repeats its first point. Single-pixel holes have
+            // four steps and are eligible for skipping only above that cutoff.
+            scanner.for_each<cv::CHAIN_APPROX_NONE>(image, true, [&](const auto& path) {
+                if (path.size() > 5U)
+                    expected.push_back(path);
+            });
+            scanner.for_each<cv::CHAIN_APPROX_NONE, true, true, 0>(image, true,
+                                                                   [&](const auto& path) {
+                                                                       if (path.size() > 5U)
+                                                                           actual.push_back(path);
+                                                                   });
+            ASSERT_EQ(actual, expected) << width << " " << sample;
+        }
+    }
+}
+
 TEST_F(CpuContoursTest, invalid_images_fail_before_scratch_access) {
     ContourWorkspace workspace;
     DetectorConfig config;

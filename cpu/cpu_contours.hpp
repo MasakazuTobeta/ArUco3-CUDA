@@ -24,6 +24,8 @@ public:
     /// @param config Validated detector configuration.
     /// @param candidates Receives four corners per accepted quadrilateral, appended.
     /// @param contours Receives the corresponding full point paths, appended.
+    /// @param packed_transition_fraction Minimum sampled occupancy transition fraction for packed
+    ///        scanning. Zero keeps byte scanning.
     /// @return No value. Invalid inputs or OpenCV failures throw cv::Exception.
     /// Ownership: caller owns outputs; scratch allocations are reused without previous-frame
     /// pixels. Synchronization: synchronous, with no internal worker dispatch. Example input: three
@@ -31,7 +33,8 @@ public:
     /// serial OpenCV finder.
     void append(const cv::Mat& binary, const DetectorConfig& config,
                 std::vector<std::vector<cv::Point2f>>& candidates,
-                std::vector<std::vector<cv::Point>>& contours);
+                std::vector<std::vector<cv::Point>>& contours,
+                double packed_transition_fraction = 1.0 / 16.0);
 
 private:
     void append_quad(std::vector<cv::Point>& trace, const DetectorConfig& config, int longest,

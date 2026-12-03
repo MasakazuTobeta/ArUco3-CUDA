@@ -13,6 +13,28 @@
 #include <utility>
 
 namespace aruco3cuda::cpu::detail {
+namespace {
+
+// Short runs benefit from visiting transitions in bit order; the byte scanner
+// skips long quiet stretches cheaply. Sample the current mask to choose between
+// equivalent scans without keeping any state from another frame.
+bool has_short_runs(const cv::Mat& binary, double fraction) {
+    if (fraction == 0.0 || binary.cols < 64)
+        return false;
+    int changes = 0;
+    int samples = 0;
+    for (int y = binary.rows / 8; y < binary.rows; y += std::max(1, binary.rows / 4)) {
+        const auto* row = binary.ptr<std::uint8_t>(y);
+        for (int x = 1; x < binary.cols; x += 11) {
+            changes += (row[x] != 0U) != (row[x - 1] != 0U);
+            ++samples;
+        }
+    }
+    return changes >= fraction * samples;
+}
+
+}  // namespace
+
 void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const DetectorConfig& config,
                                    int longest, std::size_t minimum, std::size_t maximum,
                                    std::vector<std::vector<cv::Point2f>>& candidates,
@@ -52,7 +74,8 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
 
 void ContourWorkspace::append(const cv::Mat& binary, const DetectorConfig& config,
                               std::vector<std::vector<cv::Point2f>>& candidates,
-                              std::vector<std::vector<cv::Point>>& contours) {
+                              std::vector<std::vector<cv::Point>>& contours,
+                              double packed_transition_fraction) {
     CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
               binary.cols <= 65536 && binary.rows <= 65536 &&
               binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
@@ -65,10 +88,13 @@ void ContourWorkspace::append(const cv::Mat& binary, const DetectorConfig& confi
     }
     const std::size_t start_candidates = candidates.size();
     const std::size_t start_contours = contours.size();
-    this->scanner_.for_each<cv::CHAIN_APPROX_NONE>(
-            binary, minimum > 1, [&](std::vector<cv::Point>& trace) {
-                this->append_quad(trace, config, longest, minimum, maximum, candidates, contours);
-            });
+    const auto accept = [&](std::vector<cv::Point>& trace) {
+        this->append_quad(trace, config, longest, minimum, maximum, candidates, contours);
+    };
+    if (minimum > 4U && has_short_runs(binary, packed_transition_fraction))
+        this->scanner_.for_each<cv::CHAIN_APPROX_NONE, true, true, 0>(binary, true, accept);
+    else
+        this->scanner_.for_each<cv::CHAIN_APPROX_NONE>(binary, minimum > 1U, accept);
     // The original finder returns reverse discovery order. Filter first and
     // reverse only this call's appended range to preserve both ordering and ownership.
     std::reverse(candidates.begin() + static_cast<std::ptrdiff_t>(start_candidates),

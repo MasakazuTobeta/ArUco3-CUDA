@@ -60,7 +60,7 @@ build/cpu/cpu/aruco3cuda_cpu_benchmark --input-dir build/cpu-scenes --generate \
 
 ### ArUco
 
-Steady detector-call latency in **milliseconds** on 16 industrial photographs
+November 19 steady detector-call latency in **milliseconds** on 16 industrial photographs
 with ArUco3 enabled. The table gives the median across images of their
 three-process median p50. All routes returned zero markers.
 
@@ -83,23 +83,24 @@ One-core median detector-call latency (p50, ms) for a moving marker over
 fixed texture. All routes process the same 24 rendered frames with ArUco3
 enabled. “Single image” uses the project's full-frame detector. “No history”
 resets the video detector before every frame. Ordered mode retains history
-within the sequence. OpenCV 4.14.0 uses matching ArUco3 settings.
+within the sequence. All four routes were remeasured in the December 2
+six-host run with OpenCV 4.14.0.
 
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DGX Spark | 2.317 | 1.440 | 1.452 | 0.307 | 4.144 | 2.332 | 2.470 | 0.765 |
-| Jetson AGX Orin | 5.107 | 3.459 | 3.564 | 0.839 | 10.631 | 6.051 | 6.466 | 2.475 |
-| Jetson AGX Thor | 3.894 | 2.421 | 2.453 | 0.542 | 8.123 | 4.095 | 4.252 | 1.424 |
-| Xeon w7-3565X | 2.663 | 1.988 | 2.035 | 0.419 | 5.342 | 3.107 | 3.316 | 1.122 |
-| Core i9-12900KS | 2.273 | 1.818 | 1.847 | 0.385 | 4.399 | 2.839 | 2.938 | 1.023 |
-| Core Ultra 7 265 | 2.159 | 1.737 | 1.772 | 0.355 | 4.185 | 2.700 | 2.803 | 0.937 |
+| DGX Spark | 2.338 | 1.314 | 1.322 | 0.285 | 4.220 | 2.134 | 2.302 | 0.695 |
+| Jetson AGX Orin | 5.108 | 3.140 | 3.236 | 0.788 | 10.599 | 5.578 | 5.964 | 2.283 |
+| Jetson AGX Thor | 3.916 | 2.182 | 2.220 | 0.499 | 7.901 | 3.755 | 3.921 | 1.319 |
+| Xeon w7-3565X | 2.654 | 1.900 | 1.925 | 0.406 | 5.363 | 2.967 | 3.129 | 1.035 |
+| Core i9-12900KS | 2.269 | 1.732 | 1.747 | 0.372 | 4.412 | 2.708 | 2.791 | 0.925 |
+| Core Ultra 7 265 | 2.165 | 1.677 | 1.693 | 0.346 | 4.218 | 2.603 | 2.696 | 0.869 |
 
-Across the three textured sequences, the video detector delivered
-1.89–3.71× full-frame FPS. All four
-sequences had zero missed tags, extra detections, or first-appearance delays.
-Full searches can raise tail latency. Small tags can also change detection
-status when region and full-frame search use different scales.
-[FPS, tail latency, detection quality and conditions](cpu/cpu_video_detector.md#measurement)
+Across the three textured sequences, ordered throughput was
+1.89–3.74× single-image throughput. All rendered tags in the four timing
+sequences were found on entry. In a separate low-contrast and small-marker audit,
+full and regional search sometimes resolved different marker sizes. A full
+search followed by a crop recheck can raise tail latency on camera cuts.
+[Paired FPS and tail latency](docs/measurements/2026-12-02-aruco-video-quality/README.md) · [Entry accuracy fixtures](tools/cpu_quality/video_entry_audit.md)
 
 ### AprilTag
 

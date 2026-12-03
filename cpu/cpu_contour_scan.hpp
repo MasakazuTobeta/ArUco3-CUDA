@@ -51,8 +51,10 @@ public:
         // The scanner never writes its zero border. Every frame replaces the complete center.
         cv::Mat center = this->padded_(cv::Rect(1, 1, binary.cols, binary.rows));
         cv::threshold(binary, center, 0.0, 255.0, cv::THRESH_BINARY);
-#if defined(__aarch64__) && defined(__AARCH64EL__)
-        if constexpr (packed_scan) {
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || CV_SSE2
+        // The existing compressed-path policy uses the Arm packer. Full paths
+        // can also use the x86 byte mask when the caller selects a packed scan.
+        if constexpr (packed_scan && (approximation == cv::CHAIN_APPROX_NONE || !CV_SSE2)) {
             if (binary.cols >= kMinimumPackedColumns) {
                 this->trace_packed_rows<approximation, skip_single_pixel_holes>(skip_isolated,
                                                                                 stride, accept);
@@ -199,12 +201,14 @@ private:
             }
         }
     }
-#if defined(__aarch64__) && defined(__AARCH64EL__)
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || CV_SSE2
     template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
               class Consumer>
     void trace_packed_rows(bool skip_isolated, std::ptrdiff_t stride, Consumer& accept) {
+#if !CV_SSE2
         const GrayComparisonBits pack;
         const auto state_bit = vdupq_n_u8(64);
+#endif
         const int width = this->padded_.cols;
         for (int row = 1; row < this->padded_.rows - 1; ++row) {
             auto* pixels = this->padded_.ptr<std::uint8_t>(row);
@@ -220,10 +224,19 @@ private:
             int x = 0;
             for (; x + 64 <= width; x += 64) {
                 const auto* current = pixels + x;
+#if CV_SSE2
+                const auto mask = [](const std::uint8_t* p) {
+                    return static_cast<std::uint64_t>(
+                            cv::v_signmask(cv::v_ne(cv::v_load(p), cv::v_setzero_u8())));
+                };
+                visit(x, mask(current) | (mask(current + 16) << 16U) | (mask(current + 32) << 32U) |
+                                 (mask(current + 48) << 48U));
+#else
                 visit(x, pack.pack(vtstq_u8(vld1q_u8(current), state_bit),
                                    vtstq_u8(vld1q_u8(current + 16), state_bit),
                                    vtstq_u8(vld1q_u8(current + 32), state_bit),
                                    vtstq_u8(vld1q_u8(current + 48), state_bit)));
+#endif
             }
             if (x < width) {
                 std::uint64_t occupancy = 0;

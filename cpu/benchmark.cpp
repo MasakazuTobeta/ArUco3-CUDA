@@ -377,6 +377,8 @@ void run(const Settings& settings) {
         environment.member_bool("parallel_decode", options.parallel_decode_);
         environment.member_bool("exact_dictionary_lookup", options.exact_dictionary_lookup_);
         environment.member_bool("filtered_contours", options.filtered_contours_);
+        environment.member_double("packed_contour_transition_fraction",
+                                  options.packed_contour_transition_fraction_, 9);
         environment.member_bool("sparse_pyramid", options.sparse_pyramid_);
         environment.member_bool("cached_refinement", options.cached_refinement_);
         environment.member_bool("spatial_grouping", options.spatial_grouping_);
