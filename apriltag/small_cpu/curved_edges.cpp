@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "curved_edges.hpp"
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
-#include "tag_decode.hpp"
+#include "tag_codebook.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,10 +21,13 @@ struct Curve {
     bool horizontal;
     float mid, inv_radius, height, existing_slope;
     std::array<double, 4> c{};
-    std::pair<double, double> value_and_slope(double x) const {
-        const double t = (x - mid) * inv_radius;
-        return {height + (existing_slope * (x - mid)) + ((c[3] * t + c[2]) * t + c[1]) * t + c[0],
-                existing_slope + ((3 * c[3] * t + 2 * c[2]) * t + c[1]) * inv_radius};
+    std::pair<double, double> value_and_slope(float coordinate) const {
+        const double x = static_cast<double>(coordinate);
+        const double t = (x - double(mid)) * double(inv_radius);
+        return {double(height) + (double(existing_slope) * (x - double(mid))) +
+                        ((c[3] * t + c[2]) * t + c[1]) * t + c[0],
+                double(existing_slope) +
+                        ((3 * c[3] * t + 2 * c[2]) * t + c[1]) * double(inv_radius)};
     }
 };
 
@@ -34,7 +37,7 @@ Point image_point(const Projection& p, float u, float v) {
 
 Point normal_displacement(const Curve& edge, Point flat) {
     const auto [value, slope] = edge.value_and_slope(edge.horizontal ? flat.x : flat.y);
-    const double delta = (value - (edge.horizontal ? flat.y : flat.x)) / (1 + slope * slope);
+    const double delta = (value - double(edge.horizontal ? flat.y : flat.x)) / (1 + slope * slope);
     return edge.horizontal ? Point(-slope * delta, delta) : Point(delta, -slope * delta);
 }
 
@@ -91,7 +94,7 @@ bool least_squares(const Samples& data, int n, const std::array<double, 4>* esti
                    std::array<double, 4>& solution) {
     double moments[7]{}, rhs[4]{}, sum_squared = 0;
     for (int i = 0; i < n; ++i) {
-        const double t = data[i].t, y = data[i].y;
+        const double t = double(data[i].t), y = double(data[i].y);
         double weight = 1;
         if (estimate) {
             const auto& c = *estimate;
@@ -160,11 +163,11 @@ bool interval_line(const Samples& data, int n, bool binary, std::array<double, 4
     slots[0][2] = {half, half};
     slots[0][3] = {-half, half};
     const auto first = data[0], last = data[n - 1];
-    const double span = last.t - first.t, rise = last.y - first.y;
+    const double span = double(last.t - first.t), rise = double(last.y - first.y);
     int selected = 0, count = 4;
     for (int i = 1; i + 1 < n; ++i) {
-        const double t = (data[i].t - first.t) / span;
-        const double delta = (data[i].y - first.y) - rise * t;
+        const double t = double(data[i].t - first.t) / span;
+        const double delta = double(data[i].y - first.y) - rise * t;
         if (std::abs(delta) < 1e-7)
             continue;
         if (std::abs(delta) > 2 * half)
@@ -206,11 +209,11 @@ bool interval_line(const Samples& data, int n, bool binary, std::array<double, 4
             return false;
         centroid *= 1 / (3 * area2);
         c[1] = (rise + centroid.y - centroid.x) / span;
-        c[0] = first.y + centroid.x - c[1] * first.t;
+        c[0] = double(first.y) + centroid.x - c[1] * double(first.t);
     } else {
         double sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (int i = 0; i < n; ++i) {
-            const double t = data[i].t, y = data[i].y;
+            const double t = double(data[i].t), y = double(data[i].y);
             sx += t;
             sy += y;
             sxx += t * t;
@@ -316,8 +319,8 @@ bool fit_edge(const cv::Mat& gray, const Quad& quad, int side, const std::array<
     int good = 0;
     for (int i = 0; i < n; ++i) {
         const auto& c = curve.c;
-        const float t = data[i].t;
-        good += std::abs((((c[3] * t + c[2]) * t + c[1]) * t + c[0]) - data[i].y) < .62;
+        const double t = double(data[i].t);
+        good += std::abs((((c[3] * t + c[2]) * t + c[1]) * t + c[0]) - double(data[i].y)) < .62;
     }
     return good * 4 >= 3 * n;
 }
@@ -329,7 +332,8 @@ bool intersect(const Curve& a, const Curve& b, Point start, float limit, Point& 
         const auto [yb, sb] = b.value_and_slope(b.horizontal ? q.x : q.y);
         const double ax = a.horizontal ? -sa : 1, ay = a.horizontal ? 1 : -sa,
                      bx = b.horizontal ? -sb : 1, by = b.horizontal ? 1 : -sb;
-        const double da = ya - (a.horizontal ? q.y : q.x), db = yb - (b.horizontal ? q.y : q.x);
+        const double da = ya - double(a.horizontal ? q.y : q.x),
+                     db = yb - double(b.horizontal ? q.y : q.x);
         const double det = ax * by - ay * bx;
         if (std::abs(det) < .2)
             return false;
@@ -581,4 +585,30 @@ bool fit_long_tag_edges(const cv::Mat& gray, const Quad& corners, Quad& fitted,
     fitted = trial;
     return true;
 }
+void refine_large_tags(const cv::Mat& gray, std::vector<Detection>& tags,
+                       const LargeTagRefinementConfig& config, bool straight_rails) {
+    if (!config.enabled_ || tags.empty() || tags.size() > config.maximum_tags_ ||
+        (!straight_rails && gray.total() < config.minimum_frame_pixels_))
+        return;
+
+    for (auto& tag : tags) {
+        const auto& corners = tag.corners_px_;
+        float shortest_px = std::numeric_limits<float>::infinity(), longest_px = 0;
+        for (int i = 0; i < 4; ++i) {
+            const float edge_px = length(corners[(i + 1) % 4] - corners[i]);
+            shortest_px = std::min(shortest_px, edge_px);
+            longest_px = std::max(longest_px, edge_px);
+        }
+        if (shortest_px < config.minimum_side_px_ ||
+            (!straight_rails && shortest_px < config.minimum_short_to_long_ratio_ * longest_px))
+            continue;
+        Quad refined;
+        if (!fit_long_tag_edges(gray, corners, refined, config, straight_rails))
+            continue;
+        if (verify_payload(gray, refined, tag.id_, config.minimum_ring_matches_,
+                           config.minimum_decode_contrast_, tag.corrected_bits_))
+            tag.corners_px_ = refined;
+    }
+}
+
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

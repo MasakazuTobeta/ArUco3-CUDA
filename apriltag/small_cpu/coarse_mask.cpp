@@ -452,13 +452,13 @@ void CoarseMask::threshold_tiles(const cv::Mat& gray, const CoarseConfig& config
                 const auto* ranges = this->neighboring_extrema_.ptr<cv::Vec2b>(j);
                 for (int i = first_col; i < last_col; ++i) {
                     const int low = ranges[i][0], high = 255 - ranges[i][1];
-                    const int left = i * tile, count = std::min(x1 - left, tile);
+                    const int left = i * tile, tile_width = std::min(x1 - left, tile);
                     // An active tile has high > low, making its midpoint
                     // at most 254. Use an exclusive cutoff one higher;
                     // zero rejects all samples on inactive tiles.
                     const int cutoff =
                             high - low >= config.tile_minimum_contrast_ ? (high + low) / 2 + 1 : 0;
-                    std::memset(this->threshold_row_.data() + left - x0, cutoff, count);
+                    std::memset(this->threshold_row_.data() + left - x0, cutoff, tile_width);
                 }
                 for (int y = j * tile; y < bottom; ++y) {
                     auto* row =

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "border_search.hpp"
 #include "aruco3cuda/dictionary.hpp"
+#include "component_candidates.hpp"
+#include "cpu_contour_scan.hpp"
 #include "cpu_grid_refine.hpp"
 #include "grid_alignment.hpp"
 #include "tag_decode.hpp"
@@ -148,7 +150,8 @@ void validate_border_config(const BorderConfig& config) {
         config.window_margin_px_ > 1024 || config.minimum_ring_support_ < 1 ||
         config.minimum_ring_support_ > 32 || config.minimum_known_cells_ < 24 ||
         config.minimum_known_cells_ > 36 || config.grid_refinement_passes_ < 0 ||
-        config.grid_refinement_passes_ > 4)
+        config.grid_refinement_passes_ > 4 ||
+        !(config.refinement_convergence_px_ >= 0.F && config.refinement_convergence_px_ <= 4.F))
         throw std::invalid_argument("Invalid AprilTag border candidate parameters");
 }
 
@@ -156,7 +159,32 @@ class BorderSearch::Impl {
 public:
     explicit Impl(const BorderConfig& config, int correction_limit)
         : config_(config), correction_limit_(correction_limit) {}
-    void align_visible_tags(const cv::Mat& gray, std::vector<Result>& results, float margin_ratio) {
+    bool verify_complete_payload(const cv::Mat& gray, const Result& tag, float margin_cells) const {
+        Projection map;
+        const auto& q = tag.corners_px_;
+        if (!project(q, map))
+            return false;
+        float shortest = length(q[1] - q[0]);
+        for (int i = 1; i < 4; ++i)
+            shortest = std::min(shortest, length(q[(i + 1) % 4] - q[i]));
+        const float margin = margin_cells * shortest / 8;
+        for (float u : {1.5F / 8, 6.5F / 8})
+            for (float v : {1.5F / 8, 6.5F / 8}) {
+                const float z = 1 + map.z_x * u + map.z_y * v;
+                if (z < 1e-5F)
+                    return false;
+                const auto point = (map.initial + u * map.x + v * map.y) / z;
+                if (std::min({point.x, point.y, gray.cols - 1 - point.x, gray.rows - 1 - point.y}) <
+                    margin)
+                    return false;
+            }
+        auto strict = config_;
+        strict.minimum_known_cells_ = 36;
+        const auto read = decode_(gray, q, strict, 0);
+        return read.index == 4 * tag.id_ && read.errors == 0;
+    }
+    void align_visible_tags(const cv::Mat& gray, std::vector<Result>& results, float margin_ratio,
+                            float maximum_clipped_side_ratio) {
         for (auto& tag : results) {
             const auto close = [&](Point pt) {
                 return pt.x < 8 || pt.y < 8 || pt.x >= gray.cols - 8 || pt.y >= gray.rows - 8;
@@ -169,6 +197,9 @@ public:
                 }
             };
             Quad fit;
+            if (maximum_clipped_side_ratio > 0 &&
+                propose_affine_clipped_grid(gray, tag, fit, maximum_clipped_side_ratio))
+                adopt(fit);
             if (std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(), close) &&
                 propose_visible_grid(gray, tag, fit))
                 adopt(fit);
@@ -185,6 +216,26 @@ public:
             if (refine_quad(gray, fit, false))
                 adopt(fit);
         }
+    }
+    void append_window(const cv::Mat& gray, int side, cv::Rect bounds,
+                       std::vector<Result>& results) {
+        CV_Assert(side >= 0 && side < 4);
+        bounds &= cv::Rect({}, gray.size());
+        const int depth =
+                std::min(config_.maximum_strip_depth_px_, (side % 2 ? gray.cols : gray.rows) / 3);
+        if (depth < 24 || bounds.empty())
+            return;
+        int first = side % 2 ? bounds.y : bounds.x, end = side % 2 ? bounds.br().y : bounds.br().x;
+        if (side >= 2) {
+            const int extent = side % 2 ? gray.rows : gray.cols;
+            const int original_first = first;
+            first = extent - end;
+            end = extent - original_first;
+        }
+        if (std::int64_t(depth) * (end - first) > config_.maximum_window_pixels_per_side_)
+            return;
+        int candidates = config_.maximum_candidates_per_side_;
+        scan_window(gray, side, depth, first, end, candidates, results);
     }
     void append(const cv::Mat& gray, std::vector<Result>& results) {
         for (int side = 0; side < 4; ++side) {
@@ -296,10 +347,38 @@ private:
     }
     void propose(const cv::Mat& img, const cv::Mat& local, int side, int& candidates,
                  std::vector<Result>& results) {
-        cv::threshold(local, this->binary_, this->config_.luma_threshold_, 255,
-                      cv::THRESH_BINARY_INV);
-        cv::findContours(this->binary_, this->contours_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
-        for (const auto& v : this->contours_) {
+        std::size_t count = 0;
+        const auto mask = [&] {
+            cv::threshold(local, this->binary_, this->config_.luma_threshold_, 255,
+                          cv::THRESH_BINARY_INV);
+        };
+        if (this->config_.packed_contours_) {
+            // Tiny holes and isolated pixels cannot meet the minimum quad area.
+            const auto retain = [&](const auto& path) {
+                if (path.size() < 4)
+                    return;
+                if (count == this->contours_.size())
+                    this->contours_.emplace_back();
+                this->contours_[count++] = path;
+            };
+            if (ComponentCandidates::pack_trace_samples(local, this->config_.luma_threshold_, 1,
+                                                        this->packed_)) {
+                this->scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(
+                        local.size(), this->packed_, retain);
+            } else {
+                mask();
+                this->scanner_.for_each<cv::CHAIN_APPROX_SIMPLE, true, true, 1>(this->binary_, true,
+                                                                                retain);
+            }
+        } else {
+            mask();
+            cv::findContours(this->binary_, this->contours_, cv::RETR_LIST,
+                             cv::CHAIN_APPROX_SIMPLE);
+            count = this->contours_.size();
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            // The packed scanner visits contours in reverse RETR_LIST order.
+            const auto& v = this->contours_[this->config_.packed_contours_ ? count - 1 - i : i];
             if (v.size() < 4)
                 continue;
             const auto rect = cv::boundingRect(v);
@@ -318,7 +397,7 @@ private:
             cv::convexHull(v, this->hull_, false);
             const auto peri = cv::arcLength(this->hull_, true);
             for (float epsilon : {.016F, .028F}) {
-                cv::approxPolyDP(this->hull_, this->polygon_, epsilon * peri, true);
+                cv::approxPolyDP(this->hull_, this->polygon_, double(epsilon) * peri, true);
                 if (this->consider(img, side, rect, results))
                     break;
             }
@@ -416,7 +495,15 @@ private:
                     if (check.index != code.index || check.errors > code.errors)
                         break;
                     code = check;
+                    const float limit = config_.refinement_convergence_px_;
+                    bool converged = limit > 0 && trial + 1 < config_.grid_refinement_passes_;
+                    for (int j = 0; converged && j < 4; ++j) {
+                        const Point movement = improved[j] - q[j];
+                        converged = movement.dot(movement) <= limit * limit;
+                    }
                     q = improved;
+                    if (converged)
+                        break;
                 }
             }
             Quad oriented;
@@ -435,6 +522,8 @@ private:
     const BorderConfig config_;
     const int correction_limit_;
     std::vector<Window> windows_;
+    std::vector<std::uint64_t> packed_;
+    cpu::detail::ContourScanner scanner_;
     cv::Mat rotated_, binary_;
     std::vector<std::vector<cv::Point>> contours_;
     std::vector<cv::Point> hull_, polygon_;
@@ -444,12 +533,20 @@ private:
 BorderSearch::BorderSearch(const BorderConfig& config, int correction_limit)
     : impl_(std::make_unique<Impl>(config, correction_limit)) {}
 BorderSearch::~BorderSearch() = default;
+void BorderSearch::append_window(const cv::Mat& gray, int side, cv::Rect bounds,
+                                 std::vector<Detection>& results) {
+    impl_->append_window(gray, side, bounds, results);
+}
 void BorderSearch::append(const cv::Mat& gray, std::vector<Detection>& results) {
     this->impl_->append(gray, results);
 }
+bool BorderSearch::verify_complete_payload(const cv::Mat& gray, const Detection& tag,
+                                           float margin_cells) const {
+    return impl_->verify_complete_payload(gray, tag, margin_cells);
+}
 void BorderSearch::align_visible(const cv::Mat& gray, std::vector<Detection>& results,
-                                 float margin_ratio) {
-    this->impl_->align_visible_tags(gray, results, margin_ratio);
+                                 float margin_ratio, float maximum_clipped_side_ratio) {
+    this->impl_->align_visible_tags(gray, results, margin_ratio, maximum_clipped_side_ratio);
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

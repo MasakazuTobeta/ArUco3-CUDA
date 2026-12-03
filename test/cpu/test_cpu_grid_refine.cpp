@@ -28,6 +28,13 @@ TEST(DecodedGrid, fits_projected_cells_using_only_visible_pitched_pixels) {
     const std::vector<cv::Point2f> truth{
             {-2.5F, 7.5F}, {77.5F, 7.5F}, {77.5F, 87.5F}, {-2.5F, 87.5F}};
     std::vector<cv::Point2f> fitted{{-.5F, 7.5F}, {77.5F, 8.0F}, {77.5F, 87.5F}, {-.5F, 87.5F}};
+    auto dense = fitted, dense_packed = fitted;
+    ASSERT_TRUE(aruco3cuda::cpu::detail::fit_dense_decoded_grid(img, cells, 6, dense));
+    ASSERT_TRUE(
+            aruco3cuda::cpu::detail::fit_dense_decoded_grid(img.clone(), cells, 6, dense_packed));
+    EXPECT_EQ(dense, dense_packed);
+    for (std::size_t i = 0; i < 4; ++i)
+        EXPECT_LT(cv::norm(dense[i] - truth[i]), 1.4);
     auto packed = fitted;
     ASSERT_TRUE(fit_decoded_grid(img, cells, 6, fitted));
     ASSERT_TRUE(fit_decoded_grid(img.clone(), cells, 6, packed));
@@ -39,6 +46,8 @@ TEST(DecodedGrid, fits_projected_cells_using_only_visible_pitched_pixels) {
     EXPECT_FALSE(fit_decoded_grid(img, cells, 6, fitted));
     EXPECT_EQ(fitted, saved);
     EXPECT_FALSE(fit_decoded_grid(img, cells, 1, fitted));
+    EXPECT_FALSE(aruco3cuda::cpu::detail::fit_dense_decoded_grid(img, cells, 6, dense));
+    EXPECT_EQ(dense, dense_packed);
 }
 
 TEST(DecodedGrid, detector_preserves_id_and_order_in_all_quarter_turns) {

@@ -21,7 +21,30 @@ rectangles around changed tiles and the prior detections. It pads and merges
 overlapping rectangles, then applies the current CPU detector to the original
 pixels within each rectangle. Corner offsets restore full-image coordinates.
 History supplies search positions. All published detections come from decoding
-the current frame.
+the current frame. Both detectors use the dictionary and optimization settings in
+`CpuVideoOptions::detector_options_`. A positive `small_region_max_pixels_`
+enables enlarged crop reads for small markers. `small_region_retry_scale_`
+controls contrast-normalized retries. A positive `detector_options_.local_component_min_transitions_`
+enables component proposals in tiles with local contrast on both axes. The
+optional `boundary_guide_side_px_` enables a reduced guide for clipped tag36h11
+prints on bright frames. [Video options](cpu_video_detector.hpp)
+
+#### Adaptive tag36h11 detector
+
+`CpuTag36h11VideoDetector` selects stride-two or stride-three proposals when
+they fit its configured search-plane budget (262,144 samples by default).
+Larger images use regional search and a boundary guide. All published tag
+IDs, orientations and corners come from the current frame. One detector instance
+serves one ordered stream. [Configuration and API](cpu_tag36h11_video.hpp)
+
+| Scene | Acquisition |
+| --- | --- |
+| Small or faint prints | Exposure and native-tile searches propose source-resolution reads. Compact and printed-board searches verify neighboring markers. [Compact arrays](../docs/measurements/2026-12-02-compact-apriltag-arrays/README.md) · [Printed boards](../docs/measurements/2026-12-02-printed-board-apriltag/README.md) |
+| Fixed or translating camera | Change against a stationary or registered background proposes regions. Uncertain registration, scene cuts or an excessive search area request ordinary acquisition. [Stationary field](cpu_stationary_field_search.md) |
+| Photographic backgrounds | Local dark components and distant-print proposals supplement ordinary results after native verification. [Distant prints](cpu_distant_print_search.md) |
+| Alternating camera views | Enable `returning_views_` to verify prints in regions nominated by a previously seen view. Shape and generation must match the stored reference. Inconclusive reads fall back to ordinary acquisition. [Admission](cpu_returning_view_guard.md) · [Verification and limits](cpu_returning_view_search.md) |
+
+### General video wrapper
 
 First frames, resets and size changes request full-frame search. A periodic
 refresh also requests it. Large or fragmented proposals, including abrupt

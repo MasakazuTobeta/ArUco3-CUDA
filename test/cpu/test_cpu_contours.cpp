@@ -168,6 +168,31 @@ TEST_F(CpuContoursTest, packed_transitions_preserve_ordered_full_paths_above_fou
     }
 }
 
+TEST_F(CpuContoursTest, packed_candidates_keep_exact_paths_across_reused_dense_masks) {
+    ContourWorkspace workspace;
+    cv::RNG rng(374025080U);
+    DetectorConfig config;
+    config.use_aruco3_detection_ = true;
+    config.min_side_length_canonical_img_px_ = 8;
+    for (int width : {63, 64, 65, 79, 80, 81, 127, 128, 129, 641, 1025}) {
+        cv::Mat owner(178, width + 27, CV_8UC1, cv::Scalar(190));
+        auto mask = owner(cv::Rect(5, 3, width, 169));
+        for (const int threshold : {19, 51, 82}) {
+            rng.fill(mask, cv::RNG::UNIFORM, 0, 100);
+            cv::threshold(mask, mask, threshold, 255, cv::THRESH_BINARY);
+            cv::rectangle(mask, {2, 2}, {width - 3, 166}, cv::Scalar(255), 2);
+            cv::rectangle(mask, {9, 9}, {width - 10, 155}, cv::Scalar(0), 2);
+            cv::line(mask, {3, 165}, {width - 4, 4}, cv::Scalar(255), 1);
+            SCOPED_TRACE(width);
+            SCOPED_TRACE(threshold);
+            Quads candidates;
+            Contours contours;
+            expect_same_candidates(workspace, mask, config, &candidates, &contours);
+            ASSERT_FALSE(::testing::Test::HasFailure());
+        }
+    }
+}
+
 TEST_F(CpuContoursTest, invalid_images_fail_before_scratch_access) {
     ContourWorkspace workspace;
     DetectorConfig config;

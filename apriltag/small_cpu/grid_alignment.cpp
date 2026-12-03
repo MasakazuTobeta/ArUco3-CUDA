@@ -4,6 +4,7 @@
 #include "diffuse_edge_profile.hpp"
 
 #include "cpu_grid_refine.hpp"
+#include "tag_codebook.hpp"
 #include "tag_decode.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -11,7 +12,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
+#include <immintrin.h>
+#define ARUCO3_FAINT_STRIP_AVX2 1
+#endif
+
+#if defined(__aarch64__) && defined(__AARCH64EL__) && defined(__linux__) && \
+        !defined(__FAST_MATH__) && __has_include(<arm_sve.h>)
+#include <arm_sve.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#define ARUCO3_FAINT_STRIP_SVE 1
+#endif
 
 namespace aruco3cuda::generated {
 extern const DictionaryTable kDictApriltag36h11Table;
@@ -107,25 +122,70 @@ int observe(const cv::Mat& gray, const Grid& cells, const Projection& p, Point c
     return count;
 }
 
+Parameters edge_jacobian(const EdgeOffset& edge) {
+    const auto p = edge.position;
+    const auto n = edge.normal;
+    const double projection = static_cast<double>(n.dot(p));
+    return {double(n.x * p.x),
+            double(n.x * p.y),
+            double(n.x),
+            double(n.y * p.x),
+            double(n.y * p.y),
+            double(n.y),
+            -static_cast<double>(p.x) * projection,
+            -static_cast<double>(p.y) * projection};
+}
+
+#if defined(ARUCO3_FAINT_STRIP_AVX2) && defined(__AVX512F__)
+// Each vector holds an entire row of the eight-parameter normal matrix.
+// Updating every row together keeps the unweighted first pass in registers.
+void accumulate_first_pass(const Offsets& offsets, int count, cv::Matx<double, 8, 8>& matrix,
+                           Parameters& rhs) {
+    __m512d rows[8];
+    for (auto& row : rows)
+        row = _mm512_setzero_pd();
+    auto projected = _mm512_setzero_pd();
+    for (int i = 0; i < count; ++i) {
+        const auto& edge = offsets[i];
+        const auto jacobian = edge_jacobian(edge);
+        const auto values = _mm512_loadu_pd(jacobian.val);
+        const auto weighted =
+                _mm512_mul_pd(_mm512_set1_pd(static_cast<double>(edge.weight)), values);
+        projected = _mm512_fmadd_pd(weighted, _mm512_set1_pd(static_cast<double>(edge.offset)),
+                                    projected);
+#pragma GCC unroll 8
+        for (int k = 0; k < 8; ++k) {
+            const double coefficient = static_cast<double>(edge.weight) * jacobian[k];
+            rows[k] = _mm512_fmadd_pd(_mm512_set1_pd(coefficient), values, rows[k]);
+        }
+    }
+    for (int k = 0; k < 8; ++k)
+        _mm512_storeu_pd(matrix.val + 8 * k, rows[k]);
+    _mm512_storeu_pd(rhs.val, projected);
+}
+#endif
+
 bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int passes) {
     // Reweight once to limit the influence of gradients belonging to a neighboring edge.
     for (int pass = 0; pass < passes; ++pass) {
         auto system = cv::Matx<double, 8, 8>::zeros();
         auto rhs = Parameters::all(0);
-        for (int i = 0; i < count; ++i) {
-            const auto& m = offsets[i];
-            const Point p = m.position, n = m.normal;
-            const double projection = n.dot(p);
-            const Parameters jacobian(n.x * p.x, n.x * p.y, n.x, n.y * p.x, n.y * p.y, n.y,
-                                      -p.x * projection, -p.y * projection);
-            const double error = std::abs(m.offset - jacobian.dot(solution));
-            const double weight = m.weight / (pass ? std::max(1.0, error / 0.65) : 1.0);
-            for (int j = 0; j < 8; ++j) {
-                rhs[j] += weight * jacobian[j] * m.offset;
-                for (int k = j; k < 8; ++k)
-                    system(j, k) += weight * jacobian[j] * jacobian[k];
+#if defined(ARUCO3_FAINT_STRIP_AVX2) && defined(__AVX512F__)
+        if (pass == 0) {
+            accumulate_first_pass(offsets, count, system, rhs);
+        } else
+#endif
+            for (int i = 0; i < count; ++i) {
+                const auto& m = offsets[i];
+                const Parameters jacobian = edge_jacobian(m);
+                const double error = std::abs(double(m.offset) - jacobian.dot(solution));
+                const double weight = double(m.weight) / (pass ? std::max(1.0, error / 0.65) : 1.0);
+                for (int j = 0; j < 8; ++j) {
+                    rhs[j] += weight * jacobian[j] * double(m.offset);
+                    for (int k = j; k < 8; ++k)
+                        system(j, k) += weight * jacobian[j] * jacobian[k];
+                }
             }
-        }
         for (int j = 0; j < 8; ++j)
             for (int k = 0; k < j; ++k)
                 system(j, k) = system(k, j);
@@ -138,7 +198,7 @@ bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int 
 bool apply_solution(Quad& quad, Point center, float side, const Parameters& solution, float limit) {
     auto trial = quad;
     for (Point& corner : trial) {
-        const Point p = (corner - center) * (1 / side);
+        const cv::Point2d p = (corner - center) * (1 / side);
         const double scale = solution[6] * p.x + solution[7] * p.y;
         const Point move(solution[0] * p.x + solution[1] * p.y + solution[2] - p.x * scale,
                          solution[3] * p.x + solution[4] * p.y + solution[5] - p.y * scale);
@@ -271,10 +331,370 @@ bool measure_faint_crossing(const std::uint8_t* at, std::ptrdiff_t stride, float
     return true;
 }
 
+#if defined(ARUCO3_FAINT_STRIP_SVE) || defined(ARUCO3_FAINT_STRIP_AVX2)
+constexpr int kStripBatchSize = 4;
+
+bool strip_math_contracts() {
+    // A fused operation retains the exact residual when the two factors'
+    // product rounds to one. Test both expressions used by the strip below.
+    const volatile float a = 1.F + 0x1p-23F;
+    const volatile float b = 1.F - 0x1p-23F;
+    const volatile float one = 1.F;
+    return one - a * b == 0x1p-46F && a * b + (-one) == -0x1p-46F;
+}
+
+#endif
+
+#ifdef ARUCO3_FAINT_STRIP_SVE
+template <int offset>
+__attribute__((target("arch=armv8.2-a+sve"))) inline svuint32_t gather_strip_step(
+        const cv::Mat& gray, svbool_t active, svuint32_t indices, std::uint32_t stride) {
+    return svld1ub_gather_u32offset_u32(active, gray.data + offset * stride, indices);
+}
+
+__attribute__((target("arch=armv8.2-a+sve"))) inline svfloat32_t strip_mean(svbool_t active,
+                                                                            svuint32_t a,
+                                                                            svuint32_t b,
+                                                                            svuint32_t c) {
+    return svdiv_n_f32_x(active,
+                         svcvt_f32_u32_x(active, svadd_u32_x(active, svadd_u32_x(active, a, b), c)),
+                         3.F);
+}
+
+// Bounds are resolved per lane, including the wider plateau of a blurred edge.
+// The fixed four-lane group keeps the source accumulation order on every SVE width.
+__attribute__((target("arch=armv8.2-a+sve"))) void measure_faint_strip_batches(
+        const cv::Mat& gray, Point start, float slope, float normal_minor, int contrast_limit,
+        bool horizontal, int position, int direction, int length, int& samples, float& sum_position,
+        float& sum_displacement, StripCounts& counts) {
+    const auto stride = static_cast<std::uint32_t>(gray.step[0]);
+    const auto major = horizontal ? 1u : stride, minor = horizontal ? stride : 1u;
+    const int minor_extent = horizontal ? gray.rows : gray.cols;
+    for (int block = 0; block < length;
+         block += kStripBatchSize, position += kStripBatchSize * direction) {
+        const auto all = svwhilelt_b32(0, std::min(kStripBatchSize, length - block));
+        const auto pos = svindex_s32(position, direction);
+        const auto x = svcvt_f32_s32_x(all, pos);
+        const auto expected =
+                svmla_n_f32_x(all, svdup_n_f32(start.y), svsub_n_f32_x(all, x, start.x), slope);
+        const auto middle = svcvt_s32_f32_x(all, svrinti_f32_x(all, expected));
+        const auto visible = svcmplt_n_s32(svcmpge_n_s32(all, middle, 4), middle, minor_extent - 4);
+        if (!svptest_any(all, visible))
+            continue;
+        const auto indices =
+                svmla_n_u32_x(visible, svmul_n_u32_x(visible, svreinterpret_u32_s32(pos), major),
+                              svreinterpret_u32_s32(middle), minor);
+        const auto inner_start = svsub_n_u32_x(visible, indices, 4 * minor);
+        const auto edge_m4 = gather_strip_step<0>(gray, visible, inner_start, minor);
+        const auto edge_m3 = gather_strip_step<1>(gray, visible, inner_start, minor);
+        const auto edge_m2 = gather_strip_step<2>(gray, visible, inner_start, minor);
+        const auto edge_m1 = gather_strip_step<3>(gray, visible, inner_start, minor);
+        const auto edge_0 = gather_strip_step<4>(gray, visible, inner_start, minor);
+        const auto edge_p1 = gather_strip_step<5>(gray, visible, inner_start, minor);
+        const auto edge_p2 = gather_strip_step<6>(gray, visible, inner_start, minor);
+        const auto edge_p3 = gather_strip_step<7>(gray, visible, inner_start, minor);
+        const auto edge_p4 = gather_strip_step<8>(gray, visible, inner_start, minor);
+        auto before = strip_mean(visible, edge_m4, edge_m3, edge_m2);
+        auto after = strip_mean(visible, edge_p2, edge_p3, edge_p4);
+        auto total = svadd_u32_x(visible, svadd_u32_x(visible, edge_m1, edge_0), edge_p1);
+        auto roughness = svadd_u32_x(visible, svabd_u32_x(visible, edge_m4, edge_m2),
+                                     svabd_u32_x(visible, edge_p2, edge_p4));
+        const auto wide =
+                svcmplt_n_s32(svcmpge_n_s32(visible, middle, 6), middle, minor_extent - 6);
+        const auto broad = svcmplt_f32(
+                wide, svcvt_f32_u32_x(wide, svabd_u32_x(wide, edge_p1, edge_m1)),
+                svmul_n_f32_x(wide, svabs_f32_x(wide, svsub_f32_x(wide, before, after)), .8F));
+        if (svptest_any(all, broad)) {
+            const auto outer_start = svsub_n_u32_x(broad, indices, 6 * minor);
+            const auto edge_m6 = gather_strip_step<0>(gray, broad, outer_start, minor);
+            const auto edge_m5 = gather_strip_step<1>(gray, broad, outer_start, minor);
+            const auto edge_p5 = gather_strip_step<11>(gray, broad, outer_start, minor);
+            const auto edge_p6 = gather_strip_step<12>(gray, broad, outer_start, minor);
+            before = svsel_f32(broad, strip_mean(broad, edge_m6, edge_m5, edge_m4), before);
+            after = svsel_f32(broad, strip_mean(broad, edge_p4, edge_p5, edge_p6), after);
+            total = svadd_u32_m(broad, total, svadd_u32_x(broad, edge_m2, edge_p2));
+            roughness = svsel_u32(broad,
+                                  svadd_u32_x(broad, svabd_u32_x(broad, edge_m6, edge_m4),
+                                              svabd_u32_x(broad, edge_p4, edge_p6)),
+                                  roughness);
+        }
+        const auto contrast = svsub_f32_x(visible, before, after);
+        const auto good = svcmpge_n_f32(visible, svmul_n_f32_x(visible, contrast, -normal_minor),
+                                        .55F * contrast_limit);
+        const auto width = svsel_f32(broad, svdup_n_f32(5.F), svdup_n_f32(3.F));
+        const auto numerator = svmls_f32_x(good, svcvt_f32_u32_x(good, total), width, after);
+        const auto fractional = svsub_f32_x(good, svdiv_f32_x(good, numerator, contrast),
+                                            svmul_n_f32_x(good, width, .5F));
+        const auto correction = svadd_f32_x(
+                good, svsub_f32_x(good, svcvt_f32_s32_x(good, middle), expected), fractional);
+        const auto accepted = svcmple_n_f32(good, svabs_f32_x(good, correction), .65F);
+        const auto quiet = svcmple_f32(
+                accepted, svcvt_f32_u32_x(accepted, roughness),
+                svmax_n_f32_x(accepted,
+                              svmul_n_f32_x(accepted, svabs_f32_x(accepted, contrast), .05F), 3.F));
+        counts.quiet += svcntp_b32(all, quiet);
+        const auto n = svcntp_b32(all, accepted);
+        counts.accepted += n;
+        samples += n;
+        if (n) {
+            // Positions are integers below 65,536. Fewer than 23 terms keep every sum exact.
+            sum_position += static_cast<float>(svaddv_s32(accepted, pos));
+            // FADDA adds active lanes to the accumulator in ascending order.
+            sum_displacement = svadda_f32(accepted, sum_displacement, correction);
+        }
+    }
+}
+#endif
+
+#if defined(ARUCO3_FAINT_STRIP_AVX2) && defined(__AVX512BW__)
+// Process current-frame strip profiles in one masked batch, including shorter strips.
+int measure_x86_strips(const cv::Mat& gray, Point start, float slope, float normal_minor,
+                       int minimum_contrast, bool horizontal, int position, int direction,
+                       int length, int& samples, float& sum_position, float& sum_displacement,
+                       StripCounts& counts) {
+    const int stride = static_cast<int>(gray.step[0]);
+    const int extent = horizontal ? gray.rows : gray.cols;
+    const int lanes = std::min(length, 16);
+    const auto mask = static_cast<__mmask16>((1U << lanes) - 1U);
+    const auto lane_numbers =
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const auto positions =
+            _mm512_add_epi32(_mm512_set1_epi32(position),
+                             _mm512_mullo_epi32(lane_numbers, _mm512_set1_epi32(direction)));
+    const auto expected =
+            _mm512_fmadd_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(positions), _mm512_set1_ps(start.x)),
+                            _mm512_set1_ps(slope), _mm512_set1_ps(start.y));
+    const auto center = _mm512_cvtps_epi32(expected);
+    if ((mask &
+         (_mm512_cmplt_epi32_mask(center, _mm512_set1_epi32(6)) |
+          _mm512_cmpgt_epi32_mask(center, _mm512_set1_epi32(extent - (horizontal ? 7 : 10))))) ||
+        (horizontal && std::max(position, position + (lanes - 1) * direction) > gray.cols - 4))
+        return 0;
+    const int minor = horizontal ? stride : 1;
+    const auto index = _mm512_add_epi32(
+            _mm512_mullo_epi32(center, _mm512_set1_epi32(minor)),
+            _mm512_mullo_epi32(positions, _mm512_set1_epi32(horizontal ? 1 : stride)));
+    // Each active dword gather must fit inside its source row, including unused bytes.
+    const auto zero = _mm512_setzero_si512();
+    const auto byte = _mm512_set1_epi32(255);
+    __m512i data[13];
+    const auto gather = [&](int offset) {
+        const auto indices = _mm512_add_epi32(index, _mm512_set1_epi32(offset));
+        return _mm512_mask_i32gather_epi32(zero, mask, indices, gray.data, 1);
+    };
+    if (horizontal) {
+        // Cross-row samples need one gather per profile position.
+        for (int k = 0; k < 13; ++k)
+            data[k] = _mm512_and_si512(gather((k - 6) * stride), byte);
+    } else {
+        // A row supplies four neighboring profile samples in each gathered word.
+        for (int k = 0; k < 12; k += 4) {
+            const auto word = gather(k - 6);
+            data[k] = _mm512_and_si512(word, byte);
+            data[k + 1] = _mm512_and_si512(_mm512_srli_epi32(word, 8), byte);
+            data[k + 2] = _mm512_and_si512(_mm512_srli_epi32(word, 16), byte);
+            data[k + 3] = _mm512_srli_epi32(word, 24);
+        }
+        data[12] = _mm512_and_si512(gather(6), byte);
+    }
+    const auto mean = [&](int first) {
+        const auto sum =
+                _mm512_add_epi32(data[first], _mm512_add_epi32(data[first + 1], data[first + 2]));
+        return _mm512_div_ps(_mm512_cvtepi32_ps(sum), _mm512_set1_ps(3.F));
+    };
+    const auto roughness = [&](int inner, int outer) {
+        return _mm512_add_epi32(
+                _mm512_abs_epi32(_mm512_sub_epi32(data[6 - inner], data[6 - outer])),
+                _mm512_abs_epi32(_mm512_sub_epi32(data[6 + inner], data[6 + outer])));
+    };
+    auto before = mean(2), after = mean(8);
+    auto broad =
+            _mm512_cmp_ps_mask(
+                    _mm512_cvtepi32_ps(_mm512_abs_epi32(_mm512_sub_epi32(data[7], data[5]))),
+                    _mm512_mul_ps(_mm512_set1_ps(.8F), _mm512_abs_ps(_mm512_sub_ps(before, after))),
+                    _CMP_LT_OQ) &
+            mask;
+    auto total = _mm512_add_epi32(data[6], _mm512_add_epi32(data[5], data[7]));
+    auto noise = roughness(2, 4);
+    if (broad) {
+        before = _mm512_mask_mov_ps(before, broad, mean(0));
+        after = _mm512_mask_mov_ps(after, broad, mean(10));
+        total = _mm512_mask_add_epi32(total, broad, total, _mm512_add_epi32(data[4], data[8]));
+        noise = _mm512_mask_mov_epi32(noise, broad, roughness(4, 6));
+    }
+    auto contrast = _mm512_sub_ps(before, after);
+    auto good = mask & _mm512_cmp_ps_mask(_mm512_mul_ps(_mm512_set1_ps(-normal_minor), contrast),
+                                          _mm512_set1_ps(.55F * minimum_contrast), _CMP_GE_OQ);
+    auto width = _mm512_mask_blend_ps(broad, _mm512_set1_ps(3.F), _mm512_set1_ps(5.F));
+    auto numerator = _mm512_fnmadd_ps(width, after, _mm512_cvtepi32_ps(total));
+    auto shift = _mm512_sub_ps(_mm512_maskz_div_ps(good, numerator, contrast),
+                               _mm512_mul_ps(width, _mm512_set1_ps(.5F)));
+    auto correction = _mm512_add_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(center), expected), shift);
+    unsigned bits =
+            good & _mm512_cmp_ps_mask(_mm512_abs_ps(correction), _mm512_set1_ps(.65F), _CMP_LE_OQ);
+    counts.quiet += __builtin_popcount(
+            bits & _mm512_cmp_ps_mask(_mm512_cvtepi32_ps(noise),
+                                      _mm512_max_ps(_mm512_set1_ps(3.F),
+                                                    _mm512_mul_ps(_mm512_set1_ps(.05F),
+                                                                  _mm512_abs_ps(contrast))),
+                                      _CMP_LE_OQ));
+    counts.accepted += __builtin_popcount(bits);
+    samples += __builtin_popcount(bits);
+    alignas(64) float values[16];
+    _mm512_store_ps(values, correction);
+    // Keep the scalar order of floating-point accumulation.
+    while (bits) {
+        const auto i = __builtin_ctz(bits);
+        bits &= bits - 1;
+        sum_position += position + i * direction;
+        sum_displacement += values[i];
+    }
+    return lanes;
+}
+#elif defined(ARUCO3_FAINT_STRIP_AVX2)
+// Process four consecutive scanlines and retain the scalar accumulation order.
+int measure_x86_strips(const cv::Mat& gray, Point start, float slope, float normal_minor,
+                       int minimum_contrast, bool horizontal, int position, int direction,
+                       int length, int& samples, float& sum_position, float& sum_displacement,
+                       StripCounts& counts) {
+    const int stride = static_cast<int>(gray.step[0]);
+    const int major = horizontal ? 1 : stride, minor = horizontal ? stride : 1;
+    const int extent = horizontal ? gray.rows : gray.cols;
+    int done = 0;
+    for (; done + 4 <= length; done += 4, position += 4 * direction) {
+        auto pos = _mm_setr_epi32(position, position + direction, position + 2 * direction,
+                                  position + 3 * direction);
+        auto u = _mm_cvtepi32_ps(pos);
+        auto expected = _mm_fmadd_ps(_mm_sub_ps(u, _mm_set1_ps(start.x)), _mm_set1_ps(slope),
+                                     _mm_set1_ps(start.y));
+        auto center = _mm_cvtps_epi32(expected);
+        // Vertical profiles read sixteen bytes starting six pixels before their center.
+        if (_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_set1_epi32(6), center)) ||
+            _mm_movemask_epi8(
+                    _mm_cmpgt_epi32(center, _mm_set1_epi32(extent - (horizontal ? 7 : 10)))))
+            break;
+        auto offsets = _mm_add_epi32(_mm_mullo_epi32(center, _mm_set1_epi32(minor)),
+                                     _mm_mullo_epi32(pos, _mm_set1_epi32(major)));
+        const auto mask = _mm_set1_epi32(255);
+        __m128i data[13];
+        if (horizontal) {
+            const int first = std::min(position, position + 3 * direction);
+            const int y0 = _mm_cvtsi128_si32(center), y3 = _mm_extract_epi32(center, 3);
+            const int low = std::min(y0, y3), high = std::max(y0, y3);
+            // Along an edge the rounded centers are monotonic. Two rows cover
+            // every lane when the endpoint centers differ by at most one pixel.
+            if (high - low > 1)
+                break;
+            const auto choose = _mm_cmpeq_epi32(center, _mm_set1_epi32(high));
+            const auto row = [&](int y) {
+                int packed;
+                std::memcpy(&packed, gray.ptr(y) + first, 4);
+                auto lane = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed));
+                return direction == 1 ? lane : _mm_shuffle_epi32(lane, 27);
+            };
+            if (low == high) {
+                for (int j = -6; j <= 6; ++j)
+                    data[j + 6] = row(low + j);
+            } else {
+                auto cur = row(low - 6);
+                for (int j = -6; j <= 6; ++j) {
+                    const auto next = row(high + j);
+                    data[j + 6] = _mm_blendv_epi8(cur, next, choose);
+                    cur = next;
+                }
+            }
+        } else {
+            alignas(16) int index[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(index), offsets);
+            __m128 bytes[4];
+            for (int i = 0; i < 4; ++i)
+                bytes[i] = _mm_castsi128_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(gray.data + index[i] - 6)));
+            // After transposition each word holds the same four profile bytes
+            // from each scanline. The thirteenth byte is in the fourth word.
+            _MM_TRANSPOSE4_PS(bytes[0], bytes[1], bytes[2], bytes[3]);
+            for (int j = 0; j < 12; j += 4) {
+                const auto values = _mm_castps_si128(bytes[j / 4]);
+                data[j] = _mm_and_si128(mask, values);
+                data[j + 1] = _mm_and_si128(mask, _mm_srli_epi32(values, 8));
+                data[j + 2] = _mm_and_si128(mask, _mm_srli_epi32(values, 16));
+                data[j + 3] = _mm_srli_epi32(values, 24);
+            }
+            data[12] = _mm_and_si128(mask, _mm_castps_si128(bytes[3]));
+        }
+        const auto mean = [&](int i) {
+            return _mm_div_ps(_mm_cvtepi32_ps(_mm_add_epi32(
+                                      data[i], _mm_add_epi32(data[i + 1], data[i + 2]))),
+                              _mm_set1_ps(3.f));
+        };
+        const auto absf = [](__m128 f) { return _mm_andnot_ps(_mm_set1_ps(-0.f), f); };
+        auto before = mean(2), after = mean(8);
+        auto broad = _mm_cmplt_ps(_mm_cvtepi32_ps(_mm_abs_epi32(_mm_sub_epi32(data[7], data[5]))),
+                                  _mm_mul_ps(_mm_set1_ps(.8f), absf(_mm_sub_ps(before, after))));
+        auto total = _mm_add_epi32(data[6], _mm_add_epi32(data[5], data[7]));
+        auto rough = [&](int j, int k) {
+            return _mm_add_epi32(_mm_abs_epi32(_mm_sub_epi32(data[6 - j], data[6 - k])),
+                                 _mm_abs_epi32(_mm_sub_epi32(data[6 + j], data[6 + k])));
+        };
+        auto noise = rough(2, 4);
+        if (_mm_movemask_ps(broad)) {
+            before = _mm_blendv_ps(before, mean(0), broad);
+            after = _mm_blendv_ps(after, mean(10), broad);
+            total = _mm_add_epi32(
+                    total, _mm_and_si128(_mm_castps_si128(broad), _mm_add_epi32(data[4], data[8])));
+            noise = _mm_blendv_epi8(noise, rough(4, 6), _mm_castps_si128(broad));
+        }
+        auto contrast = _mm_sub_ps(before, after);
+        auto good = _mm_cmpge_ps(_mm_mul_ps(_mm_set1_ps(-normal_minor), contrast),
+                                 _mm_set1_ps(.55f * minimum_contrast));
+        auto width = _mm_blendv_ps(_mm_set1_ps(3.f), _mm_set1_ps(5.f), broad);
+        auto numerator = _mm_fnmadd_ps(width, after, _mm_cvtepi32_ps(total));
+        auto safe_contrast = _mm_blendv_ps(_mm_set1_ps(1.f), contrast, good);
+        auto shift = _mm_sub_ps(_mm_div_ps(numerator, safe_contrast),
+                                _mm_mul_ps(width, _mm_set1_ps(.5f)));
+        auto correction = _mm_add_ps(_mm_sub_ps(_mm_cvtepi32_ps(center), expected), shift);
+        auto accepted = _mm_and_ps(good, _mm_cmple_ps(absf(correction), _mm_set1_ps(.65f)));
+        auto quiet = _mm_and_ps(
+                accepted, _mm_cmple_ps(_mm_cvtepi32_ps(noise),
+                                       _mm_max_ps(_mm_set1_ps(3.f),
+                                                  _mm_mul_ps(_mm_set1_ps(.05f), absf(contrast)))));
+        unsigned bits = _mm_movemask_ps(accepted);
+        counts.quiet += __builtin_popcount(_mm_movemask_ps(quiet));
+        float values[4];
+        _mm_storeu_ps(values, correction);
+        while (bits) {
+            const int i = __builtin_ctz(bits);
+            bits &= bits - 1;
+            ++samples;
+            ++counts.accepted;
+            sum_position += position + i * direction;
+            sum_displacement += values[i];
+        }
+    }
+    return done;
+}
+#endif
+
+[[maybe_unused]] bool can_batch_faint_strips(const cv::Mat& gray) {
+#ifdef ARUCO3_FAINT_STRIP_SVE
+    static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) && strip_math_contracts();
+    return sve && gray.rows > 0 &&
+           gray.step[0] <= std::numeric_limits<std::uint32_t>::max() / gray.rows;
+#elif defined(ARUCO3_FAINT_STRIP_AVX2)
+    static const bool fused = strip_math_contracts();
+    return fused && gray.rows > 0 &&
+           gray.step[0] <= static_cast<std::size_t>(std::numeric_limits<int>::max()) / gray.rows;
+#else
+    (void)gray;
+    return false;
+#endif
+}
+
 // Across a sharp transition, the sum of normalized pixel intensities measures the
 // area of the light side. Subtract the local plateau slope to account for lighting.
 bool measure_strip(const cv::Mat& gray, Point start, Point end, Point normal, Point center,
-                   float side, EdgeOffset& measurement, StripCounts& counts, int faint_contrast) {
+                   float side, EdgeOffset& measurement, StripCounts& counts, int faint_contrast,
+                   [[maybe_unused]] bool batch_faint_strips) {
     const Point delta = end - start;
     const bool horizontal = std::abs(delta.x) >= std::abs(delta.y);
     if (!horizontal) {
@@ -296,13 +716,59 @@ bool measure_strip(const cv::Mat& gray, Point start, Point end, Point normal, Po
     const auto minor = horizontal ? gray.step[0] : 1U;
     int samples = 0;
     float sum_position = 0, sum_displacement = 0;
-    const int sample_count = faint_contrast ? 18 : last - first + 1;
+    static constexpr auto phases = [] {
+        std::array<float, 18> positions{};
+        for (std::size_t i = 0; i < positions.size(); ++i)
+            positions[i] = .14F + .72F * static_cast<float>(i) / (positions.size() - 1);
+        return positions;
+    }();
+    // Below 22 px the 18 phases are less than one pixel apart, even after
+    // rounding their coordinates on a 64K raster. Their distinct scanlines
+    // are exactly the inclusive integer interval, in the direction of the edge.
+    const bool consecutive = faint_contrast && std::abs(extent) < 22 &&
+                             std::max(std::abs(start.x), std::abs(end.x)) < 65536;
+    const int direction = extent < 0 ? -1 : 1;
+    int phase_start = 0;
+    int sample_count = faint_contrast ? static_cast<int>(phases.size()) : last - first + 1;
+    if (consecutive) {
+        phase_start = cvRound(start.x + extent * phases.front());
+        const int phase_end = cvRound(start.x + extent * phases.back());
+        sample_count = std::abs(phase_end - phase_start) + 1;
+    }
+#if defined(ARUCO3_FAINT_STRIP_SVE) || defined(ARUCO3_FAINT_STRIP_AVX2)
+    int processed = 0;
+    if (batch_faint_strips && consecutive && sample_count >= kStripBatchSize) {
+        const int start_index =
+                std::max(0, direction > 0 ? first - phase_start : phase_start - last);
+        const int end_index = std::min(
+                sample_count, 1 + (direction > 0 ? last - phase_start : phase_start - first));
+        const int lanes = end_index - start_index;
+        processed = start_index;
+        if (lanes > 0) {
+#ifdef ARUCO3_FAINT_STRIP_SVE
+            measure_faint_strip_batches(gray, start, slope, normal_minor, faint_contrast,
+                                        horizontal, phase_start + direction * start_index,
+                                        direction, lanes, samples, sum_position, sum_displacement,
+                                        counts);
+            processed += lanes;
+#else
+            processed +=
+                    measure_x86_strips(gray, start, slope, normal_minor, faint_contrast, horizontal,
+                                       phase_start + direction * start_index, direction, lanes,
+                                       samples, sum_position, sum_displacement, counts);
+#endif
+        }
+    }
+#else
+    const int processed = 0;
+#endif
     int previous = first - 2;
-    for (int index = 0; index < sample_count; ++index) {
-        const int pos =
-                faint_contrast
-                        ? cvRound(start.x + extent * (.14F + .72F * index / (sample_count - 1)))
-                        : first + index;
+    for (int index = processed; index < sample_count; ++index) {
+        int pos = first + index;
+        if (consecutive)
+            pos = phase_start + direction * index;
+        else if (faint_contrast)
+            pos = cvRound(start.x + extent * phases[index]);
         if (pos == previous || pos < first || pos > last)
             continue;
         previous = pos;
@@ -603,8 +1069,79 @@ bool fit_binary_raster(const cv::Mat& gray, const Grid& cells, const Projection&
     return true;
 }
 
+// Estimate the area of the light side across a native five-pixel transition.
+// Samples near a corner or another cell edge can put a non-uniform patch in
+// either plateau. Exclude them before fitting the marker's projective grid.
+bool measure_smooth_strip(const cv::Mat& gray, Point start, Point end, Point normal, Point center,
+                          float side, int minimum_contrast, EdgeOffset& measurement,
+                          StripCounts& counts) {
+    const Point delta = end - start;
+    const bool horizontal = std::abs(delta.x) >= std::abs(delta.y);
+    if (!horizontal) {
+        std::swap(start.x, start.y);
+        std::swap(end.x, end.y);
+    }
+    const float extent = end.x - start.x;
+    if (std::abs(extent) < 6)
+        return false;
+    const int major_limit = horizontal ? gray.cols : gray.rows;
+    const int minor_limit = horizontal ? gray.rows : gray.cols;
+    const int first = std::max(0, cvCeil(std::min(start.x, end.x) + .14F * std::abs(extent)));
+    const int last =
+            std::min(major_limit - 1, cvFloor(std::max(start.x, end.x) - .14F * std::abs(extent)));
+    const float slope = (end.y - start.y) / extent;
+    const float normal_minor = horizontal ? normal.y : normal.x;
+    const std::ptrdiff_t major = horizontal ? 1 : gray.step[0];
+    const std::ptrdiff_t minor = horizontal ? gray.step[0] : 1;
+    const int step = std::max(1, (last - first) / 32);
+    int count = 0;
+    float positions = 0, offsets = 0;
+    for (int pos = first; pos <= last; pos += step) {
+        const float predicted = start.y + (pos - start.x) * slope;
+        const int middle = cvRound(predicted);
+        if (middle < 6 || middle >= minor_limit - 6)
+            continue;
+        const auto* at = gray.data + pos * major + middle * minor;
+        const int a = at[-6 * minor], b = at[-5 * minor], c = at[-4 * minor];
+        const int x = at[4 * minor], y = at[5 * minor], z = at[6 * minor];
+        const int left = a + b + c, right = x + y + z, contrast = left - right;
+        if (-normal_minor * contrast < 2.25F * minimum_contrast)
+            continue;
+        const float limit = std::max(4.F, .025F * std::abs(contrast));
+        if (std::max({a, b, c}) - std::min({a, b, c}) >= limit ||
+            std::max({x, y, z}) - std::min({x, y, z}) >= limit)
+            continue;
+        const int area = at[-2 * minor] + at[-minor] + at[0] + at[minor] + at[2 * minor];
+        const float displacement =
+                middle - predicted + static_cast<float>(3 * area - 5 * right) / contrast - 2.5F;
+        if (std::abs(displacement) > .98F)
+            continue;
+        ++count;
+        ++counts.accepted;
+        // An optical transition extends beyond the central pair of neighboring pixels.
+        // Crisp raster steps retain their previous localization.
+        counts.broad += 3 * std::abs(at[-minor] - at[minor]) < .85F * std::abs(contrast);
+        positions += pos;
+        offsets += displacement;
+    }
+    if (!count)
+        return false;
+    const float mid = positions / count;
+    Point position(mid, start.y + (mid - start.x) * slope);
+    if (!horizontal)
+        std::swap(position.x, position.y);
+    // A shallow rail spanning less than two pixel phases weakly constrains its normal.
+    const float phase = std::clamp(.5F * std::abs(end.y - start.y), .05F, 1.F);
+    measurement = {(position - center) * (1 / side), normal, normal_minor * offsets / count,
+                   phase * phase * count};
+    return true;
+}
+
+enum class EdgeProfile { local, diffuse, smooth };
+
 bool fit_sharp_grid(const cv::Mat& gray, const Grid& cells, int budget, Quad& quad,
-                    bool verify_complete = true, int faint_contrast = 0, bool diffuse = false) {
+                    bool verify_complete = true, int faint_contrast = 0,
+                    EdgeProfile profile = EdgeProfile::local) {
     const float side = length(quad[1] - quad[0]);
     Projection projection;
     if (!(side >= 13 && (faint_contrast || side <= 240)) || !project(quad, projection))
@@ -616,6 +1153,8 @@ bool fit_sharp_grid(const cv::Mat& gray, const Grid& cells, int budget, Quad& qu
     for (int y = 0; y <= kGridSide; ++y)
         for (int x = 0; x <= kGridSide; ++x)
             nodes[y][x] = coordinate(projection, x * kCellWidth, y * kCellWidth);
+    const bool batch_faint_strips =
+            faint_contrast && profile == EdgeProfile::local && can_batch_faint_strips(gray);
     const Point center = nodes[kGridSide / 2][kGridSide / 2];
     StripCounts counts;
     Offsets offsets;
@@ -636,25 +1175,37 @@ bool fit_sharp_grid(const cv::Mat& gray, const Grid& cells, int budget, Quad& qu
                 Point normal(delta.y / span, -delta.x / span);
                 if ((before > after) != static_cast<bool>(axis))
                     normal = -normal;
-                if (diffuse ? measure_diffuse_strip(gray, start, end, normal, center, side,
+                if (profile == EdgeProfile::smooth) {
+                    if (measure_smooth_strip(gray, start, end, normal, center, side, faint_contrast,
+                                             offsets[count], counts)) {
+                        // The continuous outer rail supplies strong corner constraints.
+                        if (i == 0 || i == kGridSide)
+                            offsets[count].weight *= 4;
+                        ++count;
+                    }
+                    continue;
+                }
+                if (profile == EdgeProfile::diffuse
+                            ? measure_diffuse_strip(gray, start, end, normal, center, side,
                                                     faint_contrast, offsets[count], counts)
                             : measure_strip(gray, start, end, normal, center, side, offsets[count],
-                                            counts, faint_contrast))
+                                            counts, faint_contrast, batch_faint_strips))
                     ++count;
             }
         }
     }
     auto solution = Parameters::all(0);
     const bool supported_profile =
-            diffuse ? counts.accepted > 0 && 3 * counts.broad >= counts.accepted
-                    : 4 * counts.quiet >= 3 * counts.accepted;
+            profile == EdgeProfile::local
+                    ? 4 * counts.quiet >= 3 * counts.accepted
+                    : counts.accepted > 0 && 3 * counts.broad >= counts.accepted;
     if (count < 14 || !supported_profile || !solve_offsets(offsets, count, solution, 1))
         return false;
     Quad trial = quad;
     if (!apply_solution(trial, center, side, solution, faint_contrast ? .5F : 1.5F) ||
         (verify_complete && !verify(gray, cells, trial, budget, 4)))
         return false;
-    if (faint_contrast) {
+    if (faint_contrast && profile != EdgeProfile::smooth) {
         // Nearly axis-aligned rails can span one pixel phase along their full
         // length. Their fractional intensity does not constrain a new projective shear.
         int limited_edges = 0;
@@ -810,14 +1361,66 @@ bool try_fit_sharp_border(const cv::Mat& gray, Quad& corners) {
     return true;
 }
 
+bool align_smooth_grid(const cv::Mat& gray, Detection& tag, int contrast, int minimum_side_px) {
+    if (minimum_side_px <= 0)
+        return false;
+    for (int i = 0; i < 4; ++i)
+        if (length(tag.corners_px_[i] - tag.corners_px_[(i + 1) % 4]) < minimum_side_px)
+            return false;
+    Grid cells{};
+    auto trial = tag.corners_px_;
+    if (!canonical_grid(tag.id_, cells) ||
+        !fit_sharp_grid(gray, cells, 0, trial, false, contrast, EdgeProfile::smooth) ||
+        !verify_payload(gray, trial, tag.id_, 26, contrast, 1))
+        return false;
+    tag.corners_px_ = trial;
+    return true;
+}
+
 bool propose_diffuse_grid(const cv::Mat& gray, int id, int contrast, Quad& quad) {
     Grid cells = Grid::zeros();
-    return canonical_grid(id, cells) && fit_sharp_grid(gray, cells, 0, quad, false, contrast, true);
+    return canonical_grid(id, cells) &&
+           fit_sharp_grid(gray, cells, 0, quad, false, contrast, EdgeProfile::diffuse);
 }
 
 bool propose_faint_grid(const cv::Mat& gray, int id, int contrast, Quad& quad) {
     Grid cells{};
     return canonical_grid(id, cells) && fit_sharp_grid(gray, cells, 0, quad, false, contrast);
+}
+
+bool propose_affine_clipped_grid(const cv::Mat& gray, const Detection& tag, Quad& hypothesis,
+                                 float maximum_side_ratio) {
+    const auto& q = tag.corners_px_;
+    if (std::none_of(q.begin(), q.end(), [&](Point p) {
+            return p.x < 0 || p.y < 0 || p.x > gray.cols - 1 || p.y > gray.rows - 1;
+        }))
+        return false;
+    std::array<float, 4> lengths;
+    for (int i = 0; i < 4; ++i)
+        lengths[i] = length(q[i] - q[(i + 1) % 4]);
+    const auto [lo, hi] = std::minmax_element(lengths.begin(), lengths.end());
+    if (*lo < 12 || *hi <= maximum_side_ratio * *lo)
+        return false;
+    Grid cells{};
+    if (!canonical_grid(tag.id_, cells))
+        return false;
+    const float original = transition_contrast(gray, cells, q);
+    float best = original;
+    for (int i = 0; i < 4; ++i) {
+        auto trial = q;
+        trial[i] = q[(i + 1) % 4] + q[(i + 3) % 4] - q[(i + 2) % 4];
+        const float score = transition_contrast(gray, cells, trial);
+        if (score > best) {
+            best = score;
+            hypothesis = trial;
+        }
+    }
+    if (best <= original)
+        return false;
+    auto trial = tag;
+    trial.corners_px_ = hypothesis;
+    propose_visible_grid(gray, trial, hypothesis);
+    return transition_contrast(gray, cells, hypothesis) > original;
 }
 
 bool propose_visible_grid(const cv::Mat& gray, const Detection& tag, Quad& hypothesis) {

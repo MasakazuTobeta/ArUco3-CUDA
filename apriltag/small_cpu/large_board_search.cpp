@@ -186,6 +186,12 @@ void LargeBoardSearch::extract(const cv::Mat& gray) {
     cv::adaptiveThreshold(sampled_, mask_, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV,
                           config_.adaptive_window_, config_.adaptive_offset_);
     cv::erode(mask_, mask_, {});
+    search_mask(gray);
+}
+
+void LargeBoardSearch::search_mask(const cv::Mat& gray) {
+    const int stride = config_.stride_px_;
+    const int offset = stride / 2;
     cv::findContours(mask_, contours_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
     for (const auto& contour : contours_) {
         if (contour.size() < 4)
@@ -230,11 +236,11 @@ void LargeBoardSearch::try_neighbor(const cv::Mat& gray, const Quad& quad, Point
 }
 
 void LargeBoardSearch::supplement(const cv::Mat& gray) {
+    all_pitch_.clear();
     if (tags_.size() < 2 || tags_.size() > 512)
         return;
     seeds_.clear();
     centers_.clear();
-    all_pitch_.clear();
     for (const auto& t : tags_) {
         Projection p;
         if (project(t.corners_px_, p)) {
@@ -582,8 +588,16 @@ void LargeBoardSearch::search_tiles(const cv::Mat& gray, int bit, Detector& dete
     }
 }
 
-const std::vector<Detection>& LargeBoardSearch::detect_mixed(const cv::Mat& gray) {
+const std::vector<Detection>& LargeBoardSearch::detect_mixed(const cv::Mat& gray,
+                                                             bool retry_global_threshold) {
     detect(gray);
+    if (retry_global_threshold && !has_board_pitch()) {
+        // Adaptive erosion can remove thin sampled rails on a clean, sharply printed sheet.
+        // Read the intact components at the guide's bimodal luminance threshold.
+        cv::threshold(sampled_, mask_, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+        search_mask(gray);
+        supplement(gray);
+    }
     if (!tags_.empty())
         append_small(gray);
     return tags_;

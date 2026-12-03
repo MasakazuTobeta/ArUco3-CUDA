@@ -28,7 +28,7 @@ public:
             const double angle = t * (CV_PI * .25) / (kAngles - 1);
             const double a = .5 * std::cos(angle), b = .5 * std::sin(angle);
             for (int bindex = 0; bindex < kWidths; ++bindex) {
-                const double width = kMinWidth + kWidthStep * bindex;
+                const double width = double(kMinWidth + kWidthStep * bindex);
                 // Integrate a continuous Gaussian edge response over the square
                 // pixel aperture by finite differencing its second primitive.
                 const auto cdf = [](double coordinate) {
@@ -47,7 +47,7 @@ public:
                                  x * width * density(coordinate));
                 };
                 for (int z = 0; z < kDistances; ++z) {
-                    const double d = std::abs((z - kDistanceOrigin) / kDistanceScale);
+                    const double d = double(std::abs((z - kDistanceOrigin) / kDistanceScale));
                     const double positive =
                             std::clamp(b <= 1.e-8 ? (first(d + a) - first(d - a)) / (2 * a)
                                                   : (second(d + a + b) - second(d - a + b) -

@@ -2,6 +2,14 @@
 #include "geometry.hpp"
 
 #include <algorithm>
+#include <limits>
+
+#if (defined(ARUCO3CPU_NEON_EDGE_SAMPLES) && defined(__aarch64__) && defined(__AARCH64EL__) && \
+     defined(__ARM_NEON)) ||                                                                   \
+        (defined(ARUCO3CPU_X86_EDGE_SAMPLES) && (defined(__SSE2__) || defined(_M_X64)))
+#include "robust_edge_samples.hpp"
+#define ARUCO3_HAS_PACKED_EDGE_SAMPLES
+#endif
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
@@ -76,7 +84,26 @@ Line sample_robust_edge(const cv::Mat& gray, Point initial, Point delta, float s
         penalties[kMaxRobustRadius + offset] = 1.0F - 0.32F * std::abs(offset) / radius;
     }
     std::array<Sample, kSamples> samples{};
-    for (int i = 0; i < kSamples; ++i) {
+    int first_scalar = 0;
+#ifdef ARUCO3_HAS_PACKED_EDGE_SAMPLES
+    if constexpr (!check_bounds) {
+        // Half-step refinement can read three pixels beyond the winning offset.
+        const float margin = static_cast<float>(radius + edge_sampling::required_margin);
+        const auto inside = [&](Point point) {
+            return point.x >= margin && point.y >= margin && point.x < gray.cols - 1 - margin &&
+                   point.y < gray.rows - 1 - margin;
+        };
+        const auto max_offset = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        if (edge_sampling::supports_radius<kSamples>(radius) &&
+            gray.step[0] <= max_offset / static_cast<std::size_t>(gray.rows) && inside(initial) &&
+            inside(initial + delta)) {
+            edge_sampling::sample_side<kMaxRobustRadius>(gray, initial, delta, normal, radius,
+                                                         penalties, samples);
+            first_scalar = kSamples;
+        }
+    }
+#endif
+    for (int i = first_scalar; i < kSamples; ++i) {
         const float t = 0.07F + (0.86F / (kSamples - 1)) * i;
         const Point point = initial + t * delta;
         // A bright-side intensity is read again as the dark side two steps later.
@@ -104,10 +131,10 @@ Line sample_robust_edge(const cv::Mat& gray, Point initial, Point delta, float s
         }
         float weight_sum = 0;
         float weighted_position = 0;
-        for (int i = -4; i <= 4; ++i) {
-            const float v = displacement + 0.5F * i;
+        for (int half_step = -4; half_step <= 4; ++half_step) {
+            const float v = displacement + 0.5F * half_step;
             // Even half-steps inside the scanned interval have the same two native samples.
-            const float g = i % 2 == 0 && std::abs(v) <= radius
+            const float g = half_step % 2 == 0 && std::abs(v) <= radius
                                     ? gradients[kMaxRobustRadius + static_cast<int>(v)]
                                     : border_gradient(gray, point, normal, v);
             weight_sum += g * g;
@@ -219,9 +246,8 @@ bool narrow_edge(const cv::Mat& gray, Point initial, Point delta, float side_px,
     return fit.line(initial, delta, normal, 24.0F, line);
 }
 
-}  // namespace
-
-bool refine_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, int coarse_stride) {
+template <typename FitEdge>
+bool fit_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, FitEdge fit_edge) {
     std::array<Line, 4> lines{};
     std::array<Point, 4> deltas;
     std::array<float, 4> lengths;
@@ -254,17 +280,14 @@ bool refine_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, int 
         if (uniform_surround) {
             const bool in_image = inside_for_narrow_fit(gray, initial) &&
                                   inside_for_narrow_fit(gray, corners[(side + 1) % 4]);
-            const bool fitted =
+            const bool edge_fitted =
                     in_image ? narrow_edge<true>(gray, initial, delta, side_px, lines[side])
                              : narrow_edge<false>(gray, initial, delta, side_px, lines[side]);
-            if (!fitted) {
+            if (!edge_fitted) {
                 return false;
             }
         } else {
-            lines[side] =
-                    coarse_stride
-                            ? robust_edge<8>(gray, initial, delta, side_px, 2 * coarse_stride)
-                            : robust_edge<24>(gray, initial, delta, side_px, kMaxRobustRadius);
+            lines[side] = fit_edge(initial, delta, side_px);
         }
         if (side && !intersect(side))
             return false;
@@ -273,6 +296,25 @@ bool refine_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, int 
         return false;
     corners = fitted;
     return true;
+}
+
+}  // namespace
+
+bool refine_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, int coarse_stride) {
+    return fit_quad(
+            gray, corners, uniform_surround, [&](Point initial, Point delta, float side_px) {
+                return coarse_stride
+                               ? robust_edge<8>(gray, initial, delta, side_px, 2 * coarse_stride)
+                               : robust_edge<24>(gray, initial, delta, side_px, kMaxRobustRadius);
+            });
+}
+
+bool refine_current_guide_quad(const cv::Mat& gray, Quad& corners, int maximum_radius_px) {
+    if (maximum_radius_px < 2 || maximum_radius_px > kMaxRobustRadius)
+        return false;
+    return fit_quad(gray, corners, false, [&](Point initial, Point delta, float side_px) {
+        return robust_edge<16>(gray, initial, delta, side_px, maximum_radius_px);
+    });
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

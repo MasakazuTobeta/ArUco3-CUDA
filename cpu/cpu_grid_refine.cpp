@@ -56,8 +56,8 @@ struct NormalEquations {
     int count_ = 0;
 
     void add(Point relative, Point normal, double weight, double displacement) {
-        const double x = relative.x, y = relative.y;
-        const double nx = normal.x, ny = normal.y;
+        const double x = double(relative.x), y = double(relative.y);
+        const double nx = double(normal.x), ny = double(normal.y);
         const double projection = nx * x + ny * y;
         // First-order displacement along the edge normal under an eight-parameter homography.
         const std::array<double, 8> jacobian{
@@ -98,7 +98,8 @@ void measure_transition(const cv::Mat& image, Point p, Point normal, int radius,
         peak = std::max(peak, gradient);
     }
     if (peak >= 8.0F)
-        system.add((p - center) * (1.0F / span), normal, std::min(peak, 100.0F), moment / mass);
+        system.add((p - center) * (1.0F / span), normal, double(std::min(peak, 100.0F)),
+                   double(moment / mass));
 }
 
 struct Line {
@@ -112,10 +113,46 @@ struct EdgeSample {
     float strength_;
 };
 
-float signed_gradient(const cv::Mat& gray, Point location, Point normal, float offset_px) {
-    const float inside = sample(gray, location + (offset_px - 1) * normal);
-    const float outside = sample(gray, location + (offset_px + 1) * normal);
-    return inside < 0 || outside < 0 ? 0.0F : std::max(0.0F, outside - inside);
+template <bool Visible>
+EdgeSample locate_sample(const cv::Mat& gray, Point p, Point normal, int radius, float t) {
+    const auto read = [&](Point q) {
+        if constexpr (Visible)
+            return sample_inside(gray, q);
+        return sample(gray, q);
+    };
+    float best = 0;
+    int offset = 0;
+    // The coarse search and the half-pixel refinement share integer samples.
+    std::array<float, 2 * kMaximumRadius + 3> coarse;
+    for (int k = -radius - 1; k <= radius + 1; ++k)
+        coarse[k + radius + 1] = read(p + static_cast<float>(k) * normal);
+    for (int k = -radius; k <= radius; ++k) {
+        const float inside = coarse[k + radius];
+        const float outside = coarse[k + radius + 2];
+        const float gradient = inside < 0 || outside < 0 ? 0.0F : std::max(0.0F, outside - inside);
+        const float value = gradient * (1 - .32F * std::abs(k) / radius);
+        if (value > best) {
+            best = value;
+            offset = k;
+        }
+    }
+    float mass = 0, moment = 0;
+    // Nine two-pixel gradients span thirteen half-pixel samples.
+    std::array<float, 13> local;
+    for (int j = 0; j < 13; ++j) {
+        const float sample_offset = offset + .5F * (j - 6);
+        const int k = offset + j / 2 - 3 + radius + 1;
+        local[j] = j % 2 == 0 && k >= 0 && k < 2 * radius + 3 ? coarse[k]
+                                                              : read(p + sample_offset * normal);
+    }
+    for (int j = 0; j < 9; ++j) {
+        const float d = offset + .5F * (j - 4);
+        const float lower = local[j], upper = local[j + 4];
+        const float gradient = lower < 0 || upper < 0 ? 0.F : std::max(0.F, upper - lower);
+        mass += gradient * gradient;
+        moment += d * gradient * gradient;
+    }
+    return {t, mass > 0 ? moment / mass : offset, best};
 }
 
 Line locate_outer_edge(const cv::Mat& gray, Point start, Point end, int limit_px) {
@@ -129,33 +166,12 @@ Line locate_outer_edge(const cv::Mat& gray, Point start, Point end, int limit_px
     for (int i = 0; i < kCount; ++i) {
         const float t = .07F + i * (.86F / (kCount - 1));
         const Point p = start + t * delta;
-        float best = 0, offset = 0;
-        // The two-pixel gradient reuses its outside sample two steps later.
-        constexpr int kSampleLag = 2;
-        std::array<float, kSampleLag> previous{
-                sample(gray, p + static_cast<float>(-radius - 1) * normal),
-                sample(gray, p + static_cast<float>(-radius) * normal)};
-        for (int k = -radius; k <= radius; ++k) {
-            const int index = (k + radius) % kSampleLag;
-            const float inside = previous[index];
-            const float outside = sample(gray, p + (static_cast<float>(k) + 1) * normal);
-            previous[index] = outside;
-            const float gradient =
-                    inside < 0 || outside < 0 ? 0.0F : std::max(0.0F, outside - inside);
-            const float value = gradient * (1 - .32F * std::abs(k) / radius);
-            if (value > best) {
-                best = value;
-                offset = static_cast<float>(k);
-            }
-        }
-        float mass = 0, moment = 0;
-        for (int k = -4; k <= 4; ++k) {
-            const float d = offset + .5F * k;
-            const float gradient = signed_gradient(gray, p, normal, d);
-            mass += gradient * gradient;
-            moment += d * gradient * gradient;
-        }
-        samples[i] = {t, mass > 0 ? moment / mass : offset, best};
+        // The subpixel search can extend three pixels past the coarse scan.
+        const int bound = radius + 4;
+        const bool visible =
+                p.x >= bound && p.y >= bound && p.x < gray.cols - bound && p.y < gray.rows - bound;
+        samples[i] = visible ? locate_sample<true>(gray, p, normal, radius, t)
+                             : locate_sample<false>(gray, p, normal, radius, t);
     }
     // Opposite-half sample pairs seed a robust line. Weight each hypothesis by
     // support across the whole edge before refining its intercept and slope.
@@ -226,12 +242,12 @@ void align_outer_edges(const cv::Mat& gray, int limit_px, std::vector<Point>& qu
     std::copy(next.begin(), next.end(), quad.begin());
 }
 
-enum class TransitionSamples { kTwoPerCell, kMidpoint };
+enum class TransitionSamples { kTwoPerCell, kMidpoint, kSixPerCell };
 
 bool fit_payload(const cv::Mat& image, const cv::Mat& cells, int radius_limit_px,
                  TransitionSamples sampling, std::vector<Point>& quad) {
     const cv::Mat transform = cv::getPerspectiveTransform(kUnitSquare.data(), quad.data());
-    const Point center = project(transform, .5F, .5F);
+    const Point center = project(transform, .5, .5);
     float span = 0;
     for (int i = 0; i < 4; ++i)
         span += .25F * length(quad[(i + 1) % 4] - quad[i]);
@@ -269,6 +285,10 @@ bool fit_payload(const cv::Mat& image, const cv::Mat& cells, int radius_limit_px
                 if (sampling == TransitionSamples::kMidpoint) {
                     measure_transition(image, start + .50F * edge, normal, local_radius, center,
                                        span, system);
+                } else if (sampling == TransitionSamples::kSixPerCell) {
+                    for (float fraction : {.22F, .33F, .44F, .56F, .67F, .78F})
+                        measure_transition(image, start + fraction * edge, normal, local_radius,
+                                           center, span, system);
                 } else {
                     for (float fraction : {.30F, .70F})
                         measure_transition(image, start + fraction * edge, normal, local_radius,
@@ -287,7 +307,7 @@ bool fit_payload(const cv::Mat& image, const cv::Mat& cells, int radius_limit_px
         return false;
     for (Point& point : quad) {
         const Point relative = (point - center) * (1.0F / span);
-        const double x = relative.x, y = relative.y;
+        const double x = double(relative.x), y = double(relative.y);
         const double denominator_delta = solution[6] * x + solution[7] * y;
         const Point shift(static_cast<float>(solution[0] * x + solution[1] * y + solution[2] -
                                              x * denominator_delta),
@@ -308,27 +328,50 @@ bool validate_fit(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px
 }
 
 bool has_visible_cells(const cv::Mat& gray, const std::vector<Point>& quad) {
+    // A successful fit has positive area and is convex. Its interior grid stays
+    // inside the projected quadrilateral when all four corners have a visible margin.
+    if (std::all_of(quad.begin(), quad.end(), [&](Point p) {
+            return p.x >= 1 && p.y >= 1 && p.x < gray.cols - 2 && p.y < gray.rows - 2;
+        }))
+        return true;
     // A decoded patch may come from a warp that pads the frame. Check the source pixels.
     const auto transform = cv::getPerspectiveTransform(kUnitSquare.data(), quad.data());
     for (int y = 0; y < kCells; ++y)
         for (int x = 0; x < kCells; ++x)
-            if (!inside(gray, project(transform, (x + .5F) / kCells, (y + .5F) / kCells)))
+            if (!inside(gray, project(transform, (x + .5) / kCells, (y + .5) / kCells)))
                 return false;
+    return true;
+}
+bool fit_outer_and_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
+                        TransitionSamples sampling, std::vector<cv::Point2f>& corners) {
+    if (!validate_fit(gray, cells, radius_limit_px, corners))
+        return false;
+    auto fitted = corners;
+    align_outer_edges(gray, std::min(32, 6 * radius_limit_px), fitted);
+    if (!fit_payload(gray, cells, radius_limit_px, sampling, fitted) ||
+        !has_visible_cells(gray, fitted))
+        return false;
+    if (sampling == TransitionSamples::kSixPerCell) {
+        auto next = fitted;
+        if (fit_payload(gray, cells, radius_limit_px, sampling, next) &&
+            has_visible_cells(gray, next))
+            fitted.swap(next);
+    }
+    corners.swap(fitted);
     return true;
 }
 }  // namespace
 
 bool fit_decoded_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
                       std::vector<cv::Point2f>& corners) {
-    if (!validate_fit(gray, cells, radius_limit_px, corners))
-        return false;
-    auto fitted = corners;
-    align_outer_edges(gray, std::min(32, 6 * radius_limit_px), fitted);
-    if (!fit_payload(gray, cells, radius_limit_px, TransitionSamples::kTwoPerCell, fitted) ||
-        !has_visible_cells(gray, fitted))
-        return false;
-    corners.swap(fitted);
-    return true;
+    return fit_outer_and_grid(gray, cells, radius_limit_px, TransitionSamples::kTwoPerCell,
+                              corners);
+}
+
+bool fit_dense_decoded_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
+                            std::vector<cv::Point2f>& corners) {
+    return fit_outer_and_grid(gray, cells, radius_limit_px, TransitionSamples::kSixPerCell,
+                              corners);
 }
 
 bool fit_decoded_payload_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
@@ -363,7 +406,7 @@ bool visible_grid_matches(const cv::Mat& gray, const cv::Mat& cells,
     std::array<int, 2> counts{};
     for (int y = 0; y < kCells; ++y) {
         for (int x = 0; x < kCells; ++x) {
-            const auto at = project(transform, (x + .5F) / kCells, (y + .5F) / kCells);
+            const auto at = project(transform, (x + .5) / kCells, (y + .5) / kCells);
             const auto luminance = sample(gray, at);
             if (luminance < 0)
                 return false;

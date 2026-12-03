@@ -12,6 +12,7 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 // Extra low-fill or beveled quadrilaterals for source-rim verification.
 struct SupplementalComponents {
     double minimum_fill_ratio_ = .19;
+    int minimum_box_area_samples_ = 0;  // Zero retains small components at every scale.
     std::vector<std::vector<cv::Point>> polygons_;
 };
 
@@ -28,7 +29,7 @@ public:
 
     // Select the native threshold path only on hosts with a supported implementation.
     static bool native_stride2_available(int width);
-    static bool pack_trace_samples(const cv::Mat& gray, int threshold,
+    static bool pack_trace_samples(const cv::Mat& gray, int threshold, int stride,
                                    std::vector<std::uint64_t>& packed);
 
     // Threshold and erode by a five-pixel cross on the visible ROI, then emit runs.
@@ -37,7 +38,7 @@ public:
 
     // A row of Gray8 mask positions encoded as consecutive low-to-high bits.
     // The unused high bits of every partial word are zero.
-    void extract_packed(const cv::Mat& gray, const std::vector<std::uint64_t>& bits,
+    void extract_packed(cv::Size size, const std::vector<std::uint64_t>& bits,
                         const ComponentConfig& config,
                         std::vector<std::vector<cv::Point>>& candidates,
                         SupplementalComponents* supplemental);
@@ -48,7 +49,7 @@ private:
     void extract_impl(const cv::Mat& input, const ComponentConfig& config,
                       std::vector<std::vector<cv::Point>>& candidates,
                       SupplementalComponents* supplemental, int threshold,
-                      const std::uint64_t* bits = nullptr);
+                      const std::uint64_t* bits = nullptr, cv::Size packed_size = {});
 
     struct Run {
         int left_;

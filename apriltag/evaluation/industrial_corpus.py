@@ -13,7 +13,7 @@ from border_corpus import dictionary_grids, render
 
 DEFAULT_SEED = 319783
 PHOTO_MANIFEST = '072afacdf2e05e20c0fa0e2e942e5a9b2b720b14bce18333210c323070bb98f7'
-SIZES = {'720p': (1280, 720), '1080p': (1920, 1080)}
+SIZES = {'720p': (1280, 720), '1080p': (1920, 1080), '2160p': (3840, 2160)}
 SMALL_SIDES = (16, 20, 24, 28, 32, 36, 40, 48)
 LARGE_SIDES = (76, 92, 108, 128, 148, 172, 192, 212)
 

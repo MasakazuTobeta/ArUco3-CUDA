@@ -34,7 +34,7 @@ Expect one detection with ID `42`. For Python examples, installation with CMake
 | --- | --- |
 | `dgx-spark-steady` or `jetson-orin-steady` | GPU input on Spark or Orin. Ordered contours recover markers whose borders connect to dark background lines. The expanded quality evaluation uses these presets. |
 | `native` and ordinary GPU presets | Run the original connected-component detector. It uses less workspace but can miss markers in those connected contours. |
-| `cpu/standalone` | CPU input and host results. The optimized detector uses OpenCV 4.14 and processes each frame independently. It builds without CUDA. |
+| `cpu/standalone` | CPU input and host results. The standalone detector uses OpenCV 4.14 for independent images and ordered video. It builds without CUDA. |
 
 To build the evaluated GPU configuration in the pinned development environment, select
 the preset for your machine. The reported runs used limits of 16,384 candidates and
@@ -101,6 +101,24 @@ sequences were found on entry. In a separate low-contrast and small-marker audit
 full and regional search sometimes resolved different marker sizes. A full
 search followed by a crop recheck can raise tail latency on camera cuts.
 [Paired FPS and tail latency](docs/measurements/2026-12-02-aruco-video-quality/README.md) · [Entry accuracy fixtures](tools/cpu_quality/video_entry_audit.md)
+
+#### Ordered tag36h11 video against NAPA
+
+With returning-view search enabled, the CPU detector passed NAPA 0.6.1’s quality checks in 49/49 host/workload combinations and had higher median throughput in 49/49. Each row gives one-core median FPS over 200 predecoded 720p frames with camera cuts.
+
+| CPU host | Camera cuts, project FPS | Camera cuts, NAPA FPS | Workloads faster than NAPA |
+| --- | ---: | ---: | ---: |
+| DGX Spark | 6,106 | 5,868 | 7/7 |
+| Jetson Orin NX | 1,814 | 1,750 | 7/7 |
+| Jetson AGX Orin | 1,954 | 1,864 | 7/7 |
+| Jetson AGX Thor | 3,200 | 3,123 | 7/7 |
+| Xeon w7-3565X | 4,512 | 4,293 | 7/7 |
+| Core i9-12900KS | 5,415 | 5,207 | 7/7 |
+| Core Ultra 7 265 | 6,108 | 5,683 | 7/7 |
+
+The project was faster in all 109 camera-cut pairs and found 286/292 labeled positions, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host.
+
+The narrowest lead was 0.19% on Xeon weak gradients (3/5 pairs, Clang 18.1.3 targeting Sapphire Rapids). Across 96 workloads, both Spark and Xeon met all NAPA quality checks. Three positions found only on Spark were also absent from the earlier Xeon build. [Seven-host results, latency and Xeon GCC control](docs/measurements/2026-12-02-aruco-napa/seven-hosts-optimized.md) · [Original 96-workload Spark benchmark](docs/measurements/2026-12-02-aruco-napa/streamed-guide-hosts.md#all-96-spark-workloads)
 
 ### AprilTag
 

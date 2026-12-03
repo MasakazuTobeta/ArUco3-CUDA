@@ -2,12 +2,15 @@
 #include "isolated_ink.hpp"
 
 #include "binary_median.hpp"
+#include "diffuse_crop_blur.hpp"
 #include "diffuse_edge_profile.hpp"
 #include "faint_guide.hpp"
+#include "faint_line_scan_avx2.hpp"
 #include "guide_contours.hpp"
 #include "local_contour_proof.hpp"
 #include "noisy_crop_filter.hpp"
 #include "noisy_ink.hpp"
+#include "packed_median_contours.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -19,12 +22,39 @@
 using namespace aruco3cuda::apriltag_small_cpu;
 
 namespace {
+void test_diffuse_crop_blur() {
+    cv::RNG random(127319);
+    cv::Mat expected, blurred;
+    for (int width : {1, 2, 3, 7, 8, 9, 15, 16, 17, 63, 257, 519}) {
+        for (int height : {1, 2, 3, 9, 30, 63}) {
+            for (int pattern = 0; pattern < 4; ++pattern) {
+                cv::Mat parent(height + 8, width + 17, CV_8UC1, cv::Scalar(255));
+                auto crop = parent(cv::Rect(5, 3, width, height));
+                if (pattern < 2)
+                    crop.setTo(255 * pattern);
+                else
+                    random.fill(crop, cv::RNG::UNIFORM, pattern == 2 ? 0 : 113,
+                                pattern == 2 ? 256 : 156);
+                cv::blur(crop, expected, {5, 5}, {-1, -1},
+                         cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+                detail::blur_diffuse_crop(crop, blurred);
+                if (cv::countNonZero(blurred != expected))
+                    throw std::runtime_error("native diffuse crop mean differs from OpenCV");
+            }
+        }
+    }
+}
+
 void test_binary_guide_median() {
     cv::RNG rng(2580187);
     cv::Mat expected, result;
     const int old_threads = cv::getNumThreads();
     cv::setNumThreads(1);
-    for (int width : {1, 2, 15, 16, 17, 31, 32, 33, 64, 249, 320}) {
+#if defined(__AVX2__)
+    aruco3cuda::cpu::detail::ContourScanner scanner;
+    std::vector<std::vector<cv::Point>> paths, reference;
+#endif
+    for (int width : {1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 249, 320}) {
         for (int height : {1, 2, 3, 17, 180}) {
             cv::Mat parent(height + 4, width + 14, CV_8UC1, cv::Scalar(255));
             auto mask = parent(cv::Rect(3, 2, width, height));
@@ -35,18 +65,89 @@ void test_binary_guide_median() {
                 detail::median_binary3(mask, result);
                 if (cv::norm(expected, result, cv::NORM_INF) != 0)
                     throw std::runtime_error("Binary guide median differs from pinned OpenCV");
+#if defined(__AVX2__)
+                const bool packed = detail::try_packed_median_contours(mask, scanner, paths);
+                if (packed != (cv::getNumThreads() == 1 && cv::useOptimized()))
+                    throw std::runtime_error("Unexpected packed median shape admission");
+                if (packed) {
+                    detail::find_guide_contours(expected, scanner, reference);
+                    if (paths != reference)
+                        throw std::runtime_error("Packed guide median changed ordered contours");
+                }
+#endif
             }
         }
     }
     cv::setNumThreads(old_threads);
 }
 
+void test_faint_line_interval() {
+    const auto forward = detail::faint_line_interval(0, 17, 32);
+    const auto reverse = detail::faint_line_interval(17, 0, 32);
+    const auto clipped = detail::faint_line_interval(0, 19, 15);
+    if (!forward || !reverse || !clipped || forward->first != 3 || forward->last != 14 ||
+        reverse->first != forward->first || reverse->last != forward->last || clipped->first != 3 ||
+        clipped->last != 14 || detail::faint_line_interval(0, 16, 32) ||
+        detail::faint_line_interval(0, 19, 14) || detail::faint_line_interval(-19, -2, 32))
+        throw std::runtime_error("Faint edge scan interval differs at its clipping boundary");
+}
+
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
+void test_faint_line_batch() {
+    cv::Mat storage(129, 149, CV_8U);
+    const cv::Mat image = storage(cv::Rect(3, 2, 139, 121));
+    cv::RNG random(43963);
+    for (int trial = 0; trial < 320; ++trial) {
+        if (trial % 5)
+            random.fill(storage, cv::RNG::UNIFORM, 0, 256);
+        else
+            storage.setTo(100);
+        const bool horizontal = trial % 2 == 0;
+        const int stride = 1 + (trial / 2) % 5;
+        const int sign = (trial / 5) % 2 ? -1 : 1;
+        const int spread = 1 + (trial / 3) % 2;
+        const int radius = 1 + trial % 32;
+        const cv::Point2f start(1.25F, 58.5F), delta(77.F, static_cast<float>(trial % 19) - 9.F);
+        detail::FaintLineBatch batch;
+        if (!detail::score_faint_lines(image, start, delta, horizontal, 15, stride, radius, spread,
+                                       sign, batch))
+            throw std::runtime_error("interior faint scanlines declined");
+        for (int lane = 0; lane < detail::FaintLineBatch::kLanes; ++lane) {
+            const int x = 15 + lane * stride;
+            const float fraction = (x - start.x) / delta.x;
+            const float expected = std::fma(fraction, delta.y, start.y);
+            const int center = cvFloor(expected);
+            int chosen = center;
+            float best = 0;
+            const auto pixel = [&](int y) {
+                return horizontal ? image.at<uchar>(y, x) : image.at<uchar>(x, y);
+            };
+            for (int y = center - radius; y <= center + radius; ++y) {
+                const int diff = sign * (pixel(y - spread) - pixel(y + spread));
+                const float weight = diff * (1.F - .20F * std::abs(y - expected) / (radius + 1));
+                if (weight > best) {
+                    best = weight;
+                    chosen = y;
+                }
+            }
+            if (chosen != batch.selected[lane] || best != batch.strength[lane] ||
+                expected != batch.expected[lane] || fraction != batch.fraction[lane])
+                throw std::runtime_error("batched faint gradient differs from ordered scalar scan");
+        }
+    }
+    detail::FaintLineBatch batch;
+    if (detail::score_faint_lines(image, {0, 1}, {32, 0}, true, 0, 1, 4, 1, 1, batch) ||
+        detail::score_faint_lines(image, {0, 50}, {32, 0}, true, image.cols - 8, 1, 4, 1, 1, batch))
+        throw std::runtime_error("faint scanline gather crossed the view boundary");
+}
+#endif
+
 void test_noisy_crop_filter() {
     detail::NoisyCropFilter filter;
     cv::Mat expected, actual;
     cv::RNG rng(0x6f27aa08);
     for (int height : {2, 4, 6, 18, 38}) {
-        for (int width : {2, 4, 6, 16, 18, 30, 32, 34, 94}) {
+        for (int width : {2, 4, 6, 16, 18, 30, 32, 34, 38, 46, 48, 50, 62, 64, 66, 94, 96, 98}) {
             cv::Mat parent(height + 5, width + 11, CV_8UC1, cv::Scalar(255));
             auto source = parent(cv::Rect(3, 2, width, height));
             rng.fill(source, cv::RNG::UNIFORM, 0, 256);
@@ -267,11 +368,34 @@ void test_nearest_guide() {
     cv::setNumThreads(previous);
 }
 
+#if defined(__AVX2__)
+void check_streamed_ink(const cv::Mat& input, int difference, const cv::Mat& expected) {
+    cv::Mat columns, row;
+    const int words = (input.cols + 63) / 64;
+    std::vector<std::uint64_t> bits(words);
+    int rows_seen = 0;
+    detail::local_ink_rows_15<true>(
+            input, difference, columns, row, [&](int y, const std::uint8_t* pixels) {
+                if (y != rows_seen++)
+                    throw std::runtime_error("Threshold row order changed");
+                detail::pack_guide_row(pixels, input.cols, bits.data());
+                for (int x = 0; x < 64 * words; ++x) {
+                    const bool wanted =
+                            expected.at<std::uint8_t>(y, std::min(x, input.cols - 1)) != 0;
+                    if (bool((bits[x / 64] >> (x % 64)) & 1) != wanted)
+                        throw std::runtime_error("Streamed guide bit differs from the OpenCV mask");
+                }
+            });
+    if (rows_seen != input.rows || row.rows != 1)
+        throw std::runtime_error("Streamed mask did not reuse one row");
+}
+#endif
+
 void test_guide_mask() {
     cv::RNG rng(83191);
     cv::Mat mask, mean, expected;
     std::vector<std::uint8_t> scratch;
-    for (int width : {1, 3, 15, 16, 17, 31, 32, 64, 68, 191, 320}) {
+    for (int width : {1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 64, 68, 191, 320}) {
         cv::Mat backing(62, width + 14, CV_8U);
         const cv::Mat input = backing(cv::Rect(3, 4, width, 51));
         for (int iteration = 0; iteration < 12; ++iteration) {
@@ -280,6 +404,10 @@ void test_guide_mask() {
                 for (int difference : {1, 4, 36, 37, 255, 256}) {
                     cv::adaptiveThreshold(input, expected, 255, cv::ADAPTIVE_THRESH_MEAN_C,
                                           cv::THRESH_BINARY_INV, window, difference);
+#if defined(__AVX2__)
+                    if (detail::uses_local_ink_15(input, window, difference))
+                        check_streamed_ink(input, difference, expected);
+#endif
                     detail::local_ink_mask(input, window, difference, mean, mask);
                     if (cv::norm(mask, expected, cv::NORM_INF) != 0)
                         throw std::runtime_error("local proposal mask differs from adaptive mean");
@@ -289,6 +417,25 @@ void test_guide_mask() {
             cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
             if (detail::exceeds_external_limit(mask, contours.size(), scratch))
                 throw std::runtime_error("isolated witnesses overcounted exterior contours");
+        }
+    }
+    for (int height : {1, 2, 7, 15, 16}) {
+        for (int width : {15, 16, 17, 30, 31, 32, 33}) {
+            cv::Mat parent(height + 4, width + 9, CV_8U);
+            rng.fill(parent, cv::RNG::UNIFORM, 0, 256);
+            const auto guide = parent(cv::Rect(2, 1, width, height));
+            cv::Mat storage(height + 4, width + 9, CV_8U, cv::Scalar(41));
+            auto padded_mask = storage(cv::Rect(3, 1, width, height));
+            auto guarded = storage.clone();
+            for (int difference : {1, 36}) {
+                cv::adaptiveThreshold(guide, expected, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                                      cv::THRESH_BINARY_INV, 15, difference);
+                expected.copyTo(guarded(cv::Rect(3, 1, width, height)));
+                detail::local_ink_mask(guide, 15, difference, mean, padded_mask);
+                if (cv::norm(storage, guarded, cv::NORM_INF) != 0)
+                    throw std::runtime_error(
+                            "Pitched local ink mask changed a border or output byte");
+            }
         }
     }
     for (int width : {4, 32, 64, 68, 124, 256}) {
@@ -651,6 +798,55 @@ void sheared_diffuse_corners() {
     }
 }
 
+void test_current_guide_word() {
+    const cv::Size size{512, 320};
+    cv::Mat storage(size.height + 7, size.width + 17, CV_8U, cv::Scalar(0));
+    auto frame = storage(cv::Rect(3, 4, size.width, size.height));
+    const std::array<cv::Point, 2> origins{{{92, 94}, {307, 102}}};
+    const std::array<int, 2> ids{0, 586};
+    const std::array<std::uint64_t, 2> codes{0xd5d628584ULL, 0xe83be4b73ULL};
+    VideoConfig config;
+    config.faint_guide_side_px_ = size.height / 4;
+    config.refine_diffuse_edges_ = true;
+    detail::NoisyInk reader;
+    aruco3cuda::cpu::CpuCurrentGuideWordOptions options;
+    std::vector<detail::NoisyInk::UnreadRim> rims;
+    for (int state = 0; state < 3; ++state) {
+        frame.setTo(185);
+        if (state != 2) {
+            for (int j = 0; j < 2; ++j)
+                print_tag(frame, origins[j], j == 0 && state == 0 ? 22 : 142, 185, codes[j]);
+            if (state == 1)
+                cv::GaussianBlur(frame, frame, {}, 2.4, 2.4,
+                                 cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+        }
+        const auto original = reader.find_with_rims(frame, config, config.read_noise_, nullptr,
+                                                    false, &rims, 1.5F, 24);
+        const auto checked = reader.find_with_rims(frame, config, config.read_noise_, nullptr,
+                                                   false, &rims, 1.5F, 24, &options);
+        if (original.ordinary_.size() != checked.ordinary_.size() ||
+            checked.ordinary_.size() != static_cast<std::size_t>(state == 2 ? 0 : 2))
+            throw std::runtime_error("Current guide verification changed the visible words");
+        for (std::size_t j = 0; j < checked.ordinary_.size(); ++j) {
+            const auto& a = checked.ordinary_[j];
+            const auto& b = original.ordinary_[j];
+            const auto it = std::find(ids.begin(), ids.end(), a.id_);
+            if (it == ids.end() || b.id_ != a.id_)
+                throw std::runtime_error(
+                        "Current guide verification changed candidate identity or order");
+            const cv::Point2f anchor =
+                    cv::Point2f(origins[it - ids.begin()]) - cv::Point2f(.5F, .5F);
+            const std::array<cv::Point2f, 4> offsets{{{0, 0}, {96, 0}, {96, 96}, {0, 96}}};
+            for (std::size_t k = 0; k < offsets.size(); ++k) {
+                if (cv::norm(a.corners_px_[k] - anchor - offsets[k]) > 1.5 ||
+                    (state == 1 && a.corners_px_[k] != b.corners_px_[k]))
+                    throw std::runtime_error(
+                            "Current guide verification changed a diffuse or oriented corner");
+            }
+        }
+    }
+}
+
 void test_noisy_inset_outline() {
     constexpr int width = 384, height = 320;
     const std::array<cv::Point2f, 4> raster{
@@ -970,10 +1166,16 @@ void test_weak_tag_after_blank_noisy_frame() {
 }  // namespace
 
 int main() {
+    test_diffuse_crop_blur();
     test_binary_guide_median();
     cv::setNumThreads(1);
     test_diffuse_crossing();
     test_noisy_ink();
+    test_current_guide_word();
+    test_faint_line_interval();
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
+    test_faint_line_batch();
+#endif
     test_noisy_crop_filter();
     test_ordered_guide_hull();
     test_nearest_guide();

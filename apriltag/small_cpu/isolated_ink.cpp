@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "isolated_ink.hpp"
+#if defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
 #include "noisy_ink.hpp"
 
 #include "faint_guide.hpp"
+#include "faint_line_scan_avx2.hpp"
 #include "grid_alignment.hpp"
 #include "guide_average.hpp"
 #include "guide_contours.hpp"
@@ -134,20 +138,19 @@ __attribute__((target("arch=armv8.2-a+sve"))) std::pair<int, float> score_stride
 #endif
 
 bool faint_line(const cv::Mat& gray, Point a, Point b, int radius, int minimum_contrast,
-                FaintLine& line, int spread) {
+                FaintLine& line, int spread, int maximum_samples) {
     const bool horizontal = std::abs(b.x - a.x) >= std::abs(b.y - a.y);
     const auto transpose = [&](Point p) { return horizontal ? p : Point(p.y, p.x); };
     a = transpose(a);
     b = transpose(b);
     const Point delta = b - a;
-    if (std::abs(delta.x) < 14)
+    const int cols = horizontal ? gray.cols : gray.rows, rows = horizontal ? gray.rows : gray.cols;
+    const auto interval = faint_line_interval(a.x, b.x, cols);
+    if (!interval)
         return false;
     const int sign = ((delta.x > 0) == horizontal) ? 1 : -1;
-    const int cols = horizontal ? gray.cols : gray.rows, rows = horizontal ? gray.rows : gray.cols;
-    const int margin = std::max(3, cvRound(.07F * std::abs(delta.x)));
-    const int first = std::max(0, cvCeil(std::min(a.x, b.x)) + margin);
-    const int last = std::min(cols - 1, cvFloor(std::max(a.x, b.x)) - margin);
-    const int stride = std::max(1, (last - first + 300) / 300);
+    const auto [first, last] = *interval;
+    const int stride = std::max(1, (last - first + maximum_samples) / maximum_samples);
     const auto major = horizontal ? 1UL : gray.step[0], minor = horizontal ? gray.step[0] : 1UL;
 #ifdef ARUCO3_FAINT_SVE_AVAILABLE
     static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
@@ -156,7 +159,44 @@ bool faint_line(const cv::Mat& gray, Point a, Point b, int radius, int minimum_c
 #endif
     // Regress native half-intensity crossings along the major image axis.
     double count = 0, sum_t = 0, sum_t_squared = 0, sum_offset = 0, sum_t_offset = 0;
-    for (int x = first; x <= last; x += stride) {
+    const auto record = [&](int x, float t, float expected, int chosen, float best) {
+        if (best < .55F * minimum_contrast)
+            return;
+        const auto* column = gray.data + x * major;
+        const auto pixel = [&](int where) { return column[where * minor]; };
+        const int y = chosen;
+        const float left = (pixel(y - 4) + pixel(y - 3) + pixel(y - 2)) / 3.F;
+        const float right = (pixel(y + 2) + pixel(y + 3) + pixel(y + 4)) / 3.F;
+        if (sign * (left - right) < .7F * minimum_contrast)
+            return;
+        float sum = 0;
+        for (int j = -2; j <= 3; ++j)
+            sum += pixel(y + j);
+        // Integrating six native pixels estimates a fractional boundary even at low contrast.
+        const float offset_sample = y - 2.5F + (sum - 6 * right) / (left - right) - expected;
+        count += 1;
+        sum_t += t;
+        sum_t_squared += t * t;
+        sum_offset += offset_sample;
+        sum_t_offset += t * offset_sample;
+    };
+    int x = first;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
+    if (gray.step[0] <=
+        static_cast<std::size_t>((std::numeric_limits<int>::max() - 4) / gray.rows)) {
+        FaintLineBatch batch;
+        for (; last - x >= (FaintLineBatch::kLanes - 1) * stride;
+             x += FaintLineBatch::kLanes * stride) {
+            if (!score_faint_lines(gray, a, delta, horizontal, x, stride, radius, spread, sign,
+                                   batch))
+                break;
+            for (int lane = 0; lane < FaintLineBatch::kLanes; ++lane)
+                record(x + lane * stride, batch.fraction[lane], batch.expected[lane],
+                       batch.selected[lane], batch.strength[lane]);
+        }
+    }
+#endif
+    for (; x <= last; x += stride) {
         const float t = (x - a.x) / delta.x, expected = a.y + t * delta.y;
         const int center = cvFloor(expected);
         if (center - radius < 5 || center + radius >= rows - 6)
@@ -216,25 +256,9 @@ bool faint_line(const cv::Mat& gray, Point a, Point b, int radius, int minimum_c
                 best = weight;
             }
         }
-        if (best < .55F * minimum_contrast)
-            continue;
-        const int y = chosen;
-        const float left = (pixel(y - 4) + pixel(y - 3) + pixel(y - 2)) / 3.F;
-        const float right = (pixel(y + 2) + pixel(y + 3) + pixel(y + 4)) / 3.F;
-        if (sign * (left - right) < .7F * minimum_contrast)
-            continue;
-        float sum = 0;
-        for (int j = -2; j <= 3; ++j)
-            sum += pixel(y + j);
-        // Integrating six native pixels estimates a fractional boundary even at low contrast.
-        const float offset_sample = y - 2.5F + (sum - 6 * right) / (left - right) - expected;
-        count += 1;
-        sum_t += t;
-        sum_t_squared += t * t;
-        sum_offset += offset_sample;
-        sum_t_offset += t * offset_sample;
+        record(x, t, expected, chosen, best);
     }
-    if (count < 12 || count * 2 * stride < last - first ||
+    if (count < kMinimumFaintLineSamples || count * 2 * stride < last - first ||
         count * sum_t_squared - sum_t * sum_t < 1)
         return false;
     const float slope =
@@ -245,10 +269,11 @@ bool faint_line(const cv::Mat& gray, Point a, Point b, int radius, int minimum_c
 }
 
 bool fit_faint_border(const cv::Mat& gray, const Quad& q, int radius, int contrast, Quad& fit,
-                      int spread = 1) {
+                      int spread = 1, int maximum_samples = 300) {
     std::array<FaintLine, 4> lines;
     for (int i = 0; i < 4; ++i)
-        if (!faint_line(gray, q[i], q[(i + 1) % 4], radius, contrast, lines[i], spread))
+        if (!faint_line(gray, q[i], q[(i + 1) % 4], radius, contrast, lines[i], spread,
+                        maximum_samples))
             return false;
     for (int i = 0; i < 4; ++i) {
         const auto& a = lines[(i + 3) % 4];
@@ -263,16 +288,17 @@ bool fit_faint_border(const cv::Mat& gray, const Quad& q, int radius, int contra
     return true;
 }
 
-bool refine_faint(const cv::Mat& gray, Detection& tag, int radius, int contrast) {
+bool refine_faint(const cv::Mat& gray, Detection& tag, int radius, int contrast,
+                  int maximum_samples = 300, bool refine_grid = true) {
     Quad fit;
     // A diffuse transition can clear the same native contrast over four pixels.
-    if (!fit_faint_border(gray, tag.corners_px_, radius, contrast, fit) &&
-        !fit_faint_border(gray, tag.corners_px_, radius, contrast, fit, 2))
+    if (!fit_faint_border(gray, tag.corners_px_, radius, contrast, fit, 1, maximum_samples) &&
+        !fit_faint_border(gray, tag.corners_px_, radius, contrast, fit, 2, maximum_samples))
         return false;
     // A projective fit to the internal print transitions can reduce phase bias
     // when the four long outer rails have very little subpixel variation.
     Quad payload_fit = fit;
-    if (propose_faint_grid(gray, tag.id_, contrast, payload_fit)) {
+    if (refine_grid && propose_faint_grid(gray, tag.id_, contrast, payload_fit)) {
         if (auto errors = verify_payload(gray, payload_fit, tag.id_, 26, contrast, 1)) {
             tag.corners_px_ = payload_fit;
             tag.corrected_bits_ = *errors;
@@ -805,16 +831,101 @@ std::vector<Detection> IsolatedInk::find_faint(const cv::Mat& gray, const VideoC
     return found;
 }
 
+bool verify_stationary_print(const cv::Mat& gray, const Quad& seed, int contrast,
+                             const StationaryPrintConfig& config, Detection& tag) {
+    Quad fit;
+    if (!fit_faint_border(gray, seed, config.native_radius_px_, contrast, fit, 1,
+                          config.samples_per_edge_) &&
+        !fit_faint_border(gray, seed, config.native_radius_px_, contrast, fit, 2,
+                          config.samples_per_edge_))
+        return false;
+    const float residual = rail_error(gray, fit, contrast);
+    return residual >= 0 && residual <= config.maximum_rail_residual_ &&
+           read_source_quad(gray, fit, tag, 26, contrast, 1, 0, true, 1);
+}
+
 bool verify_faint_source(const cv::Mat& gray, const Quad& seed, Detection& tag, int contrast,
-                         int radius) {
-    return read_source_quad(gray, seed, tag, 26, contrast, 1, radius, true, 1) &&
-           refine_faint(gray, tag, radius, contrast);
+                         int radius, int expected_id, int preliminary_samples) {
+    if (!read_source_quad(gray, seed, tag, 26, contrast, 1, radius, true, 1))
+        return false;
+    // An exact reduced word and a matching crop word allow a bounded outer-edge
+    // fit before the caller checks geometry on the native-resolution frame.
+    if (preliminary_samples > 0 && tag.id_ == expected_id &&
+        refine_faint(gray, tag, radius, contrast, preliminary_samples, false))
+        return true;
+    return refine_faint(gray, tag, radius, contrast);
 }
 
 namespace {
 using Span = std::pair<int, int>;
 
 #if CV_SIMD128
+#if defined(__AVX512BW__)
+// Bound each column over the entire band before testing native contrast.
+void uncertain_wide(const cv::Mat& gray, int first, int last, int max_step, uchar* low, uchar* high,
+                    std::vector<Span>& ranges) {
+    const int width = gray.cols;
+    int x = 0;
+    for (; x + 64 <= width; x += 64) {
+        const auto* ptr = gray.ptr<uchar>(first) + x;
+        auto lo = _mm512_loadu_si512(ptr), hi = lo;
+        for (int y = first + 1; y < last; ++y) {
+            ptr += gray.step[0];
+            const auto row = _mm512_loadu_si512(ptr);
+            lo = _mm512_min_epu8(lo, row);
+            hi = _mm512_max_epu8(hi, row);
+        }
+        _mm512_storeu_si512(low + x, lo);
+        _mm512_storeu_si512(high + x, hi);
+    }
+    for (; x < width; ++x) {
+        int lo = 255, hi = 0;
+        for (int y = first; y < last; ++y) {
+            const int v = gray.ptr<uchar>(y)[x];
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        low[x] = static_cast<uchar>(lo);
+        high[x] = static_cast<uchar>(hi);
+    }
+    const auto append = [&](int left, int right) {
+        if (!ranges.empty() && ranges.back().second == left)
+            ranges.back().second = right;
+        else
+            ranges.emplace_back(left, right);
+    };
+    x = 0;
+    if (max_step < 0) {
+        ranges.emplace_back(0, width);
+        return;
+    }
+    if (max_step >= 255)
+        return;
+    const auto edge = _mm512_set1_epi8(static_cast<char>(max_step));
+    for (; x + 68 <= width; x += 64) {
+        const auto lo = _mm512_min_epu8(
+                _mm512_loadu_si512(low + x),
+                _mm512_min_epu8(_mm512_loadu_si512(low + x + 1), _mm512_loadu_si512(low + x + 4)));
+        const auto hi = _mm512_max_epu8(_mm512_loadu_si512(high + x),
+                                        _mm512_max_epu8(_mm512_loadu_si512(high + x + 1),
+                                                        _mm512_loadu_si512(high + x + 4)));
+        std::uint64_t bits = _mm512_cmpgt_epu8_mask(_mm512_sub_epi8(hi, lo), edge);
+        for (int i = 0; bits; ++i, bits >>= 16)
+            if (bits & 65535U)
+                append(x + 16 * i, x + 16 * i + 16);
+    }
+    const int tail_start = x;
+    for (; x < width; ++x) {
+        const int d = x + 4 < width ? 1 : -1;
+        if (std::max({high[x], high[x + d], high[x + 4 * d]}) -
+                    std::min({low[x], low[x + d], low[x + 4 * d]}) >
+            max_step) {
+            append(tail_start, width);
+            break;
+        }
+    }
+}
+#endif
 // Every pixel used by a one- or four-pixel difference lies in this band plus
 // four rows. Its column's minimum and maximum bound the actual intensity.
 // Only an inconclusive bound needs the original per-pixel and footprint tests.
@@ -951,8 +1062,13 @@ bool IsolatedInk::quiet_outside(const cv::Mat& gray, const std::vector<Detection
                                     limits.data(), limits.data() + gray.cols, ranges);
             else
 #endif
-                uncertain_ranges<4>(gray, y, std::min(end + 4, gray.rows), maximum_step,
-                                    limits.data(), limits.data() + gray.cols, ranges);
+#if defined(__AVX512BW__)
+                uncertain_wide(gray, y, std::min(end + 4, gray.rows), maximum_step, limits.data(),
+                               limits.data() + gray.cols, ranges);
+#else
+            uncertain_ranges<4>(gray, y, std::min(end + 4, gray.rows), maximum_step, limits.data(),
+                                limits.data() + gray.cols, ranges);
+#endif
             if (ranges.empty()) {
                 y = end - 1;
                 continue;

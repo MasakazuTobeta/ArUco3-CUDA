@@ -11,6 +11,8 @@
 
 #if defined(__aarch64__) && defined(__AARCH64EL__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #include <algorithm>
@@ -168,6 +170,49 @@ bool fit_edge(const cv::Mat& image, Point a, Point b, float dark, float white, E
     return true;
 }
 
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+// A compare-exchange stage operates on four adjacent samples per register.
+// The low half of each ascending subsequence keeps the smaller values.
+template <int Size, int Gap, std::size_t N>
+inline __attribute__((always_inline)) void rank_stage(float32x4_t (&lanes)[N]) {
+#pragma GCC unroll 16
+    for (std::size_t i = 0; i < N; ++i) {
+        const auto a = lanes[i];
+        if constexpr (Gap >= 4) {
+            const auto j = i ^ (Gap / 4);
+            if (i >= j)
+                continue;
+            const auto b = lanes[j];
+            const auto lo = vminq_f32(a, b), hi = vmaxq_f32(a, b);
+            const bool descending = ((4 * i) & Size) != 0;
+            lanes[i] = descending ? hi : lo;
+            lanes[j] = descending ? lo : hi;
+        } else {
+            const auto b = Gap == 1 ? vrev64q_f32(a) : vextq_f32(a, a, 2);
+            const uint32x4_t indices{0, 1, 2, 3};
+            const auto positions =
+                    vaddq_u32(vdupq_n_u32(static_cast<std::uint32_t>(4 * i)), indices);
+            const auto descending = vtstq_u32(positions, vdupq_n_u32(Size));
+            const auto upper = vtstq_u32(positions, vdupq_n_u32(Gap));
+            lanes[i] = vbslq_f32(vceqq_u32(descending, upper), vminq_f32(a, b), vmaxq_f32(a, b));
+        }
+    }
+    if constexpr (Gap > 1)
+        rank_stage<Size, Gap / 2>(lanes);
+    else if constexpr (Size < 4 * N)
+        rank_stage<Size * 2, Size>(lanes);
+}
+
+template <int Rank, std::size_t N>
+float sample_rank(const std::array<float, N>& samples) {
+    static_assert((N == 32 || N == 64) && Rank >= 0 && Rank < int(N));
+    float32x4_t lanes[N / 4];
+    for (std::size_t i = 0; i < N / 4; ++i)
+        lanes[i] = vld1q_f32(samples.data() + 4 * i);
+    rank_stage<2, 1>(lanes);
+    return vgetq_lane_f32(lanes[Rank / 4], Rank % 4);
+}
+#else
 float interior_dark_level(const std::array<float, 64>& interior) {
     // The rim fit uses the sixth-darkest sample as its ink level.
     std::array<float, 6> lowest;
@@ -186,6 +231,7 @@ float interior_dark_level(const std::array<float, 64>& interior) {
     }
     return lowest.back();
 }
+#endif
 
 template <bool Curved = false>
 bool fit_outer_border(const cv::Mat& gray, Quad& quad, int reach = 2,
@@ -227,9 +273,14 @@ bool fit_outer_border(const cv::Mat& gray, Quad& quad, int reach = 2,
         exterior[4 * y + 2] = homography.sample(gray, -.085F, t);
         exterior[4 * y + 3] = homography.sample(gray, 1.085F, t);
     }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    const float dark = sample_rank<5>(interior);
+    const float white = sample_rank<17>(exterior);
+#else
     const float dark = interior_dark_level(interior);
     std::nth_element(exterior.begin(), exterior.begin() + 17, exterior.end());
     const float white = exterior[17];
+#endif
     if (dark < 0 || white - dark < 18)
         return false;
     std::array<EdgeLine, 4> lines;
@@ -304,6 +355,26 @@ void make_dense_threshold(cv::Mat& low, const cv::Mat& high, const cv::Mat& tile
                 vst1q_u8(threshold + column, vandq_u8(vrhaddq_u8(lo, hi), eligible));
             }
         }
+#elif defined(__SSE2__)
+        if (minimum_contrast >= 0 && minimum_contrast <= 255) {
+            const auto zero = _mm_setzero_si128();
+            const auto margin = _mm_set1_epi8(static_cast<char>(minimum_contrast));
+            for (; column + 16 <= low.cols; column += 16) {
+                std::int32_t flags;
+                std::memcpy(&flags, enabled + column / 4, sizeof(flags));
+                const auto bytes = _mm_cvtsi32_si128(flags);
+                const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
+                const auto inactive = _mm_cmpeq_epi8(_mm_unpacklo_epi8(pairs, pairs), zero);
+                const auto lo =
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(threshold + column));
+                const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(upper + column));
+                const auto distance = _mm_subs_epu8(hi, lo);
+                const auto flat = _mm_cmpeq_epi8(_mm_subs_epu8(distance, margin), zero);
+                const auto result =
+                        _mm_andnot_si128(_mm_or_si128(inactive, flat), _mm_avg_epu8(hi, lo));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(threshold + column), result);
+            }
+        }
 #endif
         for (; column < low.cols; ++column) {
             const int lo = threshold[column], hi = upper[column];
@@ -312,33 +383,66 @@ void make_dense_threshold(cv::Mat& low, const cv::Mat& high, const cv::Mat& tile
         }
     }
 }
-#if defined(__aarch64__) && defined(__AARCH64EL__)
+}  // namespace
+
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
 void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
                      std::vector<std::uint64_t>& packed) {
     const int words = (gray.cols + 63) / 64;
     packed.resize(static_cast<std::size_t>(words) * gray.rows);
+#if defined(__SSE2__)
+    // Flipping the sign bit orders unsigned Gray8 samples for the signed SSE2 comparison.
+    const auto bias = _mm_set1_epi8(-128);
+    const auto below = [bias](const std::uint8_t* data, __m128i threshold) -> std::uint64_t {
+        const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data));
+        return _mm_movemask_epi8(_mm_cmpgt_epi8(threshold, _mm_xor_si128(pixels, bias)));
+    };
+#else
     const GrayComparisonBits bits;
+#endif
     for (int tile_y = 0; tile_y < thresholds.rows; ++tile_y) {
         const auto* row_levels = thresholds.ptr<std::uint8_t>(tile_y);
         const int first = 4 * tile_y;
         const int last = std::min(first + 4, gray.rows);
         int x = 0;
-        for (; x + 64 <= gray.cols; x += 64) {
-            const auto level = vld1q_u8(row_levels + x / 4);
+        // Overlap the preceding word when a tail contains at least one full
+        // four-pixel threshold cell. Both loads stay inside their source rows.
+        const int aligned_end = gray.cols & ~3;
+        for (; x + 64 <= gray.cols || (x > 0 && gray.cols - x >= 4); x += 64) {
+            const int base = std::min(x, aligned_end - 64);
+#if defined(__SSE2__)
+            const auto levels =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_levels + base / 4));
+            const auto signed_levels = _mm_xor_si128(levels, bias);
+            const auto lo = _mm_unpacklo_epi8(signed_levels, signed_levels);
+            const auto hi = _mm_unpackhi_epi8(signed_levels, signed_levels);
+            const auto a = _mm_unpacklo_epi8(lo, lo), b = _mm_unpackhi_epi8(lo, lo);
+            const auto c = _mm_unpacklo_epi8(hi, hi), d = _mm_unpackhi_epi8(hi, hi);
+            const bool empty =
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(levels, _mm_setzero_si128())) == 0xffff;
+            const auto pack = [&](const std::uint8_t* row) {
+                return below(row, a) | (below(row + 16, b) << 16) | (below(row + 32, c) << 32) |
+                       (below(row + 48, d) << 48);
+            };
+#else
+            const auto level = vld1q_u8(row_levels + base / 4);
             const auto low = vzip1q_u8(level, level);
             const auto high = vzip2q_u8(level, level);
             const auto a = vzip1q_u8(low, low), b = vzip2q_u8(low, low);
             const auto c = vzip1q_u8(high, high), d = vzip2q_u8(high, high);
-            if (vmaxvq_u8(level) == 0) {
-                for (int y = first; y < last; ++y)
-                    packed[std::size_t(y) * words + x / 64] = 0;
-                continue;
-            }
+            const bool empty = vmaxvq_u8(level) == 0;
+            const auto pack = [&](const std::uint8_t* row) {
+                return bits.pack(vcltq_u8(vld1q_u8(row), a), vcltq_u8(vld1q_u8(row + 16), b),
+                                 vcltq_u8(vld1q_u8(row + 32), c), vcltq_u8(vld1q_u8(row + 48), d));
+            };
+#endif
             for (int y = first; y < last; ++y) {
-                const auto* row = gray.ptr<std::uint8_t>(y) + x;
-                packed[std::size_t(y) * words + x / 64] =
-                        bits.pack(vcltq_u8(vld1q_u8(row), a), vcltq_u8(vld1q_u8(row + 16), b),
-                                  vcltq_u8(vld1q_u8(row + 32), c), vcltq_u8(vld1q_u8(row + 48), d));
+                const auto* row = gray.ptr<std::uint8_t>(y);
+                std::uint64_t word = empty ? 0 : pack(row + base) >> (x - base);
+                if (base != x)
+                    for (int i = aligned_end; i < gray.cols; ++i)
+                        word |= std::uint64_t{row[i] < row_levels[i / 4]} << (i - x);
+                packed[std::size_t(y) * words + x / 64] = word;
             }
         }
         if (x < gray.cols) {
@@ -354,8 +458,6 @@ void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
     }
 }
 #endif
-
-}  // namespace
 
 void dense_midrange_mask(const cv::Mat& gray, cv::Mat& low, const cv::Mat& high,
                          const cv::Mat& tiles, int minimum_contrast, cv::Mat& mask) {
@@ -442,7 +544,7 @@ void DenseBoardSearch::make_mask(const cv::Mat& gray) {
             check_sample(x);
     }
     cv::dilate(tiles_, tiles_, cv::getStructuringElement(cv::MORPH_RECT, {9, 9}));
-#if defined(__aarch64__) && defined(__AARCH64EL__)
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
     make_dense_threshold(low_, high_, tiles_, config_.minimum_tile_contrast_);
     pack_dense_mask(gray, low_, packed_mask_);
 #else
@@ -496,26 +598,32 @@ Decode DenseBoardSearch::read_soft(const cv::Mat& gray, const Quad& quad) const 
     Decode best;
     // Correct sensor blur in cell coordinates; competing assignments across settings disqualify the
     // quad.
-    for (float sharpen : {.15F, .40F})
-        for (float fraction : {.46F, .34F}) {
-            MarkerCode code = 0;
-            for (int y = 2; y < 8; ++y)
-                for (int x = 2; x < 8; ++x) {
-                    const float v = samples[y][x];
-                    const float filtered =
-                            v + sharpen * (4 * v - samples[y - 1][x] - samples[y + 1][x] -
-                                           samples[y][x - 1] - samples[y][x + 1]);
-                    code |= MarkerCode(filtered > black + fraction * (white - black))
-                            << ((y - 2) * 6 + x - 2);
-                }
-            const auto [word, distance] = CodeIndex::match(code);
-            if (word < 0 || distance > config_.maximum_corrected_bits_)
-                continue;
-            if (best.id >= 0 && word != 4 * best.id + best.rotation)
-                return {};
-            if (distance < best.distance)
-                best = {word / 4, word % 4, distance, true};
+    std::array<MarkerCode, 4> codes{};
+    const float thresholds[]{black + .46F * (white - black), black + .34F * (white - black)};
+    for (int y = 2; y < 8; ++y) {
+        for (int x = 2; x < 8; ++x) {
+            const float v = samples[y][x];
+            const float lap = 4 * v - samples[y - 1][x] - samples[y + 1][x] - samples[y][x - 1] -
+                              samples[y][x + 1];
+            const float a = v + .15F * lap, b = v + .40F * lap;
+            const int bit = (y - 2) * 6 + x - 2;
+            codes[0] |= MarkerCode(a > thresholds[0]) << bit;
+            codes[1] |= MarkerCode(a > thresholds[1]) << bit;
+            codes[2] |= MarkerCode(b > thresholds[0]) << bit;
+            codes[3] |= MarkerCode(b > thresholds[1]) << bit;
         }
+    }
+    for (auto at = codes.begin(); at != codes.end(); ++at) {
+        if (std::find(codes.begin(), at, *at) != at)
+            continue;
+        const auto [word, distance] = CodeIndex::match(*at, config_.maximum_corrected_bits_);
+        if (word < 0)
+            continue;
+        if (best.id >= 0 && word != 4 * best.id + best.rotation)
+            return {};
+        if (distance < best.distance)
+            best = {word / 4, word % 4, distance, true};
+    }
     return best;
 }
 
@@ -654,14 +762,17 @@ Decode DenseBoardSearch::read_candidate(const cv::Mat& gray, Quad& quad, float s
     return best;
 }
 
-const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool verify_seeds) {
+const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool verify_seeds,
+                                                       int minimum_box_area_px2,
+                                                       const std::vector<Quad>* known) {
     validate_image(gray);
     detections_.clear();
     if (gray.cols < 8 || gray.rows < 8)
         return detections_;
+    this->supplemental_.minimum_box_area_samples_ = minimum_box_area_px2;
     make_mask(gray);
-#if defined(__aarch64__) && defined(__AARCH64EL__)
-    search_.extract_packed(gray, packed_mask_, components_, polygons_, &supplemental_);
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
+    search_.extract_packed(gray.size(), packed_mask_, components_, polygons_, &supplemental_);
 #else
     search_.extract(mask_, components_, polygons_, &supplemental_);
 #endif
@@ -670,6 +781,7 @@ const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool
         polygons_.push_back(std::move(quad));
     if (polygons_.size() < config_.minimum_candidates_)
         return detections_;
+    std::size_t skipped = 0;
     for (std::size_t i = 0; i < polygons_.size(); ++i) {
         const auto& polygon = polygons_[i];
         const float area = static_cast<float>(cv::contourArea(polygon));
@@ -692,6 +804,12 @@ const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool
         const float side = std::sqrt(area);
         if ((verify_seeds || i >= ordinary) && !has_candidate_rim(gray, quad))
             continue;
+        if (known && std::any_of(known->begin(), known->end(), [&](const Quad& seed) {
+                return close_quad(quad, seed, .12F * shortest, .20F * shortest, false);
+            })) {
+            ++skipped;
+            continue;
+        }
         auto match = read_candidate(gray, quad, side, verify_seeds);
         if (match.id < 0)
             continue;
@@ -717,6 +835,9 @@ const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool
             canonical[j] = quad[(j + 4 - match.rotation) % 4];
         detections_.push_back({match.id, canonical, match.distance});
     }
+    // Planar refinement uses all independent observations, including current seed duplicates.
+    if (skipped && detections_.size() + skipped >= config_.minimum_planar_tags_)
+        return detect(gray, verify_seeds, minimum_box_area_px2);
     if (detections_.size() < config_.minimum_planar_tags_ ||
         (config_.maximum_planar_correction_px_ == 0 &&
          config_.maximum_lattice_center_shift_px_ == 0))

@@ -6,11 +6,37 @@
 
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
 namespace aruco3cuda::apriltag_small_cpu::detail {
+
+constexpr int kMinimumFaintLineSamples = 12;
+
+struct FaintLineInterval {
+    int first, last;
+};
+
+// Major-axis positions available to fit an individual faint edge.
+inline std::optional<FaintLineInterval> faint_line_interval(float from, float to, int extent) {
+    const float span = std::abs(to - from);
+    if (span < 14)
+        return std::nullopt;
+    const int margin = std::max(3, cvRound(.07F * span));
+    const int first = std::max(0, cvCeil(std::min(from, to)) + margin);
+    const int last = std::min(extent - 1, cvFloor(std::max(from, to)) - margin);
+    if (last - first + 1 < kMinimumFaintLineSamples)
+        return std::nullopt;
+    return FaintLineInterval{first, last};
+}
 
 // Refines the returned corners only after checking the same native payload and rotation.
 void refine_diffuse_tags(const cv::Mat& gray, int minimum_contrast, std::vector<Detection>& tags,
                          float maximum_reseed_cells);
+
+bool verify_stationary_print(const cv::Mat& gray, const std::array<cv::Point2f, 4>& seed,
+                             int contrast, const StationaryPrintConfig& config, Detection& tag);
 
 enum class FaintGuide { exterior, adaptive_fallback, sparse };
 

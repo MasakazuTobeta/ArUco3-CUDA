@@ -332,7 +332,7 @@ def generate(manifest_path, output, split, size):
     print(output.name, len(scenes), sum(len(x['markers']) for x in scenes), flush=True)
 
 
-def generate_transients(output):
+def generate_transients(output, seed=None):
     """Create brief appearances, same-ID copies and low-contrast fade-ins."""
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
@@ -346,6 +346,18 @@ def generate_transients(output):
         'fade': [(1, 30, 372, 178, 48, 0.035), (13, 33, 205, 320, 32, 0.035)],
         'duplicate-id': [(1, 14, 90, 145, 48, 1.0), (5, 20, 512, 370, 36, 1.0)],
     }
+    angles = {clip: [13.0] * len(episodes) for clip, episodes in schedules.items()}
+    first_id, repeated_id = 123, 282
+    if seed is not None:
+        rng = np.random.default_rng(seed)
+        x_phase, y_phase = rng.uniform(-np.pi, np.pi, size=2)
+        background = 150 + 8 * np.sin(x / 33 + x_phase) + 6 * np.cos(y / 47 + y_phase)
+        first_id, repeated_id = (int(v) for v in rng.choice(len(code) - 1, 2, replace=False))
+        for clip, episodes in schedules.items():
+            schedules[clip] = [(start, stop, cx + rng.uniform(-32, 32), cy + rng.uniform(-32, 32),
+                                size * rng.uniform(.8, 1.25), opacity)
+                               for start, stop, cx, cy, size, opacity in episodes]
+            angles[clip] = rng.uniform(-30, 30, size=len(episodes))
     scenes = []
     for clip, episodes in schedules.items():
         previously_visible = set()
@@ -356,8 +368,8 @@ def generate_transients(output):
                 if not start <= i <= end:
                     continue
                 velocity = 0.0 if clip == 'fade' else 0.2
-                corners = quad((cx + (i - start) * velocity, cy), side, 13.0, True)
-                marker_id = 282 if clip == 'duplicate-id' else 123 + j
+                corners = quad((cx + (i - start) * velocity, cy), side, angles[clip][j], True)
+                marker_id = repeated_id if clip == 'duplicate-id' else first_id + j
                 original = image.copy()
                 render(image, corners, code[marker_id], 'normal')
                 if clip == 'fade':
@@ -481,6 +493,7 @@ if __name__ == '__main__':
     motion.add_argument('--height', type=int, choices=RESOLUTIONS, required=True)
     transient = modes.add_parser('transients', help='render short appearances and fading tags')
     transient.add_argument('output', type=Path)
+    transient.add_argument('--seed', type=int, help='vary IDs, positions, scale, angle and background phase')
     pan = modes.add_parser('pan-entries', help='pan a camera over stationary tags entering from each boundary')
     pan.add_argument('output', type=Path)
     pan.add_argument('--split', choices=('dev', 'held', 'large', 'photometric'), required=True)
@@ -489,6 +502,6 @@ if __name__ == '__main__':
     if args.mode == 'motion':
         generate(args.photos, args.output, args.split, args.height)
     elif args.mode == 'transients':
-        generate_transients(args.output)
+        generate_transients(args.output, args.seed)
     else:
         generate_pan_entries(args.output, args.split)

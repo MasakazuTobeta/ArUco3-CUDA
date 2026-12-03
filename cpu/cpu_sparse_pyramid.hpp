@@ -10,6 +10,10 @@
 
 namespace aruco3cuda::cpu::detail {
 
+/// Warp a Gray8 source into canonical coordinates with nearest-neighbor sampling and a zero border.
+void warp_canonical(const cv::Mat& image, cv::Mat& canonical, const cv::Mat& forward,
+                    cv::Size size);
+
 /// Demand-generated pyramid regions and monitored subpixel refinement.
 /// Ownership: owns regional image buffers, masks and coordinate maps; borrows inputs per call.
 /// Synchronization: synchronous host operations; one instance per worker is required.

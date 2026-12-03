@@ -124,6 +124,10 @@ struct BorderConfig {
     int grid_refinement_passes_ = 2;
     /// Restrict the preliminary grid fit to candidates with payload errors.
     bool fit_only_corrected_candidates_ = false;
+    /// Use packed border tracing and retain OpenCV RETR_LIST candidate order.
+    bool packed_contours_ = false;
+    /// Stop after a verified grid update moves every guide corner by at most this distance.
+    float refinement_convergence_px_ = 0.F;
 };
 
 /// Limits for verified local recovery after ordinary discovery on a video frame.

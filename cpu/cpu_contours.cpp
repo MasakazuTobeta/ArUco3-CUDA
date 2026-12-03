@@ -4,6 +4,7 @@
 // This version uses one sequential scan per independent threshold window,
 // reusable storage, and quadrilateral filtering before output materialization.
 #include "cpu_contours.hpp"
+#include "bounded_quad_approximation.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -46,8 +47,20 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
     if (length < minimum || length > maximum) {
         return;
     }
-    cv::approxPolyDP(trace, this->approximation_,
-                     static_cast<double>(length) * config.polygonal_approx_accuracy_rate_, true);
+    const double epsilon = static_cast<double>(length) * config.polygonal_approx_accuracy_rate_;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Consecutive points are unit steps, so paths of this length also meet
+    // the signed integer distance bound for the exact approximation.
+    constexpr int maximum_fast_chain = 2048;
+    if (length >= 4 && length <= static_cast<std::size_t>(maximum_fast_chain)) {
+        if (!apriltag_small_cpu::detail::approximate_closed_bounded<4, 4, maximum_fast_chain>(
+                    trace, epsilon, this->approximation_))
+            return;
+    } else
+#endif
+    {
+        cv::approxPolyDP(trace, this->approximation_, epsilon, true);
+    }
     if (this->approximation_.size() != 4U || !cv::isContourConvex(this->approximation_)) {
         return;
     }

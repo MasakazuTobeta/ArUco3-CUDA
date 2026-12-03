@@ -6,13 +6,26 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "aruco3cuda/config.hpp"
 #include "aruco3cuda/status.hpp"
+#include "cpu_exposure_bracket.hpp"
 
 namespace aruco3cuda::cpu {
+
+/// Coarser dark-component proposals alongside the fine local threshold mask.
+/// Ownership: stores its settings by value.
+/// Synchronization: plain host values.
+/// Example input: default stride. Example output: one coarse sample per four fine-plane pixels.
+struct CpuCoarseComponentOptions {
+    int stride_ = 4;  ///< In fine-plane pixels; the native footprint also includes its stride.
+    int threshold_ = 110;
+    int minimum_ring_matches_ = 20;  ///< Number of positive native border samples, out of 32.
+    float minimum_ring_contrast_ = 10.F;
+};
 
 /// Independently selectable CPU experiments. False selects the compatibility implementation.
 /// Ownership: holds values only and owns no external resource.
@@ -22,6 +35,7 @@ namespace aruco3cuda::cpu {
 struct CpuOptions {
     bool reuse_pyramid_ = true;
     bool packed_dictionary_ = true;
+    /// Preindex exact words and eligible bounded-Hamming searches at initialization.
     bool exact_dictionary_lookup_ = true;
     bool fused_cells_ = true;
     bool multiwindow_threshold_ = true;
@@ -47,17 +61,29 @@ struct CpuOptions {
     bool profile_stages_ = false;
     /// Opt-in projective refinement for tag36h11 with one border cell. Zero disables it.
     int decoded_grid_radius_px_ = 0;
-    /// Sample the original image for tag36h11 payloads and corner fitting.
+    /// Use six samples per decoded transition and a second fit after initial convergence.
+    bool dense_decoded_grid_ = false;
+    /// Sample the original image for tag36h11 or exposure-bracket payloads and corner fitting.
     bool decode_at_source_resolution_ = false;
     /// With source-resolution decoding, use a 2x2 average on a grid of 2..8 pixels.
     /// Zero uses the configured ArUco3 segmentation resize.
     int candidate_box_stride_px_ = 0;
     /// Add a bright exterior only during candidate search at the frame edge.
     bool search_frame_edges_ = false;
+    /// For stride-two or stride-three native decoding, propose components from a local 3x3 dark
+    /// mask. Each 16x16 sampled tile needs this many contrast transitions in all four scan
+    /// directions. Zero uses the usual adaptive-window contour proposals.
+    int local_component_min_transitions_ = 0;
+    int local_component_min_side_ = 4;  ///< Minimum component extent in fine-plane samples.
+    std::optional<CpuCoarseComponentOptions> coarse_components_;
+    int local_component_contrast_ = 20;    ///< Minimum directional Gray8 difference.
+    int local_component_max_side_ = 2000;  ///< Maximum component extent in sampled pixels.
     /// Total original-image area considered by supplemental edge searches in one frame.
     std::size_t frame_edge_max_pixels_ = 720000U;
     /// Sampled adjacent-pixel transition fraction for packed contour scans. Zero disables them.
     double packed_contour_transition_fraction_ = 1.0 / 16.0;
+    /// Use dark, midtone and light masks to propose quads directly in the supplied image.
+    std::optional<CpuExposureBracketOptions> exposure_bracket_;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.
@@ -87,6 +113,11 @@ struct CpuResult {
     std::size_t candidate_count_ = 0;
     CpuStageTimes stage_times_;
 };
+
+namespace detail {
+class CpuRepeatedPrintSearch;
+struct DistantPrintRegions;
+}  // namespace detail
 
 /// Experimental CPU detector with no CUDA execution or runtime dependency.
 ///
@@ -129,6 +160,11 @@ public:
     Status detect(const cv::Mat& image, CpuResult* out, std::string* out_message = nullptr);
 
 private:
+    friend class CpuTag36h11VideoDetector;
+    friend class detail::CpuRepeatedPrintSearch;
+    Status detect_with_regions(const cv::Mat& image, CpuResult* out, std::string* out_message,
+                               detail::DistantPrintRegions* regions,
+                               const std::vector<std::array<cv::Point2f, 4>>* known = nullptr);
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

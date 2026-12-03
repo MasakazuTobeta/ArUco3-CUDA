@@ -14,6 +14,10 @@
 #include <sys/auxv.h>
 #elif defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
+#if (defined(__clang__) && __clang_major__ >= 16) || (!defined(__clang__) && __GNUC__ >= 12)
+#include <cpuid.h>
+#define ARUCO3_HAVE_AVXVNNI_INTRINSICS 1
+#endif
 #endif
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
@@ -82,6 +86,7 @@ inline void average_arm_rows(const cv::Mat& source, cv::Size complete, cv::Mat& 
     }
 }
 
+template <bool prefetch_future_rows>
 __attribute__((target("arch=armv8.2-a+dotprod"))) void average_arm(const cv::Mat& gray,
                                                                    cv::Size complete,
                                                                    cv::Mat& guide) {
@@ -116,6 +121,18 @@ __attribute__((target("arch=armv8.2-a+dotprod"))) void average_arm(const cv::Mat
                 __builtin_prefetch(b + offset + kLookaheadBytes);
                 __builtin_prefetch(c + offset + kLookaheadBytes);
                 __builtin_prefetch(d + offset + kLookaheadBytes);
+            }
+            // Bring later source rows into cache while accumulating this group.
+            // The four rows of the current group are separate forward streams.
+            constexpr int kAheadGroups = 2;
+            if constexpr (prefetch_future_rows) {
+                if (complete.height - y > kAheadGroups) {
+                    const auto* future = a + kAheadGroups * kBlock * step + offset;
+                    __builtin_prefetch(future);
+                    __builtin_prefetch(future + step);
+                    __builtin_prefetch(future + 2 * step);
+                    __builtin_prefetch(future + 3 * step);
+                }
             }
             const auto low = round_eight(sum_four(offset), sum_four(offset + 16));
             const auto high = round_eight(sum_four(offset + 32), sum_four(offset + 48));
@@ -182,12 +199,21 @@ __attribute__((target("arch=armv8.2-a+dotprod"))) void average_and_sample(const 
     }
 }
 #elif defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2"))) inline void store_eight_means(__m256i sum, Pixel* dst) {
+    const auto one = _mm256_set1_epi32(1);
+    const auto seven = _mm256_set1_epi32(7);
+    const auto parity = _mm256_and_si256(_mm256_srli_epi32(sum, 4), one);
+    const auto rounded =
+            _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(sum, seven), parity), 4);
+    const auto words =
+            _mm_packus_epi32(_mm256_castsi256_si128(rounded), _mm256_extracti128_si256(rounded, 1));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), _mm_packus_epi16(words, _mm_setzero_si128()));
+}
+
 __attribute__((target("avx2"))) void average_avx2(const cv::Mat& gray, cv::Size complete,
                                                   cv::Mat& guide) {
     const auto ones8 = _mm256_set1_epi8(1);
     const auto ones16 = _mm256_set1_epi16(1);
-    const auto one = _mm256_set1_epi32(1);
-    const auto seven = _mm256_set1_epi32(7);
     const std::size_t step = gray.step[0];
     for (int y = 0; y < complete.height; ++y) {
         const auto* row = gray.ptr<Pixel>(kBlock * y);
@@ -202,17 +228,51 @@ __attribute__((target("avx2"))) void average_avx2(const cv::Mat& gray, cv::Size 
                                          _mm256_maddubs_epi16(_mm256_loadu_si256(src), ones8));
             }
             const auto sum = _mm256_madd_epi16(pairs, ones16);
-            const auto parity = _mm256_and_si256(_mm256_srli_epi32(sum, 4), one);
-            const auto rounded =
-                    _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(sum, seven), parity), 4);
-            const auto words = _mm_packus_epi32(_mm256_castsi256_si128(rounded),
-                                                _mm256_extracti128_si256(rounded, 1));
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + x),
-                             _mm_packus_epi16(words, _mm_setzero_si128()));
+            store_eight_means(sum, dst + x);
         }
         average_tail(row, step, x, complete.width, dst);
     }
 }
+#ifdef ARUCO3_HAVE_AVXVNNI_INTRINSICS
+bool has_avx_vnni() {
+    // The caller has already checked OS support for AVX2 registers.
+    static const bool available = [] {
+        unsigned eax, ebx, ecx, edx;
+        return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && eax >= 1 &&
+               __get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx) && (eax & bit_AVXVNNI) != 0;
+    }();
+    return available;
+}
+
+__attribute__((target("avx2,avxvnni"))) void average_vnni(const cv::Mat& gray, cv::Size complete,
+                                                          cv::Mat& guide) {
+    const auto ones8 = _mm256_set1_epi8(1);
+    const std::size_t step = gray.step[0];
+    for (int y = 0; y < complete.height; ++y) {
+        const auto* row = gray.ptr<Pixel>(kBlock * y);
+        auto* dst = guide.ptr<Pixel>(y);
+        int x = 0;
+        for (; complete.width - x >= 8; x += 8) {
+            // Keep the four native row streams moving across row-group boundaries.
+            // Each prefetch covers the two consecutive 32-byte loads in a cache line.
+            constexpr int kAheadGroups = 2;
+            if (complete.width >= 128 && complete.height - y > kAheadGroups && x % 16 == 0) {
+                const auto* future = row + kAheadGroups * kBlock * step + kBlock * x;
+                for (int dy = 0; dy < kBlock; ++dy)
+                    _mm_prefetch(reinterpret_cast<const char*>(future + dy * step), _MM_HINT_T0);
+            }
+            const auto* block = row + kBlock * x;
+            auto sum = _mm256_setzero_si256();
+            for (int dy = 0; dy < kBlock; ++dy) {
+                const auto* src = reinterpret_cast<const __m256i*>(block + dy * step);
+                sum = _mm256_dpbusd_avx_epi32(sum, _mm256_loadu_si256(src), ones8);
+            }
+            store_eight_means(sum, dst + x);
+        }
+        average_tail(row, step, x, complete.width, dst);
+    }
+}
+#endif
 #endif
 
 bool average_vector([[maybe_unused]] const cv::Mat& gray, [[maybe_unused]] cv::Size complete,
@@ -221,20 +281,30 @@ bool average_vector([[maybe_unused]] const cv::Mat& gray, [[maybe_unused]] cv::S
         return false;
 #if defined(__aarch64__) && defined(__linux__) && defined(__AARCH64EL__)
     const bool has_dot = has_arm_dot_product();
-    constexpr int kStreamingMinimumWidth = 512;
-    constexpr int kStreamingMinimumHeight = 256;
+    constexpr int kStreamingMinimumWidth = 256;
+    constexpr int kStreamingMinimumHeight = 144;
     if (has_dot && complete.width >= kStreamingMinimumWidth &&
         complete.height >= kStreamingMinimumHeight && complete.width % 16 == 0) {
         average_arm_rows(gray, complete, guide);
         return true;
     }
     if (has_dot && complete.width >= 16) {
-        average_arm(gray, complete, guide);
+        constexpr std::size_t kPrefetchMinimumPixels = 512U * 1024U;
+        if (gray.total() >= kPrefetchMinimumPixels)
+            average_arm<true>(gray, complete, guide);
+        else
+            average_arm<false>(gray, complete, guide);
         return true;
     }
 #elif defined(__x86_64__) && defined(__GNUC__)
     if (_MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST && __builtin_cpu_supports("avx2") &&
         complete.width >= 8) {
+#ifdef ARUCO3_HAVE_AVXVNNI_INTRINSICS
+        if (has_avx_vnni()) {
+            average_vnni(gray, complete, guide);
+            return true;
+        }
+#endif
         average_avx2(gray, complete, guide);
         return true;
     }

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from compare_napa_cpu import parse_run, rmse, score
+from compare_napa_cpu import align_origins, parse_run, rmse, score
 
 
 def digest(path):
@@ -151,18 +151,6 @@ def quality(scenes, observed, scorer, labels):
                             reference_rmse=rmse(matches[route], shared & keys))
                 for start, keys in sorted(by_angle.items())}
     return dict(required=len(required), counts=counts, comparisons=comparisons)
-
-
-def align_origins(observed, label_origin):
-    """Express outputs in the manifest's declared pixel origin under the calibrated API settings."""
-    if label_origin not in ('pixel-center', 'pixel-corner'):
-        raise ValueError('An independently known reference origin is required')
-    offsets = {'project': 0., 'napa': 0., 'cuapriltags': 0., 'opencv': -.5}
-    if label_origin == 'pixel-corner':
-        offsets = {r: d+.5 for r,d in offsets.items()}
-    return {route: {name: [{**tag, 'corners': [value+offsets[route] for value in tag['corners']]}
-                           for tag in tags] for name,tags in output.items()}
-            for route,output in observed.items()}
 
 
 def main():

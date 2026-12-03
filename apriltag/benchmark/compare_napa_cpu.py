@@ -16,6 +16,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'evaluation'))
 from score import rmse, score
 
 
+# ArUco modes use dedicated replay flags. The base mode needs no flag.
+ARUCO_VIDEO_FLAGS = {
+    'aruco-video': (),
+    'aruco-video-source-grid': ('--source-grid',),
+    'aruco-video-small-regions': ('--small-regions',),
+    'aruco-video-local-components': ('--local-components',),
+    'aruco-video-boundary-guide': ('--boundary-guide',),
+    'aruco-video-budgeted': ('--budgeted',),
+    'aruco-video-returning-views': ('--returning-views',),
+}
+
+
 def run_napa(warmup, passes, paths, min_tag_px, max_detections):
     import numpy as np
     from PIL import Image
@@ -70,13 +82,35 @@ def parse_run(text, names, passes):
     return observations, summary
 
 
+def align_origins(observed, label_origin):
+    """Express outputs in the manifest's declared pixel origin under the calibrated API settings."""
+    if label_origin not in ('pixel-center', 'pixel-corner'):
+        raise ValueError('An independently known reference origin is required')
+    offsets = {'project': 0., 'napa': 0., 'cuapriltags': 0., 'opencv': -.5}
+    origin_shift = .5 if label_origin == 'pixel-corner' else 0.
+    aligned = {}
+    for route, frames in observed.items():
+        offset = offsets[route] + origin_shift
+        aligned[route] = {
+            name: [{**tag, 'corners': [value + offset for value in tag['corners']]}
+                   for tag in tags]
+            for name, tags in frames.items()
+        }
+    return aligned
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('manifest', type=Path)
     parser.add_argument('--native', type=Path, required=True)
     parser.add_argument('--scorer', type=Path, required=True)
+    parser.add_argument('--label-origin', choices=('as-published', 'pixel-center', 'pixel-corner'),
+                        default='as-published', help='coordinate convention of the supplied labels')
     parser.add_argument('--stride', type=int, choices=(0, *range(2, 9)), required=True)
-    parser.add_argument('--search', choices=('components', 'sampled-contours', 'auto', 'video'), help='small CPU candidate search')
+    parser.add_argument('--search', choices=('components', 'sampled-contours', 'exposure-bracket',
+                                             'auto', 'video', 'stationary-video', *ARUCO_VIDEO_FLAGS),
+                        help='project CPU search route')
     parser.add_argument('--border', action='store_true', help='add bounded native frame-edge search')
     parser.add_argument('--recover', action='store_true', help='verify local video candidates after ordinary search')
     parser.add_argument('--alternate-contours', type=int,
@@ -99,8 +133,13 @@ def main():
     if args.alternate_contours is not None and (args.search != 'components' or not args.recover or
                                                  args.stride != 2 or not 0 <= args.alternate_contours <= 255):
         parser.error('alternate contours require component search, stride 2, --recover, and a threshold from 0 to 255')
-    if args.search == 'video' and (args.stride != 2 or args.recover or args.border):
+    if args.search in ('video', 'stationary-video') and (args.stride != 2 or args.recover or args.border):
         parser.error('video search requires stride 2 and owns its recovery')
+    aruco_video = args.search in ARUCO_VIDEO_FLAGS
+    if aruco_video and (args.stride != 0 or args.recover or args.border):
+        parser.error('ArUco video uses the configured search scale with stride 0')
+    if args.search == 'exposure-bracket' and (args.stride != 0 or args.border or args.recover):
+        parser.error('exposure-bracket requires stride 0 and stateless acquisition')
     if args.search == 'auto' and args.stride != 3:
         parser.error('automatic search requires stride 3')
     if args.grid_radius is not None and (args.search != 'components' or
@@ -124,7 +163,9 @@ def main():
     if any(args.out.iterdir()):
         parser.error('output directory must be empty')
     project = [str(args.native.resolve())]
-    if args.search is not None:
+    if aruco_video:
+        project.extend(ARUCO_VIDEO_FLAGS[args.search])
+    elif args.search is not None:
         project.extend(['--search', args.search])
     if args.grid_radius is not None:
         project.extend(['--grid-radius', str(args.grid_radius)])
@@ -158,6 +199,9 @@ def main():
               'warmup': args.warmup, 'passes': args.passes, 'processes_per_route': args.repeats,
               'stride_px': args.stride, 'napa_min_tag_px': args.napa_min_tag_px,
               'napa_max_detections': args.napa_max_detections}
+    if args.label_origin != 'as-published':
+        first = align_origins(first, args.label_origin)
+        result['label_origin'] = args.label_origin
     if args.border:
         result['border'] = True
     if args.recover:
@@ -172,8 +216,9 @@ def main():
             result['threshold'] = 148 if args.threshold is None else args.threshold
     required = {(scene['name'], i) for scene in scenes
                 for i in range(len(scene.get('markers', [])))}
+    video_scoring = args.search == 'video' or aruco_video
     scoring_scenes = scenes
-    if args.search == 'video' and annotated:
+    if video_scoring and annotated:
         scoring_scenes = [{**scene, 'markers': scene['markers'] + scene.get('partial_markers', [])}
                           for scene in scenes]
     confirmed = {}
@@ -184,7 +229,7 @@ def main():
             matches[route], _, quality = score(scoring_scenes, first[route], str(args.scorer.resolve()))
             confirmed[route] = ((required & matches[route].keys())
                                 - set(quality['id_errors']) - set(quality['rotation_errors']))
-            if args.search == 'video':
+            if video_scoring:
                 quality['required'] = len(required)
                 quality['confirmed_required'] = len(confirmed[route])
                 quality['stale_outputs'] = sum(
@@ -194,7 +239,7 @@ def main():
             quality = {'returned': sum(map(len, first[route].values()))}
         result[route] = {**summary, **quality}
     if annotated:
-        comparable = confirmed if args.search == 'video' else {
+        comparable = confirmed if video_scoring else {
             route: matched.keys() for route, matched in matches.items()}
         common = comparable['napa'] & comparable['project']
         result['shared'] = {'count': len(common), 'napa_rmse_px': rmse(matches['napa'], common),

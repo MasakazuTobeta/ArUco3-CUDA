@@ -9,6 +9,10 @@ namespace aruco3cuda::cpu::detail {
 // Reads original pixels, including on a strided ROI. On failure the corners are unchanged.
 bool fit_decoded_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
                       std::vector<cv::Point2f>& corners);
+// Use six samples per visible transition and one more projective fit when the
+// first fit has usable support. The same payload verification follows at the caller.
+bool fit_dense_decoded_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,
+                            std::vector<cv::Point2f>& corners);
 // Fit a decoded tag36h11 whose outer edges have already been aligned. Each visible
 // grid transition contributes a midpoint sample. Failure leaves the input corners intact.
 bool fit_decoded_payload_grid(const cv::Mat& gray, const cv::Mat& cells, int radius_limit_px,

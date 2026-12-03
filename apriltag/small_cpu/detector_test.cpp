@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
+#include "aruco3cuda/apriltag/small_cpu/exposure_bracket.hpp"
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
 
 #include "aruco3cuda/dictionary.hpp"
@@ -23,6 +24,7 @@
 #include "planar_lattice.hpp"
 #include "planar_tag_shapes.hpp"
 #include "small_tag_refinement.hpp"
+#include "stationary_print_search.hpp"
 #include "uniform_raster.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -588,8 +590,9 @@ void check_noisy_print_blocks() {
     }
 
     // Cross the streaming dispatch size and exercise cropped final blocks and heap scratch.
-    for (const cv::Size size : {cv::Size(2047, 1024), cv::Size(2048, 1023), cv::Size(2048, 1024),
-                                cv::Size(2051, 1027), cv::Size(4160, 1024)}) {
+    for (const cv::Size size :
+         {cv::Size(1023, 576), cv::Size(1024, 575), cv::Size(1024, 576), cv::Size(1027, 579),
+          cv::Size(1028, 576), cv::Size(1280, 720), cv::Size(2051, 1027), cv::Size(4160, 1024)}) {
         cv::Mat storage(size.height + 6, size.width + 11, CV_8UC1, cv::Scalar(247));
         const cv::Mat image = storage(cv::Rect(5, 2, size.width, size.height));
         rng.fill(image, cv::RNG::UNIFORM, 0, 256);
@@ -1386,6 +1389,72 @@ void check_local_midrange_mask() {
     require_invalid([&] { Detector invalid(config); });
 }
 
+void check_exposure_bracket() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    ExposureBracketDetector detector;
+    cv::Mat storage(133, 423, CV_8UC1, cv::Scalar(7));
+    auto frame = storage(cv::Rect(5, 3, 411, 125));
+    constexpr std::array<int, 3> background = {100, 165, 242};
+    constexpr std::array<int, 3> foreground = {30, 98, 168};
+    for (int i = 0; i < 3; ++i) {
+        frame.colRange(137 * i, 137 * (i + 1)).setTo(background[i]);
+        put_tag(frame, {137 * i + 21, 30}, 8, i, 0, foreground[i], background[i]);
+    }
+    const auto saved = storage.clone();
+    const auto tags = detector.detect(frame);
+    require(tags.size() == 3, "Exposure bracket lost or duplicated tags with repeated IDs");
+    for (int i = 0; i < 3; ++i) {
+        const cv::Point origin(137 * i + 21, 30);
+        const auto found = std::find_if(tags.begin(), tags.end(), [&](const Detection& tag) {
+            return tag.id_ == kTagId && std::abs(tag.corners_px_[0].x - (origin.x + 32)) < 45;
+        });
+        require(found != tags.end(), "Exposure bracket merged distinct locations");
+        require_corners(found->corners_px_, origin, 64, i);
+    }
+    require(cv::countNonZero(saved != storage) == 0, "Exposure bracket changed input pixels");
+    frame.setTo(160);
+    require(detector.detect(frame).empty(), "A previous frame contributed a detection");
+    require_invalid([&] { detector.detect({}); });
+    ExposureBracketConfig invalid;
+    invalid.thresholds_[0] = invalid.thresholds_[1];
+    require_invalid([&] { ExposureBracketDetector rejected(invalid); });
+    invalid = {};
+    invalid.sample_strides_px_[2] = 0;
+    require_invalid([&] { ExposureBracketDetector rejected(invalid); });
+}
+
+void check_packed_sample_grid() {
+    using aruco3cuda::apriltag_small_cpu::detail::ComponentCandidates;
+    cv::Mat storage(19, 529, CV_8UC1);
+    cv::RNG random(2097);
+    random.fill(storage, cv::RNG::UNIFORM, 0, 256);
+    for (int stride : {1, 2, 3, 4}) {
+        const int center = (stride - 1) / 2;
+        for (int width : {255, 256, 257, 258, 259, 319, 320, 321, 381, 382, 383, 511, 512, 513}) {
+            const auto gray = storage(cv::Rect(7, 2, width, 15));
+            for (int level : {0, 128, 255}) {
+                std::vector<std::uint64_t> bits;
+                if (!ComponentCandidates::pack_trace_samples(gray, level, stride, bits))
+                    continue;
+                const int cols = (width + stride - 1) / stride;
+                const int rows = (gray.rows + stride - 1) / stride;
+                const int words = (cols + 63) / 64;
+                require(bits.size() == std::size_t(rows * words), "Incorrect packed sample count");
+                for (int y = 0; y < rows; ++y) {
+                    const auto* row =
+                            gray.ptr<std::uint8_t>(std::min(y * stride + center, gray.rows - 1));
+                    for (int x = 0; x < 64 * words; ++x) {
+                        const bool expected =
+                                x < cols && row[std::min(x * stride + center, width - 1)] <= level;
+                        const bool actual = (bits[y * words + x / 64] >> (x % 64)) & 1U;
+                        require(actual == expected, "Packed center sample differs from source");
+                    }
+                }
+            }
+        }
+    }
+}
+
 void check_sampled_contours() {
     Config config;
     auto& sampled = config.components_.emplace();
@@ -2071,6 +2140,23 @@ void check_midtone_edge_refinement() {
     search.align_visible(cropped, clipped, .2F);
     require(clipped[0].corners_px_ == reference[0].corners_px_,
             "Clipped print used the full edge fit");
+    auto distorted = reference;
+    distorted[0].corners_px_[2].x += 62.F;
+    search.align_visible(cropped, distorted, .2F, 1.65F);
+    for (int i = 0; i < 4; ++i)
+        require(cv::norm(distorted[0].corners_px_[i] - (truth[i] - cv::Point2f(15, 0))) < .3,
+                "Clipped print retained a false visible corner");
+    require(search.verify_complete_payload(cropped, distorted.front(), .5F),
+            "Current source payload with a clipped outer border was rejected");
+    auto partial = distorted.front();
+    for (auto& point : partial.corners_px_)
+        point.x -= 9;
+    require(!search.verify_complete_payload(cropped.colRange(9, cropped.cols), partial, .5F),
+            "Broad boundary supplement accepted an incomplete source payload");
+    auto wrong_payload = distorted.front();
+    ++wrong_payload.id_;
+    require(!search.verify_complete_payload(cropped, wrong_payload, .5F),
+            "Broad boundary supplement retained an incorrect dictionary ID");
     for (float ratio : {-.1F, 1.1F, std::numeric_limits<float>::quiet_NaN()}) {
         VideoConfig config;
         config.midtone_edge_refinement_margin_ratio_ = ratio;
@@ -2116,6 +2202,12 @@ void check_dense_midrange_mask() {
                     floor.copyTo(low);
                     auto out = view(size, 21, 73);
                     dense_midrange_mask(gray, low, high, enabled, contrast, out);
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
+                    std::vector<std::uint64_t> packed;
+                    aruco3cuda::apriltag_small_cpu::detail::pack_dense_mask(gray, low, packed);
+                    const int words = (width + 63) / 64;
+                    std::vector<std::uint64_t> expected_words(std::size_t(words) * height);
+#endif
                     for (int y = 0; y < height; ++y)
                         for (int x = 0; x < width; ++x) {
                             const int a = floor.at<std::uint8_t>(y / 4, x / 4),
@@ -2125,9 +2217,18 @@ void check_dense_midrange_mask() {
                                                     2 * gray.at<std::uint8_t>(y, x) < a + b
                                             ? 255
                                             : 0;
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
+                            if (expected)
+                                expected_words[std::size_t(y) * words + x / 64] |= std::uint64_t{1}
+                                                                                   << (x % 64);
+#endif
                             require(out.at<std::uint8_t>(y, x) == expected,
                                     "Dense midpoint mask differs from scalar oracle");
                         }
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
+                    require(packed == expected_words,
+                            "Packed dense midpoint differs from scalar oracle");
+#endif
                     require(out.datastart[0] == 73 && out.data[-1] == 73,
                             "Dense mask modified storage outside the ROI");
                 }
@@ -2470,6 +2571,114 @@ void check_oblique_board_neighbors() {
     require_invalid([&] { LargeBoardSearch rejected(disabled); });
 }
 
+void check_stationary_print_search() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    VideoConfig config;
+    config.stationary_print_.emplace();
+    config.full_search_interval_ = 4;
+    detail::StationaryPrintSearch search(*config.stationary_print_);
+    // Move a single brighter sample across every packed lane and the scalar tail.
+    // A difference exactly at the threshold is still a quiet background.
+    cv::Mat phase_storage(25, 1047, CV_8U, cv::Scalar(110));
+    auto phase_frame = phase_storage(cv::Rect(5, 3, 1036, 20));
+    const int threshold = config.stationary_print_->difference_levels_;
+    for (int x = 1; x < phase_frame.cols; x += 8) {
+        search.set_smooth_reference(phase_frame);
+        auto& pixel = phase_frame.at<std::uint8_t>(9, x);
+        pixel = static_cast<std::uint8_t>(110 + threshold);
+        const auto quiet = search.detect(phase_frame, config);
+        require(quiet && quiet->empty(), "A threshold-equal phase sample changed the scene");
+        ++pixel;
+        require(!search.detect(phase_frame, config), "A brighter phase sample escaped the scan");
+        pixel = 110;
+    }
+    // The leftmost and rightmost changes occur on different sampled rows.
+    cv::Mat wide_storage(274, 1057, CV_8U, cv::Scalar(150));
+    auto wide = wide_storage(cv::Rect(5, 3, 1040, 264));
+    search.set_smooth_reference(wide);
+    put_tag(wide, {32, 168}, 8, 0, 0, 38, 150);
+    put_tag(wide, {952, 32}, 8, 0, 0, 38, 150, kTagId + 1);
+    const auto separated = search.detect(wide, config);
+    require(separated && separated->size() == 2, "Separated prints escaped the smooth bounds");
+    for (const int id : {kTagId, kTagId + 1})
+        require(std::any_of(separated->begin(), separated->end(),
+                            [id](const auto& detection) { return detection.id_ == id; }),
+                "Separated smooth-region print returned an incorrect ID");
+    search.reset();
+    cv::Mat storage(309, 423, CV_8U, cv::Scalar(255));
+    cv::Mat frame = storage(cv::Rect(7, 5, 400, 300));
+    for (int y = 0; y < frame.rows; ++y)
+        for (int x = 0; x < frame.cols; ++x)
+            frame.at<std::uint8_t>(y, x) = 150 + 5 * ((x / 12 + y / 12) % 2);
+    frame(cv::Rect(40, 55, 130, 130)).setTo(150);
+    const cv::Mat background = frame.clone();
+    require(!search.detect(frame, config), "Stationary search accepted a cold frame");
+    search.update(frame, true, true, config);
+    put_tag(frame, {72, 80}, 8, 0, 0, 38, 150);
+    auto tags = search.detect(frame, config);
+    require(tags && tags->size() == 1 && tags->front().id_ == kTagId,
+            "Stationary search failed to decode a new print in pitched storage");
+    background.copyTo(frame);
+    tags = search.detect(frame, config);
+    require(tags && tags->empty(), "Stationary search retained a removed print");
+    frame(cv::Rect(220, 160, 8, 8)).setTo(200);
+    require(!search.detect(frame, config),
+            "Connected unexplained pixels suppressed ordinary discovery");
+    background.copyTo(frame);
+    require(!search.detect(frame, config), "Stationary search exceeded its refresh interval");
+    search.update(frame, true, true, config);
+    frame.setTo(82);
+    require(!search.detect(frame, config), "Stationary search reused history across a scene cut");
+    require(!search.detect(background, config), "Rejected scene cut retained its reference");
+    search.update(background, true, true, config);
+    search.reset();
+    require(!search.detect(background, config), "Stationary reset retained a sampled background");
+    search.update(frame, true, true, config);
+    require(!search.detect(frame, config), "A textureless frame became a background reference");
+    search.update(background, true, true, config);
+    require(!search.detect(background(cv::Rect(0, 0, 399, 299)), config),
+            "A different size reused the old background reference");
+
+    auto paper_config = *config.stationary_print_;
+    paper_config.bright_surround_margin_ratio_ = .25F;
+    detail::StationaryPrintSearch paper(paper_config);
+    paper.update(background, true, true, config);
+    background.copyTo(frame);
+    put_tag(frame, {48, 56}, 12, 0, 0, 38, 150);
+    const cv::Rect paper_edge(164, 84, 4, 16);
+    frame(paper_edge).setTo(180);
+    const auto on_paper = paper.detect(frame, config);
+    require(on_paper && on_paper->size() == 1 && on_paper->front().id_ == kTagId,
+            "Bright paper surround prevented acquisition of its verified print");
+    frame(paper_edge).setTo(100);
+    require(!paper.detect(frame, config), "Paper surround hid a nearby dark change");
+    paper_config.bright_surround_margin_ratio_ = -.01F;
+    require_invalid([&] { detail::StationaryPrintSearch invalid(paper_config); });
+
+    VideoDetector video(config);
+    const auto first = video.detect(background);
+    require(first.empty(), "Stationary public route invented a marker on its first frame");
+    background.copyTo(frame);
+    put_tag(frame, {72, 80}, 8, 0, 0, 38, 150);
+    require(video.detect(frame).size() == 1, "Stationary public route failed to acquire a print");
+    for (int i = 0; i < config.full_search_interval_ + 1; ++i) {
+        background.copyTo(frame);
+        put_tag(frame, {72, 80}, 8, 0, 0, 38, 150, kTagId + 1);
+        const auto replacement = video.detect(frame);
+        require(replacement.size() == 1 && replacement.front().id_ == kTagId + 1,
+                "Stationary refresh reused an older decoded ID");
+    }
+    frame.setTo(82);
+    video.reset();
+    const auto cold = video.detect(frame);
+    require(cold.empty(), "Stationary public reset retained prior results");
+    config.stationary_print_->minimum_textured_tiles_ = 25;
+    require_invalid([&] { VideoDetector invalid(config); });
+    config.stationary_print_->minimum_textured_tiles_ = 4;
+    config.stationary_print_->maximum_changed_fraction_ = std::numeric_limits<float>::quiet_NaN();
+    require_invalid([&] { VideoDetector invalid(config); });
+}
+
 void check_stationary_patch_retry() {
     using aruco3cuda::apriltag_small_cpu::VideoConfig;
     using aruco3cuda::apriltag_small_cpu::VideoDetector;
@@ -2740,6 +2949,8 @@ int main() {
     check_component_detector();
     check_component_exposure();
     check_sampled_contours();
+    check_exposure_bracket();
+    check_packed_sample_grid();
     check_alternating_contours();
     check_video_recovery();
     check_uniform_raster();
@@ -2752,6 +2963,7 @@ int main() {
     check_edge_curvature_consensus();
     check_refined_board_codes();
     check_stationary_patch_retry();
+    check_stationary_print_search();
     check_mixed_large_board();
     check_oblique_board_neighbors();
     check_sparse_board_probe();

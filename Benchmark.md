@@ -42,6 +42,10 @@ On severe 4K wide-angle footage, Orin NX found 120/120 labelled positions at 29.
 
 All three detectors returned zero tags on these controls. OpenCV was timed separately on the same core using `CORNER_REFINE_APRILTAG` at native resolution, with quad decimation 1 and one worker. [OpenCV runner](apriltag/benchmark/opencv_sequence.cpp)
 
+Related measurements cover the ArUco CPU detector on ordered tag36h11 video and
+the dedicated AprilTag detector's exposure-bracket search on independent FRC
+images. [ArUco video](docs/measurements/2026-12-02-aruco-napa/README.md) · [AprilTag FRC images](docs/measurements/2026-12-02-apriltag-exposure-bracket/README.md)
+
 ## Single images vs. ordered video
 
 The 2026-11-26 remeasurement used one pinned CPU core per host and one

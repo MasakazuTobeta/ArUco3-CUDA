@@ -120,7 +120,7 @@ def print_tag(image, base, cells, quad, contrast, paper):
     image[crop] -= contrast * coverage(1 - cells // 255, quad)
 
 
-def generate(cache, output, variant, offline):
+def generate(cache, output, variant, offline, seed=None):
     cache.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -129,7 +129,7 @@ def generate(cache, output, variant, offline):
     for key in read_noise:
         (output / key).mkdir()
     cv2.setNumThreads(1)
-    seed = SEEDS[variant]
+    seed = SEEDS[variant] if seed is None else seed
     rng = np.random.default_rng(seed)
     grids = grids_from_codebook(CODEBOOK)
     held = variant == 'held' or variant in DEFOCUS
@@ -190,18 +190,22 @@ def generate(cache, output, variant, offline):
         (output / key / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
 
-def verify(output, variant):
+def verify(output, variant, seed=None):
+    seed = SEEDS[variant] if seed is None else seed
     _, read_noise = DEFOCUS.get(variant, (HELD_BLUR, NOISE))
     for key, expected in zip(read_noise, MANIFEST_HASHES[variant]):
         directory = output / key
         data = (directory / 'manifest.json').read_bytes()
-        if digest(data) != expected:
+        manifest = json.loads(data)
+        if manifest['seed'] != seed:
+            raise ValueError(f'{directory}: input seed differs')
+        if seed == SEEDS[variant] and digest(data) != expected:
             raise ValueError(f'{directory}: manifest digest differs from the frozen release')
-        for scene in json.loads(data)['scenes']:
+        for scene in manifest['scenes']:
             path = directory / scene['path']
             if digest(path.read_bytes()) != scene['sha256']:
                 raise ValueError(f'{path}: image digest mismatch')
-        print(f'{directory}: {expected}')
+        print(f'{directory}: {digest(data)}')
 
 
 if __name__ == '__main__':
@@ -209,9 +213,10 @@ if __name__ == '__main__':
     parser.add_argument('cache', type=Path, help='shared NASA JPEG cache')
     parser.add_argument('output', type=Path)
     parser.add_argument('--variant', required=True, choices=SEEDS)
+    parser.add_argument('--seed', type=int, help='independent realization of the selected optical conditions')
     parser.add_argument('--offline', action='store_true', help='use cached, verified JPEGs')
     parser.add_argument('--verify-only', action='store_true', help='verify the saved manifest and all images')
     args = parser.parse_args()
     if not args.verify_only:
-        generate(args.cache, args.output, args.variant, args.offline)
-    verify(args.output, args.variant)
+        generate(args.cache, args.output, args.variant, args.offline, args.seed)
+    verify(args.output, args.variant, args.seed)

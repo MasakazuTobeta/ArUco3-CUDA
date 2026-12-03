@@ -82,6 +82,24 @@ struct StationaryPatchRetryConfig {
     float minimum_decode_contrast_ = 12.F;
 };
 
+/// Optional fixed-camera discovery from changes against a previously empty textured view.
+struct StationaryPrintConfig {
+    int difference_levels_ = 4;
+    int minimum_guide_side_px_ = 5;
+    int minimum_textured_tiles_ = 4;
+    int maximum_unexplained_samples_ = 30;
+    float maximum_changed_fraction_ = 1.F / 12;
+    int native_radius_px_ = 6;
+    int samples_per_edge_ = 36;
+    float maximum_rail_residual_ = .04F;
+    /// Margin around a verified print where bright changes can be explained by its paper.
+    float bright_surround_margin_ratio_ = 0;
+    /// Search changed textured regions with an eight-pixel phase guide and recheck clipped edges.
+    bool regional_texture_search_ = false;
+    int edge_padding_cells_ = 12;
+    float maximum_edge_search_fraction_ = .15F;
+};
+
 /// Controls for the single-threaded, ordered-frame tag36h11 search.
 struct VideoConfig {
     int full_search_interval_ = 24;
@@ -183,6 +201,9 @@ struct VideoConfig {
     LargeTagRefinementConfig large_tag_refinement_{};
     StationaryPatchRetryConfig stationary_patch_retry_{};
     SmallTagRefinementConfig small_tag_refinement_{};
+    /// Acquire a quarter-scale background on textured, tag-free frames for a fixed camera.
+    /// Full-frame discovery recurs at full_search_interval_ and on ambiguous changes.
+    std::optional<StationaryPrintConfig> stationary_print_;
 };
 
 /// Detects tags in a Gray8 video on one calling thread. Each result is decoded
@@ -200,6 +221,8 @@ public:
     std::vector<Detection> detect(const cv::Mat& gray);
     /// Discards the previous stream, including the full-frame search phase.
     void reset() noexcept;
+    /// The last result accounted for current changes against a searched stationary frame.
+    bool used_stationary_reference() const noexcept;
 
 private:
     class Impl;

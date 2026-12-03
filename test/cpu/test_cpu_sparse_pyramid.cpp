@@ -79,6 +79,32 @@ TEST(CpuSparsePyramidTest, regional_pixels_match_full_pyramids_after_same_pointe
     }
 }
 
+TEST(CpuSparsePyramidTest, wide_warp_reads_global_coordinates_from_pitched_images) {
+    for (const bool vertical : {false, true}) {
+        const cv::Size size = vertical ? cv::Size(5, 65536) : cv::Size(65536, 5);
+        cv::Mat storage(size + cv::Size(7, 3), CV_8U, cv::Scalar(255));
+        auto image = storage(cv::Rect(cv::Point(2, 1), size));
+        image.setTo(17);
+        cv::Mat expected = cv::Mat::zeros(5, 5, CV_8U);
+        for (int i = 1; i <= 4; ++i) {
+            for (int j = 0; j < 5; ++j) {
+                const int coordinate = i * 16384 - 1;
+                const auto value = static_cast<std::uint8_t>(31 * i + j);
+                image.at<std::uint8_t>(vertical ? coordinate : j, vertical ? j : coordinate) =
+                        value;
+                expected.at<std::uint8_t>(vertical ? i : j, vertical ? j : i) = value;
+            }
+        }
+        cv::Mat forward = cv::Mat::eye(3, 3, CV_64F);
+        const int axis = vertical ? 1 : 0;
+        forward.at<double>(axis, axis) = 1.0 / 16384;
+        forward.at<double>(axis, 2) = 1.0 / 16384;
+        cv::Mat actual;
+        aruco3cuda::cpu::detail::warp_canonical(image, actual, forward, expected.size());
+        EXPECT_EQ(cv::countNonZero(expected != actual), 0);
+    }
+}
+
 TEST(CpuSparsePyramidTest, canonical_warps_match_global_maps_at_fractional_and_border_coordinates) {
     SparsePyramid sparse;
     cv::RNG random(223606U);
@@ -114,16 +140,33 @@ TEST(CpuSparsePyramidTest, canonical_warps_match_global_maps_at_fractional_and_b
                             {0.0F, 0.0F}, {last_x, 0.0F}, {last_x, last_y}, {0.0F, last_y}};
                     for (const auto& quad : quads) {
                         cv::Mat expected;
-                        bool reference_rejected = false;
+                        bool fallback = false;
+                        const auto& source = pyramid[static_cast<std::size_t>(level)];
+                        const auto forward = cv::getPerspectiveTransform(quad, destination);
                         try {
-                            cv::warpPerspective(pyramid[static_cast<std::size_t>(level)], expected,
-                                                cv::getPerspectiveTransform(quad, destination),
-                                                canonical_size, cv::INTER_NEAREST);
-                        } catch (const cv::Exception&) {
-                            // Large source dimensions can use different installed
-                            // HAL paths. Match the actual operation's success or
-                            // rejection, rather than imposing a blanket short limit.
-                            reference_rejected = true;
+                            cv::warpPerspective(source, expected, forward, canonical_size,
+                                                cv::INTER_NEAREST);
+                        } catch (const cv::Exception& error) {
+                            fallback = true;
+                            // Backends that reject wide remap inputs have no native byte oracle.
+                            // Project the complete canonical grid and look up the source indices.
+                            ASSERT_EQ(error.code, cv::Error::StsAssert);
+                            ASSERT_NE(error.err.find("SHRT_MAX"), std::string::npos);
+                            std::vector<cv::Point2d> grid;
+                            for (int y = 0; y < canonical_size.height; ++y)
+                                for (int x = 0; x < canonical_size.width; ++x)
+                                    grid.emplace_back(x, y);
+                            cv::perspectiveTransform(grid, grid, forward.inv());
+                            expected = cv::Mat::zeros(canonical_size, CV_8U);
+                            for (int y = 0; y < expected.rows; ++y) {
+                                for (int x = 0; x < expected.cols; ++x) {
+                                    const auto sample = grid[y * expected.cols + x];
+                                    const cv::Point pixel(cvRound(sample.x), cvRound(sample.y));
+                                    if (cv::Rect({}, source.size()).contains(pixel))
+                                        expected.at<std::uint8_t>(y, x) =
+                                                source.at<std::uint8_t>(pixel);
+                                }
+                            }
                         }
                         for (int tile : {1, 3, 64, 65536}) {
                             SCOPED_TRACE("width=" + std::to_string(size.width) +
@@ -132,16 +175,11 @@ TEST(CpuSparsePyramidTest, canonical_warps_match_global_maps_at_fractional_and_b
                                          " tile=" + std::to_string(tile) +
                                          " canonical=" + std::to_string(canonical_size.width));
                             sparse.reset(tile);
+                            SCOPED_TRACE(fallback ? "projected" : "native");
                             cv::Mat actual;
-                            if (reference_rejected) {
-                                ASSERT_THROW(sparse.warp(image, sizes, level, quad, canonical_size,
-                                                         &actual),
-                                             cv::Exception);
-                            } else {
-                                ASSERT_NO_THROW(sparse.warp(image, sizes, level, quad,
-                                                            canonical_size, &actual));
-                                ASSERT_EQ(cv::countNonZero(actual != expected), 0);
-                            }
+                            ASSERT_NO_THROW(sparse.warp(image, sizes, level, quad, canonical_size,
+                                                        &actual));
+                            ASSERT_EQ(cv::countNonZero(actual != expected), 0);
                         }
                     }
                 }
