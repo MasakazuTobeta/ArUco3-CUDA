@@ -58,9 +58,8 @@ bool valid_exposure_bracket(const CpuExposureBracketOptions& options) {
     return options.prefit_stride_px_ >= 0 && options.prefit_stride_px_ <= 4 &&
            options.mask_count_ >= 1 && options.mask_count_ <= 3 && t[0] >= 0 && t[0] < t[1] &&
            t[1] < t[2] && t[2] <= 255 &&
-           std::all_of(
-                   options.sample_strides_px_.begin(), options.sample_strides_px_.end(),
-                   [](int stride) { return stride >= 2 && stride <= 4; }) &&
+           std::all_of(options.sample_strides_px_.begin(), options.sample_strides_px_.end(),
+                       [](int stride) { return stride >= 2 && stride <= 4; }) &&
            options.minimum_ring_matches_ >= 1 && options.minimum_ring_matches_ <= 32 &&
            options.minimum_ring_contrast_ > 0 && options.minimum_ring_contrast_ <= 255;
 }

@@ -669,7 +669,8 @@ void ComponentCandidates::extract_impl(const cv::Mat& input, const ComponentConf
         const int height = stats.bottom_ - stats.top_;
         const int shorter_side = std::min(width, height);
         const int longer_side = std::max(width, height);
-        if (shorter_side >= minimum_side && static_cast<std::int64_t>(width) * height >= minimum_box_area &&
+        if (shorter_side >= minimum_side &&
+            static_cast<std::int64_t>(width) * height >= minimum_box_area &&
             longer_side <= maximum_side &&
             longer_side <= config.maximum_aspect_ratio_ * shorter_side &&
             stats.area_ >= minimum_fill * width * height &&
