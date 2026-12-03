@@ -6,6 +6,28 @@
 
 namespace aruco3cuda::cpu {
 
+namespace detail {
+class CpuBoundarySearch;
+}
+
+/// Gray8 evidence used to select and complete the tag36h11 boundary guide.
+/// Ownership: value semantics. Synchronization: no shared state.
+/// Example input: packed_contours_ = true. Example output: packed boundary contours when supported.
+struct CpuBoundaryFieldOptions {
+    int bright_level_ = 140;
+    int edge_ink_level_ = 120;
+    int unexplained_ink_level_ = 135;
+    int local_change_ = 20;
+    int strong_transition_ = 45;
+    double minimum_bright_fraction_ = .90;
+    double maximum_transition_fraction_ = .05;
+    float refinement_convergence_px_ = .4F;
+    /// Bidirectional transition count for stride-two interior candidates. Zero keeps contour
+    /// search.
+    int interior_min_transitions_ = 4;
+    bool packed_contours_ = true;
+};
+
 /// Controls the experimental history-assisted Gray8 sequence detector.
 /// Ownership: owns configuration values only.
 /// Synchronization: value type with no synchronization point.
@@ -20,6 +42,19 @@ struct CpuVideoOptions {
     double max_region_fraction_ = 0.35;  ///< Jump to a full search above this area fraction.
     /// Minimum Gray8 difference for coherent weak proposals. Zero disables this search.
     int weak_change_threshold_ = 8;
+    /// CPU search options shared by the full-image and regional detectors.
+    CpuOptions detector_options_;
+    /// Re-read small crops with bicubic enlargement. Zero selects ordinary regional search.
+    std::size_t small_region_max_pixels_ = 0;
+    int small_region_canonical_side_px_ = 8;
+    int small_region_scale_ = 2;
+    /// Enlargement after normalizing contrast in an empty crop. Zero disables the retry.
+    int small_region_retry_scale_ = 3;
+    /// Refine small one-border tag36h11 corners against native pixels on large frames.
+    bool refine_small_tag36h11_ = false;
+    /// Maximum short side of the bright-field boundary guide for tag36h11. Zero disables it.
+    int boundary_guide_side_px_ = 0;
+    CpuBoundaryFieldOptions boundary_field_;
 };
 
 /// A frame's detections with search diagnostics.
@@ -42,6 +77,11 @@ struct CpuVideoResult {
 /// Example output: IDs and ordered corners in full-image coordinates.
 class CpuVideoDetector {
 public:
+    CpuVideoDetector();
+    ~CpuVideoDetector();
+    CpuVideoDetector(CpuVideoDetector&&) noexcept;
+    CpuVideoDetector& operator=(CpuVideoDetector&&) noexcept;
+
     /// Initialize both search paths and discard history on success.
     /// @param dictionary_name Name of the predefined OpenCV dictionary.
     /// @param config Base configuration used for full and cropped searches.
@@ -71,6 +111,11 @@ public:
 private:
     void recheck_prior_regions(const cv::Mat& image, CpuResult* full);
 
+    Status detect_region(const cv::Mat& crop, CpuResult* out);
+
+    std::unique_ptr<detail::CpuBoundarySearch> boundary_;
+    CpuDetector small_;
+    cv::Mat enlarged_, normalized_;
     CpuDetector full_;
     CpuDetector regional_;
     CpuVideoOptions options_;

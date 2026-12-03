@@ -19,9 +19,14 @@
 #include "noisy_ink.hpp"
 #include "noisy_print_search.hpp"
 #include "small_tag_refinement.hpp"
+#include "stationary_print_search.hpp"
 #include "uniform_raster.hpp"
 
 #include <opencv2/imgproc.hpp>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -187,10 +192,7 @@ SceneProfile profile(const cv::Mat& gray, const VideoConfig& config, bool previo
 }
 
 bool same_location(const Detection& a, const Detection& b) {
-    const auto center = [](const detail::Quad& q) { return (q[0] + q[1] + q[2] + q[3]) * 0.25F; };
-    const auto diagonal = [](const detail::Quad& q) { return detail::length(q[0] - q[2]); };
-    return detail::length(center(a.corners_px_) - center(b.corners_px_)) <
-           0.25F * std::min(diagonal(a.corners_px_), diagonal(b.corners_px_));
+    return detail::same_print_location(a.corners_px_, b.corners_px_);
 }
 
 void merge(std::vector<Detection>& results, std::vector<Detection> proposals, cv::Point origin = {},
@@ -256,6 +258,8 @@ public:
                       return coarse;
                   }(),
                   Config{}.maximum_corrected_bits_) {
+        if (config.stationary_print_)
+            stationary_.emplace(*config.stationary_print_);
         const auto& fit = config.large_tag_refinement_;
         if (fit.maximum_tags_ > 512 ||
             !(fit.minimum_side_px_ >= 8 && fit.minimum_side_px_ < 32768) ||
@@ -364,15 +368,24 @@ public:
             throw std::invalid_argument("Invalid AprilTag video settings");
     }
 
+    bool used_stationary_reference() const noexcept { return ordinary_history_skipped_; }
+
     void refine_published_corners(const cv::Mat& gray, std::vector<Detection>& tags) const {
         detail::refine_small_tag_corners(gray, tags, this->settings_.small_tag_refinement_);
     }
 
     void reset() noexcept {
+        if (stationary_)
+            stationary_->reset();
+        size_ = {};
+        reset_ordinary_history();
+    }
+
+    void reset_ordinary_history() noexcept {
+        ordinary_history_skipped_ = false;
         full_.reset();
         motion_.reset();
         previous_.clear();
-        size_ = {};
         previous_two_cell_field_ = false;
         frame_ = 0;
         previously_smooth_ = false;
@@ -380,12 +393,23 @@ public:
     }
 
     std::vector<Detection> detect(const cv::Mat& gray) {
+        if (stationary_ && gray.size() == size_) {
+            auto current = stationary_->detect(gray, settings_);
+            if (current) {
+                ordinary_history_skipped_ = true;
+                return std::move(*current);
+            }
+            if (ordinary_history_skipped_)
+                reset_ordinary_history();
+        }
         cv::Mat area4;
         std::vector<Detection> outline_retries;
         std::optional<bool> native_noise;
         auto tags = this->detect_frame_regions(gray, area4, outline_retries, native_noise);
         this->noisy_print_.append(gray, this->settings_, tags, area4, native_noise);
         merge(tags, std::move(outline_retries));
+        if (stationary_)
+            stationary_->update(gray, textured_background_, tags.empty(), settings_);
         return tags;
     }
 
@@ -397,6 +421,7 @@ public:
             size_ = gray.size();
         }
         const auto scene = profile(gray, settings_, previously_smooth_);
+        textured_background_ = scene.soft_gradient || scene.textured_matte;
         cv::Mat* shared_area = this->settings_.noisy_print_.enabled_ ? &area4 : nullptr;
 #if defined(__aarch64__) && defined(__linux__) && defined(__AARCH64EL__)
         // An exact quarter guide can use the same samples without storing the block
@@ -495,33 +520,6 @@ public:
     }
 
 private:
-    void refine_large_tags(const cv::Mat& gray, std::vector<Detection>& tags,
-                           bool straight_rails) const {
-        const auto& config = this->settings_.large_tag_refinement_;
-        if (!config.enabled_ || tags.empty() || tags.size() > config.maximum_tags_ ||
-            (!straight_rails && gray.total() < config.minimum_frame_pixels_))
-            return;
-
-        for (auto& tag : tags) {
-            const auto& corners = tag.corners_px_;
-            float shortest_px = std::numeric_limits<float>::infinity(), longest_px = 0;
-            for (int i = 0; i < 4; ++i) {
-                const float edge_px = detail::length(corners[(i + 1) % 4] - corners[i]);
-                shortest_px = std::min(shortest_px, edge_px);
-                longest_px = std::max(longest_px, edge_px);
-            }
-            if (shortest_px < config.minimum_side_px_ ||
-                (!straight_rails && shortest_px < config.minimum_short_to_long_ratio_ * longest_px))
-                continue;
-            detail::Quad refined;
-            if (!detail::fit_long_tag_edges(gray, corners, refined, config, straight_rails))
-                continue;
-            if (detail::verify_payload(gray, refined, tag.id_, config.minimum_ring_matches_,
-                                       config.minimum_decode_contrast_, tag.corrected_bits_))
-                tag.corners_px_ = refined;
-        }
-    }
-
     std::vector<Detection> detect_standard(const cv::Mat& gray, const SceneProfile& scene) {
         const bool isolated_field =
                 scene.smooth_ink && !scene.midtone_edges && !scene.light_surround;
@@ -685,7 +683,7 @@ private:
                 previous_ = large;
                 motion_.reset();
                 frame_ = 0;
-                this->refine_large_tags(gray, large, true);
+                detail::refine_large_tags(gray, large, settings_.large_tag_refinement_, true);
                 return large;
             }
         }
@@ -764,7 +762,7 @@ private:
             border_.align_visible(gray, tags);
         frame_ = (frame_ + 1) % settings_.full_search_interval_;
         previous_ = tags;
-        this->refine_large_tags(gray, tags, false);
+        detail::refine_large_tags(gray, tags, settings_.large_tag_refinement_, false);
         return tags;
     }
 
@@ -876,6 +874,33 @@ private:
         });
     }
 
+    static bool board_tile_contrasts(const cv::Mat& gray, int x, int y, int right, int bottom,
+                                     const VideoConfig& config) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (right - x == 32) {
+            auto low = vdup_n_u8(255), high = vdup_n_u8(0);
+            for (int row = y; row < bottom; row += 4) {
+                const auto sampled = vld4_u8(gray.ptr<std::uint8_t>(row) + x).val[0];
+                low = vmin_u8(low, sampled);
+                high = vmax_u8(high, sampled);
+            }
+            return vminv_u8(low) < config.board_dark_level_ &&
+                   vmaxv_u8(high) > config.board_light_level_;
+        }
+#endif
+        int low = 255, high = 0;
+        for (int row = y; row < bottom; row += 4) {
+            const auto* pixels = gray.ptr<std::uint8_t>(row);
+            for (int col = x; col < right; col += 4) {
+                low = std::min(low, int(pixels[col]));
+                high = std::max(high, int(pixels[col]));
+            }
+            if (low < config.board_dark_level_ && high > config.board_light_level_)
+                return true;
+        }
+        return false;
+    }
+
     // A small bright/dark board on a large frame can be localized before native
     // component extraction. Include every contrasting tile and a guard band.
     cv::Rect board_region(const cv::Mat& gray) const {
@@ -886,17 +911,7 @@ private:
             const int bottom = std::min(y + tile, gray.rows);
             for (int x = 0; x < gray.cols; x += tile) {
                 const int right = std::min(x + tile, gray.cols);
-                int low = 255, high = 0;
-                for (int row = y;
-                     row < bottom && (low >= c.board_dark_level_ || high <= c.board_light_level_);
-                     row += 4) {
-                    const auto* pixels = gray.ptr<std::uint8_t>(row);
-                    for (int col = x; col < right; col += 4) {
-                        low = std::min(low, int(pixels[col]));
-                        high = std::max(high, int(pixels[col]));
-                    }
-                }
-                if (low < c.board_dark_level_ && high > c.board_light_level_) {
+                if (board_tile_contrasts(gray, x, y, right, bottom, c)) {
                     x0 = std::min(x0, x);
                     y0 = std::min(y0, y);
                     x1 = std::max(x1, right);
@@ -1040,6 +1055,9 @@ private:
     }
 
     VideoConfig settings_;
+    std::optional<detail::StationaryPrintSearch> stationary_;
+    bool textured_background_ = false;
+    bool ordinary_history_skipped_ = false;
     Detector ink_components_{[&] {
         auto config = component_config(settings_);
         config.components_->threshold_ = settings_.midtone_boundary_.luma_threshold_;
@@ -1086,6 +1104,10 @@ private:
 
 VideoDetector::VideoDetector(const VideoConfig& config) : impl_(std::make_unique<Impl>(config)) {}
 VideoDetector::~VideoDetector() = default;
+bool VideoDetector::used_stationary_reference() const noexcept {
+    return impl_->used_stationary_reference();
+}
+
 void VideoDetector::reset() noexcept {
     impl_->reset();
 }

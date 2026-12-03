@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_video_detector.hpp"
+#include "cpu_video_sampling.hpp"
 
 #include <gtest/gtest.h>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -63,6 +66,173 @@ void expect_marker_geometry(const CpuResult& expected, const CpuResult& actual,
                     cv::norm(expected.corners_[baseline][corner] - actual.corners_[video][corner]);
             EXPECT_LE(delta_px, tolerance_px) << "ordered corner " << corner;
         }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, IntegerGuideRimMatchesExactResizeOnStridedViews) {
+    for (const auto size : {cv::Size(7, 9), cv::Size(38, 19), cv::Size(65, 41)}) {
+        for (const int scale : {2, 3, 6, 7}) {
+            cv::Mat parent(size.height * scale + 5, size.width * scale + 9, CV_8U);
+            cv::Mat image = parent(cv::Rect(3, 2, size.width * scale, size.height * scale));
+            for (int y = 1; y < size.height; y += 3) {
+                for (int x = 1; x < size.width; x += 3) {
+                    image.setTo(255);
+                    image(cv::Rect((x - 1) * scale, (y - 1) * scale, 2 * scale, 2 * scale))
+                            .setTo(64);
+                    cv::Mat guide;
+                    cv::resize(image, guide, size, 0, 0, cv::INTER_NEAREST_EXACT);
+                    bool dark = false;
+                    for (int j = 2; j < size.height - 2; j += 6)
+                        for (int i = 2; i < size.width - 2; i += 6)
+                            if (i < 12 || j < 12 || i + 12 >= size.width || j + 12 >= size.height)
+                                dark = dark || guide.at<uchar>(j, i) < 65;
+                    EXPECT_EQ(detail::may_have_dark_guide_rim(image, size, 65), dark);
+                }
+            }
+            EXPECT_TRUE(
+                    detail::may_have_dark_guide_rim(image, {size.width + 2, size.height + 2}, 0));
+        }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, IntegerMotionSampleMatchesNearestResizeOnStridedViews) {
+    for (const int stride : {6, 8}) {
+        for (const int width : {1, 15, 16, 18, 65}) {
+            const cv::Size size(width, 11);
+            cv::Mat parent(size.height * stride + 3, size.width * stride + 7, CV_8U);
+            cv::RNG(73).fill(parent, cv::RNG::UNIFORM, 0, 256);
+            const auto image = parent(cv::Rect(4, 2, size.width * stride, size.height * stride));
+            cv::Mat sampled, expected;
+            cv::resize(image, expected, size, 0, 0, cv::INTER_NEAREST);
+#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__SSSE3__)
+            ASSERT_TRUE(detail::sample_integer_motion_plane(image, size, sampled));
+            EXPECT_EQ(cv::countNonZero(sampled != expected), 0);
+#else
+            EXPECT_FALSE(detail::sample_integer_motion_plane(image, size, sampled));
+#endif
+            EXPECT_FALSE(detail::sample_integer_motion_plane(image, {width, 10}, sampled));
+        }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, BoundaryGuideKeepsClippedAndInteriorMarkers) {
+    CpuVideoDetector detector;
+    CpuVideoOptions options;
+    options.boundary_guide_side_px_ = 360;
+    DetectorConfig config;
+    config.min_distance_to_border_px_ = 0;
+    options.detector_options_.decode_at_source_resolution_ = true;
+    options.detector_options_.decoded_grid_radius_px_ = 6;
+    ASSERT_EQ(detector.initialize("DICT_APRILTAG_36h11", config, nullptr, options), Status::kOk);
+    cv::Mat storage(489, 673, CV_8UC1, cv::Scalar(240));
+    cv::Mat frame = storage(cv::Rect(7, 3, 640, 480));
+    const auto dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
+    cv::Mat marker;
+    cv::aruco::generateImageMarker(dict, 15, 80, marker);
+    marker.rowRange(6, 80).copyTo(frame(cv::Rect(160, 0, 80, 74)));
+    cv::aruco::generateImageMarker(dict, 75, 64, marker);
+    marker.copyTo(frame(cv::Rect(364, 244, 64, 64)));
+    CpuVideoResult out;
+    ASSERT_EQ(detector.detect(frame, &out), Status::kOk);
+    ASSERT_EQ(out.detections_.ids_.size(), 2U);
+    EXPECT_NE(std::find(out.detections_.ids_.begin(), out.detections_.ids_.end(), 15),
+              out.detections_.ids_.end());
+    EXPECT_NE(std::find(out.detections_.ids_.begin(), out.detections_.ids_.end(), 75),
+              out.detections_.ids_.end());
+    options.boundary_field_.packed_contours_ = false;
+    CpuVideoDetector reference;
+    ASSERT_EQ(reference.initialize("DICT_APRILTAG_36h11", config, nullptr, options), Status::kOk);
+    CpuVideoResult expected;
+    ASSERT_EQ(reference.detect(frame, &expected), Status::kOk);
+    EXPECT_EQ(expected.detections_.ids_, out.detections_.ids_);
+    EXPECT_EQ(expected.detections_.corners_, out.detections_.corners_);
+    frame.setTo(240);
+    ASSERT_EQ(detector.detect(frame, &out), Status::kOk);
+    EXPECT_TRUE(out.detections_.ids_.empty());
+}
+
+TEST_F(CpuVideoDetectorTest, UnresolvedBoundaryGuideChecksTheSourceFrame) {
+    CpuVideoDetector detector;
+    CpuVideoOptions options;
+    options.boundary_guide_side_px_ = 72;
+    DetectorConfig config;
+    config.min_marker_length_ratio_original_img_ = 0;
+    ASSERT_EQ(detector.initialize("DICT_APRILTAG_36h11", config, nullptr, options), Status::kOk);
+    cv::Mat frame(720, 1280, CV_8UC1, cv::Scalar(240));
+    // The edge patch triggers boundary search. The centered tag is only eight
+    // guide pixels across, but its payload is clearly visible at source scale.
+    frame(cv::Rect(0, 0, 110, 44)).setTo(35);
+    cv::Mat marker;
+    cv::aruco::generateImageMarker(
+            cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11), 281, 80, marker);
+    marker.copyTo(frame(cv::Rect(600, 320, 80, 80)));
+    CpuVideoResult out;
+    ASSERT_EQ(detector.detect(frame, &out), Status::kOk);
+    EXPECT_EQ(out.detections_.ids_, std::vector<int>{281});
+}
+
+TEST_F(CpuVideoDetectorTest, EnlargedRegionDetectsSmallMarkerInPitchedInput) {
+    CpuVideoOptions options;
+    options.tile_side_px_ = 24;
+    options.padding_px_ = 16;
+    options.small_region_max_pixels_ = 40000;
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kOk);
+    cv::Mat storage(725, 1311, CV_8UC1, cv::Scalar(255));
+    cv::Mat frame = storage(cv::Rect(6, 3, 1280, 720));
+    CpuVideoResult result;
+    ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+    ASSERT_TRUE(result.full_frame_);
+    draw_marker(frame, 7, {400, 200}, false, 0, 255, 32);
+    ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+    ASSERT_FALSE(result.full_frame_);
+    ASSERT_EQ(result.detections_.ids_, std::vector<int>{7});
+    const std::array<cv::Point2f, 4> expected = {{{400, 200}, {431, 200}, {431, 231}, {400, 231}}};
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        EXPECT_LE(cv::norm(result.detections_.corners_[0][i] - expected[i]), 1.5);
+    frame.setTo(255);
+    ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
+}
+
+TEST_F(CpuVideoDetectorTest, ValidatesSmallRegionOptions) {
+    CpuVideoDetector video;
+    CpuVideoOptions options;
+    options.refine_small_tag36h11_ = true;
+    EXPECT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kInvalidConfig);
+    options.refine_small_tag36h11_ = false;
+    options.small_region_scale_ = 0;
+    EXPECT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kInvalidConfig);
+}
+
+TEST_F(CpuVideoDetectorTest, PropagatesSourceGridOptionsAndDictionaryValidation) {
+    DetectorConfig config;
+    config.min_distance_to_border_px_ = 0;
+    CpuVideoOptions options;
+    options.detector_options_.decode_at_source_resolution_ = true;
+    options.detector_options_.decoded_grid_radius_px_ = 6;
+    options.detector_options_.search_frame_edges_ = true;
+    CpuVideoDetector video;
+    EXPECT_EQ(video.initialize(kDictionaryName, config, nullptr, options), Status::kInvalidConfig);
+    ASSERT_EQ(video.initialize("DICT_APRILTAG_36h11", config, nullptr, options), Status::kOk);
+    CpuDetector baseline;
+    ASSERT_EQ(
+            baseline.initialize("DICT_APRILTAG_36h11", config, nullptr, options.detector_options_),
+            Status::kOk);
+    cv::Mat frame(720, 1280, CV_8UC1, cv::Scalar(255));
+    cv::Mat marker;
+    cv::aruco::generateImageMarker(
+            cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11), 17, kMarkerSidePx,
+            marker);
+    marker.copyTo(frame(cv::Rect({416, 256}, marker.size())));
+    CpuResult expected;
+    ASSERT_EQ(baseline.detect(frame, &expected), Status::kOk);
+    ASSERT_EQ(expected.ids_, std::vector<int>({17}));
+    CpuVideoResult result;
+    for (const bool full : {true, false}) {
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, full);
+        expect_marker_geometry(expected, result.detections_, full ? 0.0 : 0.5);
     }
 }
 

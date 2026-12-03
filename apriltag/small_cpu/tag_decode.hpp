@@ -103,4 +103,53 @@ inline bool fit_plane(const std::array<LumaSample, kSourceRingSamples>& points, 
     return true;
 }
 
+// Eight samples along each edge measure the signed transition across the printed border.
+template <bool kVisibleExterior = false>
+inline bool sample_border_planes(const cv::Mat& gray, const Quad& corners, float inset,
+                                 int minimum_ring_matches, float minimum_contrast,
+                                 Projection& projection, Plane& dark, Plane& light) {
+    if (!project(corners, projection)) {
+        return false;
+    }
+    std::array<std::array<LumaSample, kSourceRingSamples>, 2> ring{};
+    constexpr int kSamplesPerSide = kSourceRingSamples / 4;
+    int positive = 0;
+    for (int j = 0; j < kSamplesPerSide; ++j) {
+        const float position = (j + 0.5F) / kSamplesPerSide;
+        for (int side = 0; side < 4; ++side) {
+            const int sample = 4 * j + side;
+            for (int color = 0; color < 2; ++color) {
+                const float offset = color != 0 ? -inset : inset;
+                const float x = side == 0 ? offset : side == 2 ? 1 - offset : position;
+                const float y = side == 1 ? offset : side == 3 ? 1 - offset : position;
+                ring[color][sample] = {x - 0.5F, y - 0.5F, projection.sample(gray, x, y)};
+                if constexpr (kVisibleExterior) {
+                    if (color == 1 && ring[color][sample].intensity < 0) {
+                        // A complete print can have less than half a cell of visible white
+                        // surround. Measure the same exterior ray inside the exposed image.
+                        for (const float near : {.5F * inset, .25F * inset}) {
+                            const float u = side == 0 ? -near : side == 2 ? 1 + near : position;
+                            const float v = side == 1 ? -near : side == 3 ? 1 + near : position;
+                            ring[color][sample] = {u - .5F, v - .5F, projection.sample(gray, u, v)};
+                            if (ring[color][sample].intensity >= 0)
+                                break;
+                        }
+                    }
+                }
+            }
+            const float black = ring[0][sample].intensity;
+            const float white = ring[1][sample].intensity;
+            positive += black >= 0 && white >= black + minimum_contrast * 0.65F;
+            if (positive + kSourceRingSamples - sample - 1 < minimum_ring_matches) {
+                return false;
+            }
+        }
+    }
+    if (!fit_plane(ring[0], dark) || !fit_plane(ring[1], light) ||
+        light.center - dark.center < minimum_contrast) {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

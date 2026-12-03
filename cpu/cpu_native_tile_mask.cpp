@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "cpu_native_tile_mask.hpp"
+
+#include <algorithm>
+#include "cpu_gray_bits.hpp"
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+namespace aruco3cuda::cpu::detail {
+namespace {
+int threshold_for_range(int low, int high, const CpuNativeTileOptions& options) {
+    const int floor = std::clamp(high / 2, options.dim_contrast_floor_, options.contrast_floor_);
+    return high - low >= floor ? (low + high) / 2 : -1;
+}
+
+int tile_threshold(const cv::Mat& gray, const cv::Rect& tile, const CpuNativeTileOptions& options) {
+    int low = 255, high = 0;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    auto lowest = vdupq_n_u8(255), highest = vdupq_n_u8(0);
+#endif
+    for (int y = tile.y; y < tile.y + tile.height; y += 4) {
+        const auto* row = gray.ptr<std::uint8_t>(y);
+        int x = tile.x;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        for (; x + 32 <= tile.x + tile.width; x += 32) {
+            const auto samples = vld2q_u8(row + x).val[0];
+            lowest = vminq_u8(lowest, samples);
+            highest = vmaxq_u8(highest, samples);
+        }
+#endif
+        for (; x < tile.x + tile.width; x += 2) {
+            low = std::min(low, int(row[x]));
+            high = std::max(high, int(row[x]));
+        }
+    }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    low = std::min(low, int(vminvq_u8(lowest)));
+    high = std::max(high, int(vmaxvq_u8(highest)));
+#endif
+    return threshold_for_range(low, high, options);
+}
+
+void pack_row(const std::uint8_t* top, const std::uint8_t* bottom, int width,
+              const std::uint8_t* limits, std::uint64_t* output) {
+    int x = 0;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    const GrayComparisonBits comparison;
+    for (; x + 64 <= width; x += 64) {
+        const auto compare = [&](int offset) {
+            const auto darker = vminq_u8(vld1q_u8(top + x + offset), vld1q_u8(bottom + x + offset));
+            return vcltq_u8(darker, vdupq_n_u8(limits[(x + offset) / 16]));
+        };
+        output[x / 64] = comparison.pack(compare(0), compare(16), compare(32), compare(48));
+    }
+#elif defined(__SSE2__)
+    for (; x + 64 <= width; x += 64) {
+        std::uint64_t word = 0;
+        for (int offset = 0; offset < 64; offset += 16) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(top + x + offset));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bottom + x + offset));
+            const auto darker = _mm_min_epu8(a, b);
+            const auto limit = _mm_set1_epi8(static_cast<char>(limits[(x + offset) / 16]));
+            const auto below = _mm_cmpeq_epi8(_mm_max_epu8(darker, limit), limit);
+            const auto equal = _mm_cmpeq_epi8(darker, limit);
+            const auto selected =
+                    static_cast<std::uint16_t>(_mm_movemask_epi8(_mm_andnot_si128(equal, below)));
+            word |= std::uint64_t(selected) << offset;
+        }
+        output[x / 64] = word;
+    }
+#endif
+    for (; x < width; x += 64) {
+        std::uint64_t word = 0;
+        for (int i = x; i < std::min(x + 64, width); ++i)
+            word |= std::uint64_t(std::min(top[i], bottom[i]) < limits[i / 16]) << (i - x);
+        output[x / 64] = word;
+    }
+}
+
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+// Each output word spans two 32-pixel tiles. Keep both thresholds in registers
+// while packing their rows, then advance to the next pair of tiles.
+void pack_tile_pair(const cv::Mat& image, int x, int y, int rows,
+                    const CpuNativeTileOptions& options, std::uint64_t* output, int row_words) {
+    auto left_low = vdupq_n_u8(255), right_low = left_low;
+    auto left_high = vdupq_n_u8(0), right_high = left_high;
+    for (int j = 0; j < rows; j += 4) {
+        const auto* row = image.ptr<std::uint8_t>(y + j) + x;
+        const auto left = vld2q_u8(row).val[0], right = vld2q_u8(row + 32).val[0];
+        left_low = vminq_u8(left_low, left);
+        left_high = vmaxq_u8(left_high, left);
+        right_low = vminq_u8(right_low, right);
+        right_high = vmaxq_u8(right_high, right);
+    }
+    const auto exclusive_limit = [&](uint8x16_t low, uint8x16_t high) {
+        const int limit = threshold_for_range(vminvq_u8(low), vmaxvq_u8(high), options) + 1;
+        return static_cast<std::uint8_t>(limit);
+    };
+    const auto left = exclusive_limit(left_low, left_high);
+    const auto right = exclusive_limit(right_low, right_high);
+    if (left == 0 && right == 0) {
+        for (int j = 0; j < rows; j += 2)
+            output[static_cast<std::size_t>(j / 2) * row_words] = 0;
+        return;
+    }
+    const auto left_limit = vdupq_n_u8(left), right_limit = vdupq_n_u8(right);
+    const GrayComparisonBits comparison;
+    for (int j = 0; j < rows; j += 2) {
+        const auto* top = image.ptr<std::uint8_t>(y + j) + x;
+        const auto* bottom = image.ptr<std::uint8_t>(std::min(y + j + 1, image.rows - 1)) + x;
+        const auto compare = [&](int offset, uint8x16_t limit) {
+            return vcltq_u8(vminq_u8(vld1q_u8(top + offset), vld1q_u8(bottom + offset)), limit);
+        };
+        output[static_cast<std::size_t>(j / 2) * row_words] =
+                comparison.pack(compare(0, left_limit), compare(16, left_limit),
+                                compare(32, right_limit), compare(48, right_limit));
+    }
+}
+#endif
+
+#if defined(__AVX2__)
+int minimum_lane(__m256i samples) {
+    const auto lanes =
+            _mm_min_epu16(_mm256_castsi256_si128(samples), _mm256_extracti128_si256(samples, 1));
+    return _mm_extract_epi16(_mm_minpos_epu16(lanes), 0);
+}
+
+void pack_tile_pair(const cv::Mat& image, int x, int y, int rows,
+                    const CpuNativeTileOptions& options, std::uint64_t* output, int row_words) {
+    // On x86 the low byte of each 16-bit lane contains an even-column sample.
+    const auto low_byte = _mm256_set1_epi16(255);
+    __m256i lowest[2] = {low_byte, low_byte};
+    __m256i highest[2] = {};
+    for (int j = 0; j < rows; j += 4) {
+        const auto* row = image.ptr<std::uint8_t>(y + j) + x;
+        for (int half = 0; half < 2; ++half) {
+            const auto pixels =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 32 * half));
+            const auto samples = _mm256_and_si256(pixels, low_byte);
+            lowest[half] = _mm256_min_epu16(lowest[half], samples);
+            highest[half] = _mm256_max_epu16(highest[half], samples);
+        }
+    }
+    const auto exclusive_limit = [&](int half) {
+        const int low = minimum_lane(lowest[half]);
+        const int high = 255 - minimum_lane(_mm256_xor_si256(highest[half], low_byte));
+        return threshold_for_range(low, high, options) + 1;
+    };
+    const int left = exclusive_limit(0), right = exclusive_limit(1);
+    if (left == 0 && right == 0) {
+        for (int j = 0; j < rows; j += 2)
+            output[static_cast<std::size_t>(j / 2) * row_words] = 0;
+        return;
+    }
+    // Signed byte comparison after flipping the sign bit implements unsigned less-than.
+    const auto bias = _mm256_set1_epi8(static_cast<char>(128));
+    const auto left_limit = _mm256_set1_epi8(static_cast<char>(left ^ 128));
+    const auto right_limit = _mm256_set1_epi8(static_cast<char>(right ^ 128));
+    for (int j = 0; j < rows; j += 2) {
+        const auto* top = image.ptr<std::uint8_t>(y + j) + x;
+        const auto* bottom = image.ptr<std::uint8_t>(std::min(y + j + 1, image.rows - 1)) + x;
+        const auto pack = [&](int offset, __m256i limit) {
+            const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(top + offset));
+            const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bottom + offset));
+            const auto darker = _mm256_xor_si256(_mm256_min_epu8(a, b), bias);
+            const auto below = _mm256_cmpgt_epi8(limit, darker);
+            return static_cast<std::uint32_t>(_mm256_movemask_epi8(below));
+        };
+        output[static_cast<std::size_t>(j / 2) * row_words] =
+                (std::uint64_t(pack(32, right_limit)) << 32) | pack(0, left_limit);
+    }
+}
+#endif
+}  // namespace
+
+cv::Size NativeTileMask::build(const cv::Mat& image, const CpuNativeTileOptions& options,
+                               std::vector<std::uint64_t>& bits) {
+    const cv::Size size(image.cols, (image.rows + 1) / 2);
+    const int words = (size.width + 63) / 64;
+    if (words == 0 || size.height == 0) {
+        bits.clear();
+        return size;
+    }
+    const int side = options.tile_side_px_;
+    unfiltered_.resize(static_cast<std::size_t>(words) * size.height);
+    limits_.resize((size.width + 15) / 16);
+    for (int y = 0; y < image.rows; y += side) {
+        const int rows = std::min(side, image.rows - y);
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__AVX2__)
+        if (side == 32 && size.width % 64 == 0) {
+            auto* first = unfiltered_.data() + static_cast<std::size_t>(y / 2) * words;
+            for (int x = 0; x < size.width; x += 64)
+                pack_tile_pair(image, x, y, rows, options, first + x / 64, words);
+            continue;
+        }
+#endif
+        for (int x = 0; x < image.cols; x += side) {
+            const cv::Rect tile(x, y, std::min(side, image.cols - x), rows);
+            // Zero rejects a tile. Otherwise the limit is exclusive, including in dim tiles.
+            const auto limit = static_cast<std::uint8_t>(tile_threshold(image, tile, options) + 1);
+            std::fill_n(limits_.begin() + x / 16, (tile.width + 15) / 16, limit);
+        }
+        for (int row = y; row < y + rows; row += 2) {
+            const auto* top = image.ptr<std::uint8_t>(row);
+            const auto* bottom = image.ptr<std::uint8_t>(std::min(row + 1, image.rows - 1));
+            pack_row(top, bottom, image.cols, limits_.data(),
+                     unfiltered_.data() + static_cast<std::size_t>(row / 2) * words);
+        }
+    }
+    // Two supporting axial neighbors retain a run through a corner or a straight border.
+    bits.resize(unfiltered_.size());
+    std::copy_n(unfiltered_.begin(), words, bits.begin());
+    if (size.height > 1)
+        std::copy_n(unfiltered_.end() - words, words, bits.end() - words);
+    for (int y = 1; y + 1 < size.height; ++y) {
+        const auto offset = static_cast<std::size_t>(y) * words;
+        const auto* current = unfiltered_.data() + offset;
+        const auto* above = current - words;
+        const auto* below = current + words;
+        auto* output = bits.data() + offset;
+        const auto filter = [&](int x, std::uint64_t previous, std::uint64_t next) {
+            const auto value = current[x];
+            const auto left = (value << 1) | (previous >> 63);
+            const auto right = (value >> 1) | (next << 63);
+            return value & ((left & right) | (above[x] & below[x]) |
+                            ((left | right) & (above[x] | below[x])));
+        };
+        output[0] = filter(0, 0, words > 1 ? current[1] : 0);
+        for (int x = 1; x + 1 < words; ++x)
+            output[x] = filter(x, current[x - 1], current[x + 1]);
+        if (words > 1)
+            output[words - 1] = filter(words - 1, current[words - 2], 0);
+    }
+    return size;
+}
+}  // namespace aruco3cuda::cpu::detail

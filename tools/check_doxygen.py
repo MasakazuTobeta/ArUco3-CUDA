@@ -112,6 +112,9 @@ for path in HEADERS:
                 problems.append((path, i + 1, f"class {mc.group(1)}", missing))
             continue
 
+        # A returned call in an inline definition is an expression, not a declaration.
+        if re.match(r"^(?:return|throw)\b", st):
+            continue
         md = DECL.match(line)
         if not md: continue
         name, sig = md.group(1), md.group(2)

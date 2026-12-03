@@ -10,6 +10,10 @@
 #include <limits>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace aruco3cuda::cpu::detail {
 namespace {
 
@@ -27,6 +31,59 @@ void threshold_row(const std::uint8_t* __restrict__ source, std::uint8_t* __rest
         destination[x] = sum >= boundary ? 255U : 0U;
     }
 }
+
+#if defined(__aarch64__)
+void threshold_three_rows(const cv::Mat& gray, cv::Mat& output, int begin, int end, int delta) {
+    const auto fixed = vdupq_n_s16(static_cast<std::int16_t>(9 * delta - 4));
+    for (int y = begin; y < end; ++y) {
+        const auto* above = gray.ptr<std::uint8_t>(std::max(0, y - 1));
+        const auto* row = gray.ptr<std::uint8_t>(y);
+        const auto* below = gray.ptr<std::uint8_t>(std::min(gray.rows - 1, y + 1));
+        auto* destination = output.ptr<std::uint8_t>(y);
+        const auto scalar = [&](int x) {
+            const int left = std::max(0, x - 1), right = std::min(gray.cols - 1, x + 1);
+            const int sum = above[left] + row[left] + below[left] + above[x] + row[x] + below[x] +
+                            above[right] + row[right] + below[right];
+            destination[x] = sum >= 9 * (row[x] + delta) - 4 ? 255U : 0U;
+        };
+        int x = 0;
+        if (gray.cols >= 16) {
+            auto get = [&](int at) {
+                return vaddw_u8(vaddl_u8(vld1_u8(above + at), vld1_u8(below + at)),
+                                vld1_u8(row + at));
+            };
+            auto middle = get(0);
+            auto previous = vdupq_n_u16(vgetq_lane_u16(middle, 0));
+            for (; x + 16 <= gray.cols; x += 8) {
+                const auto next = get(x + 8);
+                auto sums = vaddq_u16(middle, vextq_u16(previous, middle, 7));
+                sums = vaddq_u16(sums, vextq_u16(middle, next, 1));
+                const auto center = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row + x)));
+                const auto limit = vmlaq_n_s16(fixed, center, 9);
+                const auto good = vcgeq_s16(vreinterpretq_s16_u16(sums), limit);
+                vst1_u8(destination + x, vmovn_u16(good));
+                previous = middle;
+                middle = next;
+            }
+            if (x + 8 <= gray.cols) {
+                const std::uint16_t right =
+                        x + 8 == gray.cols ? vgetq_lane_u16(middle, 7)
+                                           : static_cast<std::uint16_t>(above[x + 8] + row[x + 8] +
+                                                                        below[x + 8]);
+                auto sums = vaddq_u16(middle, vextq_u16(previous, middle, 7));
+                sums = vaddq_u16(sums, vextq_u16(middle, vdupq_n_u16(right), 1));
+                const auto center = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row + x)));
+                const auto limit = vmlaq_n_s16(fixed, center, 9);
+                const auto good = vcgeq_s16(vreinterpretq_s16_u16(sums), limit);
+                vst1_u8(destination + x, vmovn_u16(good));
+                x += 8;
+            }
+        }
+        for (; x < gray.cols; ++x)
+            scalar(x);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -140,6 +197,13 @@ void ThresholdWorkspace::apply(const cv::Mat& gray, const std::vector<int>& wind
                 const int area = side * side;
                 const int offset = max_radius - side / 2;
                 cv::Mat& output = (*outputs)[i];
+#if defined(__aarch64__)
+                if (side == 3) {
+                    threshold_three_rows(gray, output, stripe_y + range.start, stripe_y + range.end,
+                                         delta);
+                    continue;
+                }
+#endif
                 for (int y = range.start; y < range.end; ++y) {
                     // Read the owned padded copy, which cannot alias any output plane.
                     const std::uint8_t* source =

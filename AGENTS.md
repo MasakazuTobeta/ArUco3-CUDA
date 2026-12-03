@@ -78,6 +78,8 @@ When a failure that could recur or an environment-specific caveat comes to light
 - Calling `warpPerspectiveBlocklineNN` directly did not reproduce every public `warpPerspective` result at fractional image-edge quads, although the ordinary detector corpus passed. The precise compiler/HAL cause was not established. The maintained sparse route prepares the required pixels and executes the actual global-coordinate public warp.
 - Compare canonical bytes at half-integer borders and nondefault canonical sizes, and poison unrequested cached storage differently in repeated tests. Detection-ID agreement alone cannot establish that a sparse image sampler reads only initialized current-frame pixels.
 
+- For a source or destination dimension at or above 32,767, the pinned OpenCV warp can succeed on one backend and reach a signed-short dimension assertion in remap on another. Keep successful native bytes and use full-width global sampling only for that specific failure. Check both 65,536-column and 65,536-row inputs.
+
 ### Container scripts supplied on standard input
 
 - Use `docker exec -i` or `docker run -i` when passing a Python or shell script through a heredoc. Without `-i`, the interpreter can receive empty input and exit successfully without executing the checks. Verify expected output files or record counts as well as the exit status.
@@ -90,6 +92,10 @@ When a failure that could recur or an environment-specific caveat comes to light
 ### Instrumented CPU test timeouts
 
 - The full-corpus and changing-frame cases can exceed the inherited 600 s CTest limit under ASan/UBSan on GB10 efficiency cores. Preserve the timeout logs, check for sanitizer diagnostics, and rerun only the affected cases with a recorded generated-build timeout override. Do not reduce inputs or assertions to obtain a pass. The [steady-state validation record](docs/measurements/2026-11-17-cpu-steady-validation/README.md) retains the 1800 s override and successful unchanged-case reruns.
+
+### Refreshing an incremental build from an earlier snapshot
+
+- When switching snapshots, use a clean build or refresh header timestamps and rebuild dependent objects. Preserved timestamps once left the video wrapper using an older options layout and caused a spurious configuration error.
 
 ### Build-dependent getters and static archive order
 
@@ -111,3 +117,9 @@ When a failure that could recur or an environment-specific caveat comes to light
 ### Native-resolution OpenCV AprilTag timing on the 4K checkerboard
 
 - The `mixed-4k` sequence includes a marker-free checkerboard that can take tens of seconds per call in one-core OpenCV `CORNER_REFINE_APRILTAG` detection at decimation 1. A slow process that is still making progress is not a hang. Retain the timed frame and label any reduction in independent process count. Report aggregate FPS and per-call percentiles separately so the checkerboard's time is not hidden by the median.
+
+### Replaying frozen NAPA inputs on another host
+
+- Some historical manifests contain absolute paths or images symlinked into another worktree. Keep the manifest unchanged, make its resolved targets readable inside the benchmark container, and verify the ordered image digests there.
+- Stage `apriltag/evaluation/score.py` with the NAPA worker. The harness imports it before dispatching worker mode.
+- Check free space before building on a shared host. Both the Core i9 root filesystem and its per-user runtime directory have filled during past runs. Preserve evidence on durable storage before releasing temporary space.

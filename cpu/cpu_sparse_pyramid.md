@@ -67,6 +67,14 @@ singular or nonfinite transforms, and a conservative floating-point error estima
 at least one quarter pixel select a complete level instead. The actual warp consequently
 keeps the installed OpenCV implementation's platform-specific map rounding.
 
+When either image has a dimension of at least 32,767 pixels, the decoder first tries
+the installed warp. Some OpenCV builds fall through to a remap implementation that
+asserts a signed-short dimension limit. Only for that assertion, the decoder inverts
+the global homography and samples nearest pixels using full-width row and column
+indices, the source row pitch, and a zero border. The sparse decoder supplies a
+complete pyramid level in this case. Successful native warps retain their original
+half-integer rounding.
+
 A sentinel probe poisons unrequested cached storage with two different values before
 otherwise identical calls. Its outputs must equal both one another and the actual warp
 of a fully generated pyramid. This tests that stale or uninitialized tiles cannot affect

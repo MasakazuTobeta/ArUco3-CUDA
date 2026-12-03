@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_component_candidates.hpp"
 #include "cpu_detector.hpp"
+#include "cpu_dictionary_buckets.hpp"
 #include "cpu_test_support.hpp"
 
 #include <gtest/gtest.h>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
@@ -703,6 +705,62 @@ TEST_F(CpuDetectorTest, component_extractor_rejects_degenerate_and_nonquadrilate
     ASSERT_EQ(contours.size(), 1U);
     ASSERT_EQ(candidates[0].size(), 4U);
     EXPECT_GE(contours[0].size(), 128U);
+}
+
+TEST(DictionaryByteIndex, MatchesFirstQualifyingIdAndBestRotationAtEveryCorrectionBudget) {
+    using aruco3cuda::cpu::detail::DictionaryByteIndex;
+    DictionaryByteIndex::Words words(60);
+    cv::RNG rng(73);
+    constexpr std::uint64_t bits = (std::uint64_t{1} << 49) - 1;
+    for (auto& rotations : words)
+        for (auto& word : rotations)
+            word = ((static_cast<std::uint64_t>(rng.next()) << 32) | rng.next()) & bits;
+    // An earlier qualifying ID precedes a later exact ID. The two best rotations of
+    // the earlier ID tie, and a farther rotation in that ID also fits the budget.
+    const auto seed = words.back()[3];
+    words.front() = {seed ^ 3U, seed ^ 4U, seed ^ 8U, seed ^ 7U};
+    DictionaryByteIndex index;
+    index.initialize(words);
+    for (int trial = 0; trial < 500; ++trial) {
+        std::uint64_t observed =
+                trial == 0 ? seed : words[rng.next() % words.size()][rng.next() % 4];
+        std::uint64_t selector = bits;
+        const unsigned changes = rng.next() % 7;
+        for (unsigned j = 0; trial && j < changes; ++j) {
+            const std::uint64_t bit = std::uint64_t{1} << (rng.next() % 49);
+            if (rng.next() % 2)
+                observed ^= bit;
+            else {
+                // This cell contributes one error for every possible dictionary word.
+                observed |= bit;
+                selector &= ~bit;
+            }
+        }
+        const auto distance = [&](std::size_t id, int angle) {
+            return static_cast<int>(
+                    std::bitset<64>(observed ^ (selector & words[id][angle])).count());
+        };
+        for (int maximum = 0; maximum <= 3; ++maximum) {
+            int expected_id = -1, expected_angle = -1;
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                int best = maximum + 1;
+                for (int angle = 0; angle < 4; ++angle) {
+                    const int errors = distance(i, angle);
+                    if (errors < best) {
+                        expected_id = static_cast<int>(i);
+                        expected_angle = angle;
+                        best = errors;
+                    }
+                }
+                if (expected_id >= 0)
+                    break;
+            }
+            int id = -1, angle = -1;
+            ASSERT_EQ(index.lookup(observed, maximum, distance, &id, &angle), expected_id >= 0);
+            EXPECT_EQ(id, expected_id);
+            EXPECT_EQ(angle, expected_angle);
+        }
+    }
 }
 
 TEST_F(CpuDetectorTest, packed_dictionary_preserves_ambiguous_cells_and_first_qualifying_id) {

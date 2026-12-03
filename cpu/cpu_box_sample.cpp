@@ -5,6 +5,8 @@
 #include <cstdint>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <immintrin.h>
 #endif
 
 namespace aruco3cuda::cpu::detail {
@@ -22,7 +24,12 @@ void sample_box_grid(const cv::Mat& input, cv::Mat& output, cv::Size size, int s
         for (; x + 16 <= size.width && (x + 16) * step <= input.cols; x += 16) {
             const auto* a = ra + x * step;
             const auto* b = rb + x * step;
-            if (step == 3) {
+            if (step == 2) {
+                const auto v = vld2q_u8(a), u = vld2q_u8(b);
+                const auto sa = vrhaddq_u8(v.val[0], v.val[1]);
+                const auto sb = vrhaddq_u8(u.val[0], u.val[1]);
+                vst1q_u8(dst + x, vrhaddq_u8(sa, sb));
+            } else if (step == 3) {
                 const auto v = vld3q_u8(a), u = vld3q_u8(b);
                 const auto sa = vrhaddq_u8(v.val[0], v.val[1]);
                 const auto sb = vrhaddq_u8(u.val[0], u.val[1]);
@@ -44,6 +51,39 @@ void sample_box_grid(const cv::Mat& input, cv::Mat& output, cv::Size size, int s
                 vst1q_u8(dst + x, vrhaddq_u8(sa, sb));
             } else {
                 break;
+            }
+        }
+#elif defined(__SSE2__)
+        if (step == 2) {
+#if defined(__AVX2__)
+            const auto even = _mm256_set1_epi16(255);
+            const auto wide_pairs = [&](const std::uint8_t* src) {
+                const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+                return _mm256_and_si256(_mm256_avg_epu8(values, _mm256_srli_epi16(values, 8)),
+                                        even);
+            };
+            for (; x + 32 <= size.width && (x + 32) * step <= input.cols; x += 32) {
+                const auto* top = ra + 2 * x;
+                const auto* bottom = rb + 2 * x;
+                const auto first = _mm256_avg_epu8(wide_pairs(top), wide_pairs(bottom));
+                const auto last = _mm256_avg_epu8(wide_pairs(top + 32), wide_pairs(bottom + 32));
+                const auto halves = _mm256_packus_epi16(first, last);
+                const auto sorted = _mm256_permute4x64_epi64(halves, _MM_SHUFFLE(3, 1, 2, 0));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + x), sorted);
+            }
+#endif
+            const __m128i even_bytes = _mm_set1_epi16(255);
+            const auto pairs = [&](const uint8_t* src) {
+                const auto values = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+                return _mm_and_si128(_mm_avg_epu8(values, _mm_srli_epi16(values, 8)), even_bytes);
+            };
+            for (; x + 16 <= size.width && (x + 16) * step <= input.cols; x += 16) {
+                const auto* top = ra + 2 * x;
+                const auto* bottom = rb + 2 * x;
+                const auto first = _mm_avg_epu8(pairs(top), pairs(bottom));
+                const auto last = _mm_avg_epu8(pairs(top + 16), pairs(bottom + 16));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x),
+                                 _mm_packus_epi16(first, last));
             }
         }
 #endif

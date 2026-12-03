@@ -7,6 +7,12 @@
 #include <opencv2/imgproc.hpp>
 #include <vector>
 
+#if CV_SIMD128 && defined(__aarch64__) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace aruco3cuda::apriltag_small_cpu::detail {
 // A foreground point with eight background neighbours with a clear ray to the image border
 // contributes its own external contour. This can prove the count exceeds the
@@ -62,17 +68,136 @@ inline bool exceeds_external_limit(const cv::Mat& mask, std::size_t limit,
 constexpr int kLocalWindow = 15;
 constexpr int kLocalArea = kLocalWindow * kLocalWindow;
 
-inline void local_ink_mask_15(const cv::Mat& guide, int difference, cv::Mat& columns,
-                              cv::Mat& mask) {
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+// Compute the sum of fifteen consecutive columns at each of eight positions.
+// Scanning backwards keeps the two-, four- and eight-column sums of the next
+// group in registers. Two eight-column sums minus their final column give the
+// complete window without a prefix carry between SIMD groups.
+inline void threshold_arm_columns(const std::uint16_t* columns, const std::uint8_t* input,
+                                  int width, int difference, std::uint8_t* output) {
+    const auto sum_two = [](auto a, auto b) { return vaddq_u16(a, vextq_u16(a, b, 1)); };
+    const auto sum_four = [](auto a, auto b) { return vaddq_u16(a, vextq_u16(a, b, 2)); };
+    const auto sum_eight = [](auto a, auto b) { return vaddq_u16(a, vextq_u16(a, b, 4)); };
+    const int end = width - width % 8;
+    if (end > 0) {
+        auto next = vld1q_u16(columns + end);
+        auto further = vld1q_u16(columns + end + 8);
+        auto next_two = sum_two(next, further);
+        const auto further_two = sum_two(further, vdupq_n_u16(0));
+        auto next_four = sum_four(next_two, further_two);
+        auto next_eight = sum_eight(next_four, sum_four(further_two, vdupq_n_u16(0)));
+        const auto offset = vdupq_n_u16(difference * kLocalArea - kLocalArea / 2);
+        for (int x = end - 8; x >= 0; x -= 8) {
+            const auto current = vld1q_u16(columns + x);
+            const auto two = sum_two(current, next);
+            const auto four = sum_four(two, next_two);
+            const auto eight = sum_eight(four, next_four);
+            const auto box = vsubq_u16(vaddq_u16(eight, next_eight), vextq_u16(next, further, 7));
+            const auto limit = vmlaq_n_u16(offset, vmovl_u8(vld1_u8(input + x)), kLocalArea);
+            vst1_u8(output + x, vmovn_u16(vcgeq_u16(box, limit)));
+            further = next;
+            next = current;
+            next_two = two;
+            next_four = four;
+            next_eight = eight;
+        }
+    }
+    for (int x = end; x < width; ++x) {
+        int total = 0;
+        for (int j = 0; j < kLocalWindow; ++j)
+            total += columns[x + j];
+        output[x] = total >= kLocalArea * (input[x] + difference) - kLocalArea / 2 ? 255 : 0;
+    }
+}
+constexpr int kLocalReadPadding = 2;
+#elif defined(__AVX2__)
+constexpr int kLocalReadPadding = 2;
+
+// Compute inclusive prefix sums within one block; the column sums and the
+// final 15x15 result fit in 16 bits. Intermediate additions wrap modulo 65536.
+inline __m256i ink_column_prefix(__m256i columns) {
+    columns = _mm256_add_epi16(columns, _mm256_slli_si256(columns, 2));
+    columns = _mm256_add_epi16(columns, _mm256_slli_si256(columns, 4));
+    columns = _mm256_add_epi16(columns, _mm256_slli_si256(columns, 8));
+    const auto ends = _mm256_shuffle_epi8(columns, _mm256_set1_epi16(0x0f0e));
+    return _mm256_add_epi16(columns, _mm256_permute2x128_si256(ends, ends, 0x08));
+}
+
+inline void threshold_x86_columns(const std::uint16_t* columns, const std::uint8_t* input,
+                                  int width, int difference, std::uint8_t* output) {
+    if (width < 16) {
+        for (int x = 0; x < width; ++x) {
+            int sum = 0;
+            for (int j = 0; j < kLocalWindow; ++j)
+                sum += columns[x + j];
+            output[x] = sum >= kLocalArea * (input[x] + difference) - kLocalArea / 2 ? 255 : 0;
+        }
+        return;
+    }
+    const auto load = [&](int x) {
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(columns + x - 1));
+    };
+    const auto offset = _mm256_set1_epi16(difference * kLocalArea - kLocalArea / 2);
+    const auto area = _mm256_set1_epi16(kLocalArea);
+    int x = 0;
+    auto previous = ink_column_prefix(load(x));
+    for (;;) {
+        const auto following = load(x + 16);
+        const auto next = ink_column_prefix(following);
+        const auto ends = _mm256_shuffle_epi8(previous, _mm256_set1_epi16(0x0f0e));
+        const auto total = _mm256_permute2x128_si256(ends, ends, 0x11);
+        // The difference between matching inclusive prefixes spans sixteen
+        // columns. Remove its final column to obtain the fifteen-column box.
+        const auto box = _mm256_sub_epi16(_mm256_add_epi16(total, _mm256_sub_epi16(next, previous)),
+                                          following);
+        const auto values =
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(input + x)));
+        const auto limit = _mm256_add_epi16(_mm256_mullo_epi16(values, area), offset);
+        const auto active = _mm256_cmpeq_epi16(_mm256_max_epu16(box, limit), box);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + x),
+                         _mm_packs_epi16(_mm256_castsi256_si128(active),
+                                         _mm256_extracti128_si256(active, 1)));
+        if (x + 16 == width)
+            return;
+        x += 16;
+        if (x + 16 > width) {
+            // Overlap the last full block to keep its reads and writes in bounds.
+            x = width - 16;
+            previous = ink_column_prefix(load(x));
+        } else {
+            previous = next;
+        }
+    }
+}
+#else
+constexpr int kLocalReadPadding = 0;
+#endif
+
+template <bool single_row, class ConsumeRow>
+inline void local_ink_rows_15(const cv::Mat& guide, int difference, cv::Mat& columns, cv::Mat& mask,
+                              ConsumeRow&& consume) {
     constexpr int kRadius = kLocalWindow / 2;
     const int width = guide.cols, height = guide.rows;
-    columns.create(1, width + 2 * kRadius, CV_16U);
-    mask.create(guide.size(), CV_8U);
-    auto* sums = columns.ptr<std::uint16_t>();
+    columns.create(1, width + 2 * kRadius + kLocalReadPadding, CV_16U);
+    mask.create(single_row ? cv::Size(width, 1) : guide.size(), CV_8U);
+#if defined(__AVX2__)
+    constexpr int leading = 1;
+#else
+    constexpr int leading = 0;
+#endif
+    auto* sums = columns.ptr<std::uint16_t>() + leading;
     std::fill_n(sums + kRadius, width, 0);
     for (int row = -kRadius; row <= kRadius; ++row) {
         const auto* samples = guide.ptr<std::uint8_t>(std::clamp(row, 0, height - 1));
         int x = 0;
+#if defined(__AVX2__)
+        for (; x + 16 <= width; x += 16) {
+            auto* cell = reinterpret_cast<__m256i*>(sums + kRadius + x);
+            const auto pixels = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(samples + x)));
+            _mm256_storeu_si256(cell, _mm256_add_epi16(_mm256_loadu_si256(cell), pixels));
+        }
+#endif
         for (; x + 8 <= width; x += 8) {
             auto old = cv::v_load(sums + kRadius + x);
             cv::v_store(sums + kRadius + x, cv::v_add_wrap(old, cv::v_load_expand(samples + x)));
@@ -80,18 +205,25 @@ inline void local_ink_mask_15(const cv::Mat& guide, int difference, cv::Mat& col
         for (; x < width; ++x)
             sums[kRadius + x] += samples[x];
     }
-    const auto area = cv::v_setall_u16(kLocalArea);
-    const auto offset = cv::v_setall_u16(difference * kLocalArea - kLocalArea / 2);
+    [[maybe_unused]] const auto area = cv::v_setall_u16(kLocalArea);
+    [[maybe_unused]] const auto offset = cv::v_setall_u16(difference * kLocalArea - kLocalArea / 2);
     for (int y = 0; y < height; ++y) {
         const auto* input = guide.ptr<std::uint8_t>(y);
-        auto* output = mask.ptr<std::uint8_t>(y);
-        std::fill_n(sums, kRadius, sums[kRadius]);
-        std::fill_n(sums + width + kRadius, kRadius, sums[width + kRadius - 1]);
+        auto* output = mask.ptr<std::uint8_t>(single_row ? 0 : y);
+        std::fill_n(sums - leading, kRadius + leading, sums[kRadius]);
+        std::fill_n(sums + width + kRadius, kRadius + kLocalReadPadding - leading,
+                    sums[width + kRadius - 1]);
+        int x = 0;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        threshold_arm_columns(sums, input, width, difference, output);
+#elif defined(__AVX2__)
+        threshold_x86_columns(sums, input, width, difference, output);
+#else
         int total = 0;
         for (int j = 0; j < kLocalWindow; ++j)
             total += sums[j];
         output[0] = (total >= kLocalArea * (input[0] + difference) - kLocalArea / 2) ? 255 : 0;
-        int x = 1;
+        x = 1;
         for (; x + 16 <= width; x += 16) {
             const auto eight = [&](int first) {
                 auto delta = cv::v_sub_wrap(cv::v_load(sums + first + kLocalWindow - 1),
@@ -115,11 +247,24 @@ inline void local_ink_mask_15(const cv::Mat& guide, int difference, cv::Mat& col
             total += int(sums[x + kLocalWindow - 1]) - sums[x - 1];
             output[x] = (total >= kLocalArea * (input[x] + difference) - kLocalArea / 2) ? 255 : 0;
         }
+#endif
+        consume(y, output);
         if (y + 1 == height)
             break;
         const auto* next = guide.ptr<std::uint8_t>(std::min(y + kRadius + 1, height - 1));
         const auto* prev = guide.ptr<std::uint8_t>(std::max(y - kRadius, 0));
         x = 0;
+#if defined(__AVX2__)
+        for (; x + 16 <= width; x += 16) {
+            auto* cell = reinterpret_cast<__m256i*>(sums + kRadius + x);
+            const auto entering = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(next + x)));
+            const auto leaving = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + x)));
+            const auto change = _mm256_sub_epi16(entering, leaving);
+            _mm256_storeu_si256(cell, _mm256_add_epi16(_mm256_loadu_si256(cell), change));
+        }
+#endif
         for (; x + 8 <= width; x += 8) {
             auto old = cv::v_load(sums + kRadius + x);
             old = cv::v_add_wrap(old, cv::v_load_expand(next + x));
@@ -129,6 +274,18 @@ inline void local_ink_mask_15(const cv::Mat& guide, int difference, cv::Mat& col
             sums[kRadius + x] += int(next[x]) - prev[x];
     }
 }
+
+inline bool uses_local_ink_15(const cv::Mat& guide, int window, int difference) {
+    constexpr int maximum_difference = std::numeric_limits<std::uint16_t>::max() / kLocalArea - 255;
+    return window == kLocalWindow && difference >= 1 && difference <= maximum_difference &&
+           guide.cols <= std::numeric_limits<int>::max() - kLocalWindow - kLocalReadPadding;
+}
+
+inline void local_ink_mask_15(const cv::Mat& guide, int difference, cv::Mat& columns,
+                              cv::Mat& mask) {
+    local_ink_rows_15<false>(guide, difference, columns, mask, [](int, const std::uint8_t*) {});
+}
+
 #endif
 
 #if CV_SIMD128
@@ -223,6 +380,23 @@ inline cv::Rect threshold_quarter_guide(const cv::Mat& gray, int level, cv::Mat&
 
 // Samples the average light at the geometric centre of a 4x4 thumbnail cell.
 // Using the four central pixels attenuates read noise before contour extraction.
+#if defined(__AVX2__)
+// Weights pick the two center bytes from each group of four. Horizontal add
+// retains the AVX2 lane order, so restore source order before narrowing.
+inline __m128i sample_sixteen_area4(const std::uint8_t* upper, const std::uint8_t* lower) {
+    const auto weights = _mm256_set1_epi32(0x00010100);
+    const auto vertical = [&](int offset) {
+        const auto top = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(upper + offset));
+        const auto bottom = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lower + offset));
+        return _mm256_add_epi16(_mm256_maddubs_epi16(top, weights),
+                                _mm256_maddubs_epi16(bottom, weights));
+    };
+    const auto summed = _mm256_hadd_epi16(vertical(0), vertical(32));
+    const auto averaged = _mm256_srli_epi16(_mm256_add_epi16(summed, _mm256_set1_epi16(2)), 2);
+    const auto ordered = _mm256_permute4x64_epi64(averaged, 0xd8);
+    return _mm_packus_epi16(_mm256_castsi256_si128(ordered), _mm256_extracti128_si256(ordered, 1));
+}
+#endif
 inline void sample_area4(const cv::Mat& gray, cv::Mat& guide) {
     guide.create(gray.rows / 4, gray.cols / 4, CV_8U);
     for (int y = 0; y < guide.rows; ++y) {
@@ -230,7 +404,11 @@ inline void sample_area4(const cv::Mat& gray, cv::Mat& guide) {
         const auto* lower = gray.ptr<std::uint8_t>(4 * y + 2);
         auto* out = guide.ptr<std::uint8_t>(y);
         int x = 0;
-#if CV_SIMD128
+#if defined(__AVX2__)
+        for (; x + 16 <= guide.cols; x += 16)
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x),
+                             sample_sixteen_area4(upper + 4 * x, lower + 4 * x));
+#elif CV_SIMD128
         const auto round = cv::v_setall_u16(2);
         for (; x + 16 <= guide.cols; x += 16) {
             cv::v_uint8x16 u0, u1, u2, u3, v0, v1, v2, v3;
@@ -258,8 +436,7 @@ inline void sample_area4(const cv::Mat& gray, cv::Mat& guide) {
 inline void local_ink_mask(const cv::Mat& guide, int window, int difference, cv::Mat& scratch,
                            cv::Mat& mask) {
 #if CV_SIMD128
-    constexpr int maximum_difference = std::numeric_limits<std::uint16_t>::max() / kLocalArea - 255;
-    if (window == kLocalWindow && difference >= 1 && difference <= maximum_difference) {
+    if (uses_local_ink_15(guide, window, difference)) {
         local_ink_mask_15(guide, difference, scratch, mask);
         return;
     }

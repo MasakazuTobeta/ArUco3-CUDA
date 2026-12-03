@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cpu_contour_scan.hpp"
+#include "cpu_current_guide_word_options.hpp"
 #include "noisy_crop_filter.hpp"
 
 #include "aruco3cuda/apriltag/small_cpu/read_noise_config.hpp"
@@ -11,7 +12,8 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 
 // The ordinary faint decoder and the noisy crop use the same current-source verification.
 bool verify_faint_source(const cv::Mat& gray, const std::array<cv::Point2f, 4>& seed,
-                         Detection& tag, int contrast, int radius);
+                         Detection& tag, int contrast, int radius, int expected_id = -1,
+                         int preliminary_samples = 0);
 
 // Refine a decoded tag from printed transitions in its current, locally averaged source crop.
 bool fit_noisy_grid(const cv::Mat& filtered, const ReadNoiseConfig& noise, Detection& tag);
@@ -37,8 +39,21 @@ public:
     Proposals find(const cv::Mat& gray, const VideoConfig& settings, const ReadNoiseConfig& noise,
                    cv::Mat* area4 = nullptr, bool supplied_current = false);
 
+    struct UnreadRim {
+        cv::Rect bounds;
+        std::array<cv::Point2f, 4> corners;
+    };
+
+    // Return native-coordinate rims that passed the guide check but failed source verification.
+    Proposals find_with_rims(const cv::Mat& gray, const VideoConfig& settings,
+                             const ReadNoiseConfig& noise, cv::Mat* area4, bool supplied_current,
+                             std::vector<UnreadRim>* unread,
+                             float maximum_native_edge_shift_px = 0.F, int preliminary_samples = 0,
+                             const cpu::CpuCurrentGuideWordOptions* current_word = nullptr);
+
 private:
     aruco3cuda::cpu::detail::ContourScanner guide_contours_;
+    std::vector<std::uint64_t> packed_ink_, packed_median_;
     cv::Mat guide_, mask_, median_, local_mean_, filtered_;
     NoisyCropFilter crop_filter_;
 };

@@ -103,49 +103,12 @@ template <bool kVisibleExterior = false>
 inline SampledPayload sample_payload(const cv::Mat& gray, const Quad& corners,
                                      int minimum_ring_matches, float minimum_contrast) {
     Projection projection;
-    if (!project(corners, projection)) {
-        return {};
-    }
-    std::array<std::array<LumaSample, kRingSamples>, 2> ring{};
-    constexpr float kInset = 0.5F / kBorderSide;
-    int positive = 0;
-    for (int j = 0; j < kBorderSide; ++j) {
-        const float position = (j + 0.5F) / kBorderSide;
-        for (int side = 0; side < 4; ++side) {
-            const int sample = 4 * j + side;
-            for (int color = 0; color < 2; ++color) {
-                const float offset = color != 0 ? -kInset : kInset;
-                const float x = side == 0 ? offset : side == 2 ? 1 - offset : position;
-                const float y = side == 1 ? offset : side == 3 ? 1 - offset : position;
-                ring[color][sample] = {x - 0.5F, y - 0.5F, projection.sample(gray, x, y)};
-                if constexpr (kVisibleExterior) {
-                    if (color == 1 && ring[color][sample].intensity < 0) {
-                        // A complete print can have less than half a cell of visible white
-                        // surround. Measure the same exterior ray inside the exposed image.
-                        for (const float near : {.5F * kInset, .25F * kInset}) {
-                            const float u = side == 0 ? -near : side == 2 ? 1 + near : position;
-                            const float v = side == 1 ? -near : side == 3 ? 1 + near : position;
-                            ring[color][sample] = {u - .5F, v - .5F, projection.sample(gray, u, v)};
-                            if (ring[color][sample].intensity >= 0)
-                                break;
-                        }
-                    }
-                }
-            }
-            const float black = ring[0][sample].intensity;
-            const float white = ring[1][sample].intensity;
-            positive += black >= 0 && white >= black + minimum_contrast * 0.65F;
-            if (positive + kRingSamples - sample - 1 < minimum_ring_matches) {
-                return {};
-            }
-        }
-    }
     Plane dark;
     Plane light;
-    if (!fit_plane(ring[0], dark) || !fit_plane(ring[1], light) ||
-        light.center - dark.center < minimum_contrast) {
+    if (!sample_border_planes<kVisibleExterior>(gray, corners, 0.5F / kBorderSide,
+                                                minimum_ring_matches, minimum_contrast, projection,
+                                                dark, light))
         return {};
-    }
     MarkerCode code = 0;
     for (int y = 0; y < kPayloadSide; ++y) {
         for (int x = 0; x < kPayloadSide; ++x) {

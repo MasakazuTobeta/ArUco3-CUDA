@@ -4,7 +4,6 @@
 #include "aruco3cuda/dictionary.hpp"
 #include "automatic_search.hpp"
 #include "border_search.hpp"
-#include "bounded_quad_approximation.hpp"
 #include "coarse_mask.hpp"
 #include "component_candidates.hpp"
 #include "cpu_contour_scan.hpp"
@@ -13,6 +12,7 @@
 #include "gray_view.hpp"
 #include "grid_alignment.hpp"
 #include "local_payload_fit.hpp"
+#include "sampled_quad.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -329,17 +329,19 @@ public:
 
     std::vector<Detection> detect_components(const cv::Mat& gray, const ComponentConfig& config,
                                              bool native_samples) {
-        if (config.sampled_contours_ && config.sample_stride_px_ == 2 &&
-            config.local_midrange_side_samples_ == 0 && gray.cols >= 256 &&
-            cv::getNumThreads() == 1 &&
+        if (config.sampled_contours_ && config.local_midrange_side_samples_ == 0 &&
+            gray.cols >= 256 && cv::getNumThreads() == 1 &&
             detail::ComponentCandidates::native_stride2_available(gray.cols) &&
             detail::ComponentCandidates::pack_trace_samples(
-                    gray, detail::component_threshold(gray, config), this->contour_bits_)) {
+                    gray, detail::component_threshold(gray, config), config.sample_stride_px_,
+                    this->contour_bits_)) {
             this->quads_.clear();
             const auto retain = [&](const auto& path) {
                 this->accept_shape(path, config.minimum_quad_side_samples_);
             };
-            const cv::Size size((gray.cols + 1) / 2, (gray.rows + 1) / 2);
+            const int stride = config.sample_stride_px_;
+            const cv::Size size((gray.cols + stride - 1) / stride,
+                                (gray.rows + stride - 1) / stride);
             if (config.minimum_quad_side_samples_ > 3)
                 this->contour_scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(
                         size, this->contour_bits_, retain);
@@ -347,7 +349,7 @@ public:
                 this->contour_scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, false>(
                         size, this->contour_bits_, retain);
             std::reverse(this->quads_.begin(), this->quads_.end());
-            return this->decode_quads(gray, {}, 2, false, native_samples);
+            return this->decode_quads(gray, {}, stride, false, native_samples);
         }
         if (config.sampled_contours_)
             return this->extract(gray, this->coarse_mask_.build_components(gray, config), {},
@@ -380,6 +382,16 @@ public:
         }
         const bool trimmed = roi.size() != full.size();
         const int luminance = threshold ? *threshold : select_threshold(gray, this->config_);
+        if (roi.width >= 256 && cv::getNumThreads() == 1 &&
+            detail::ComponentCandidates::pack_trace_samples(gray(roi), luminance, 1,
+                                                            this->contour_bits_)) {
+            this->quads_.clear();
+            this->contour_scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(
+                    roi.size(), this->contour_bits_,
+                    [&](const auto& contour) { this->accept_shape(contour, 8); });
+            std::reverse(this->quads_.begin(), this->quads_.end());
+            return this->decode_quads(gray, roi.tl(), 1, trimmed, true);
+        }
         cv::threshold(gray(roi), this->binary_, luminance, 255, cv::THRESH_BINARY_INV);
         return this->extract(gray, this->binary_, roi.tl(), 1, 8, trimmed);
     }
@@ -403,34 +415,12 @@ public:
     }
 
 private:
-    struct CandidateQuad {
-        cv::Rect bounds_;
-        std::array<cv::Point, 4> corners_;
-    };
-
+    using CandidateQuad = detail::CandidateQuad;
     void accept_shape(const std::vector<cv::Point>& contour, int minimum_side) {
-        if (contour.size() < 4)
-            return;
-        const auto bounds = cv::boundingRect(contour);
-        if (std::min(bounds.width, bounds.height) < minimum_side)
-            return;
-        const double epsilon =
-                this->config_.polygon_tolerance_ratio_ * cv::arcLength(contour, true);
-        if (contour.size() <= detail::kClosedPathMaximumVertices &&
-            std::max(bounds.width, bounds.height) <= detail::kClosedPathMaximumExtent) {
-            if (!detail::approximate_closed_quad(contour, epsilon, this->polygon_))
-                return;
-        } else {
-            cv::approxPolyDP(contour, this->polygon_, epsilon, true);
-        }
-        if (this->polygon_.size() != 4 || !cv::isContourConvex(this->polygon_))
-            return;
-        if (cv::contourArea(this->polygon_, true) < 0)
-            std::reverse(this->polygon_.begin(), this->polygon_.end());
         CandidateQuad quad;
-        quad.bounds_ = bounds;
-        std::copy(this->polygon_.begin(), this->polygon_.end(), quad.corners_.begin());
-        this->quads_.push_back(quad);
+        if (detail::sampled_quad(contour, minimum_side, config_.polygon_tolerance_ratio_, polygon_,
+                                 quad))
+            quads_.push_back(quad);
     }
 
     std::vector<Detection> extract(const cv::Mat& gray, const cv::Mat& mask, cv::Point origin,

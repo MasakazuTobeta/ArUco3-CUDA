@@ -11,6 +11,12 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 void dense_midrange_mask(const cv::Mat& gray, cv::Mat& low, const cv::Mat& high,
                          const cv::Mat& tiles, int minimum_contrast, cv::Mat& mask);
 
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
+// One bit per native pixel, least significant first. The final word is zero-padded.
+void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
+                     std::vector<std::uint64_t>& packed);
+#endif
+
 struct DenseBoardConfig {
     int minimum_island_contrast_ = 18;
     int minimum_tile_contrast_ = 24;
@@ -33,7 +39,9 @@ struct DenseBoardConfig {
 class DenseBoardSearch {
 public:
     explicit DenseBoardSearch(DenseBoardConfig config = {});
-    const std::vector<Detection>& detect(const cv::Mat& gray, bool verify_seeds = false);
+    const std::vector<Detection>& detect(const cv::Mat& gray, bool verify_seeds = false,
+                                         int minimum_box_area_px2 = 0,
+                                         const std::vector<Quad>* known = nullptr);
 
 private:
     void make_mask(const cv::Mat& gray);

@@ -30,6 +30,22 @@ FRC_CLIPS = (
 )
 # Source SHA-256 prefixes identify the selected frames in the pinned metadata.
 FRC_SELECTIONS = {
+    'frc-camera-validation': (
+        '91b6f948cbce', 'f9b264b79589', '1a15418d5541', '414fd10d5555',
+        '5c15ae013b80', 'f9e5101f17f6', '4218f610ca69', 'baa807b53eb9',
+        'e4782d6b53b8', 'd43018a575de', '5a99affcbce7', '963f61fd579f',
+        'c453296ace70', 'e9dbf4e54cda', '885500eab921', '6139d508e8fb',
+        '4caa9baa6265', '3d4de495c63d', 'f5a77bb1c130', '4055f18f1bcb',
+        'bf3f17e5380e', '78c962e395f4', 'd7a9fae44582', '3863a53b46eb',
+    ),
+    'frc-camera-held': (
+        'a9b8db18305f', 'a27d17644a30', '082e73395b3d', 'ed08a1cd92d1',
+        '5dbdb1441162', 'a24d0e4e40ab', '6ced563bdc2c', 'd154f6fec676',
+        'b985cb83c857', 'ea6af4fa9efb', 'be7ef84e90a1', 'b025bb601c1f',
+        '09f1721dc7ac', 'e3236aafe4cf', '95871d2112c4', '90e3b15b29ae',
+        'f4926e969ab7', '5a73e27b1f65', 'cba17d74d9f7', '108934e3edb6',
+        'baf293daa2d5', 'f3d4bd91800e', '9b929166c1fa', '61b6b178eb68',
+    ),
     'frc-small': (
         # Half_Hollow_Hills_Invitational_Playoff_Match_9_2025
         '005ea53419ca', '0b9d5759f705', '3ae2b0dfe2ca', '7cd948c5d3ec', 'ba745d8f931b', 'd127b7c80d86',
@@ -70,6 +86,8 @@ ICRA_SOURCES = {
                     '47133d5d5a36619c81eb406a9dfee0e2dd0ae3cd5f36c604edbb99bf31154fe7', 181, 5),
 }
 MANIFEST_SHA256 = {
+    'frc-camera-validation': '55a57a6e44e04a6fce9869e43da496685dfc4c946239a8f23eb65b2215dc6a4b',
+    'frc-camera-held': '339745d73e927b7052deb389a28bd24aa4bb6b5bc98348efa82837962985928e',
     'frc-small': 'b2cd4e3a2e1d03acea3d3e6dacae74ade7f192ba4efe43765f6ef17a323b2613',
     'frc-events': 'a8d426f56ca6b4addb56b998e90ee76d514c83cb3b0332c6d6bc75cdf8e83da4',
     'frc-large-held': 'b568193acf3571f174a13da6de53fef08cf2ffe3699f7aedb4a390c075197fe6',
@@ -196,10 +214,14 @@ def reorder(corners):
     return np.asarray(corners).reshape(4, 2)[list(CORNER_ORDER)].ravel().tolist()
 
 
-def prepare_icra(cache, output, offline, corpus):
+def prepare_icra(cache, output, offline, corpus, *, indices=None):
+    """Prepare the pinned split, or explicitly selected frames from the same verified archive."""
     archive, source_digest, frame_count, step = ICRA_SOURCES[corpus]
     expected = {f'{index:04d}.png' for index in range(frame_count)}
-    selected = {f'{index:04d}.png' for index in range(0, frame_count, step)}
+    source_indices = range(0, frame_count, step) if indices is None else indices
+    selected = {f'{index:04d}.png' for index in source_indices}
+    if not selected or not selected <= expected:
+        raise ValueError(f'invalid ICRA frame selection: {corpus}')
     width, height = 2448, 2048
     visible = np.array([[-.5, -.5], [width - .5, -.5], [width - .5, height - .5],
                         [-.5, height - .5]], np.float32)
@@ -285,10 +307,12 @@ def main():
                 # Keep the exact manifest bytes frozen before either detector scored the holdout.
                 manifest = {'name': 'independent photographs with large tags'}
             else:
-                manifest.update(release=FRC_REVISION,
-                                selection=('Six stored frames per named clip, in pinned selection order'
-                                           if args.corpus in FRC_SELECTIONS else
-                                           'Eight evenly ranked stored reference frames per named video, in source frame order'))
+                description = 'Eight evenly ranked stored reference frames per named video, in source frame order'
+                if args.corpus in ('frc-camera-held', 'frc-camera-validation'):
+                    description = 'Four evenly ranked stored frames per clip across six additional FRC videos'
+                elif args.corpus in FRC_SELECTIONS:
+                    description = 'Six stored frames per named clip, in pinned selection order'
+                manifest.update(release=FRC_REVISION, selection=description)
             manifest['scenes'] = prepare_frc(args.cache, args.output, args.offline, args.gray_cache,
                                              args.corpus)
         else:

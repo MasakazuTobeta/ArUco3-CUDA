@@ -49,7 +49,10 @@ public:
     // native dark border, light surround, payload and rotation all agree.
     void recover_oblique(const cv::Mat& gray, std::vector<Detection>& tags);
     // Supplements a verified large-marker sighting with a separate native search for small tags.
-    const std::vector<Detection>& detect_mixed(const cv::Mat& gray);
+    const std::vector<Detection>& detect_mixed(const cv::Mat& gray,
+                                               bool retry_global_threshold = false);
+    /// At least two directed neighbor votes confirmed a pitch in the current frame.
+    bool has_board_pitch() const noexcept { return all_pitch_.size() >= 2; }
 
 private:
     struct Seed {
@@ -62,6 +65,7 @@ private:
     void append_small(const cv::Mat& gray);
     void search_tiles(const cv::Mat& gray, int bit, Detector& detector);
     void extract(const cv::Mat& gray);
+    void search_mask(const cv::Mat& gray);
     void accept_contour(const cv::Mat& gray, const Quad& quad);
     void supplement(const cv::Mat& gray);
     void try_neighbor(const cv::Mat& gray, const Quad& quad, Point center);

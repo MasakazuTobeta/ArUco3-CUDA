@@ -7,6 +7,9 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 
 enum class AutomaticRoute { kNative, kCoarse, kComponents };
 
+void merge_unique(std::vector<Detection>& base, const std::vector<Detection>& extra,
+                  float distance_ratio_squared);
+
 void validate_automatic_config(const AutomaticConfig& config);
 AutomaticRoute choose_automatic_route(const cv::Mat& gray, const AutomaticConfig& config);
 

@@ -294,6 +294,8 @@ bool is_duplicate(const Detection& tag, const Detection& other, float distance_r
            difference.dot(difference) < distance_ratio_squared * squared_side(tag);
 }
 
+}  // namespace
+
 void merge_unique(std::vector<Detection>& base, const std::vector<Detection>& extra,
                   float distance_ratio_squared) {
     for (const auto& tag : extra) {
@@ -305,8 +307,6 @@ void merge_unique(std::vector<Detection>& base, const std::vector<Detection>& ex
             base.push_back(tag);
     }
 }
-
-}  // namespace
 
 void validate_automatic_config(const AutomaticConfig& config) {
     const auto fraction_valid = [](int fraction) { return fraction >= 0 && fraction <= 1000; };

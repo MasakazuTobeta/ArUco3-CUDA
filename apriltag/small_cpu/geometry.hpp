@@ -3,6 +3,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -14,6 +15,34 @@ using Quad = std::array<Point, 4>;
 
 inline float length(Point value) {
     return std::sqrt(value.dot(value));
+}
+inline bool same_print_location(const Quad& a, const Quad& b) {
+    const auto center = [](const Quad& q) { return (q[0] + q[1] + q[2] + q[3]) * .25F; };
+    return length(center(a) - center(b)) <
+           .25F * std::min(length(a[0] - a[2]), length(b[0] - b[2]));
+}
+
+// Compare current-frame observations across cyclic corner indices and, when requested,
+// either contour winding. Both the center and every corresponding corner must agree.
+inline bool close_quad(const Quad& quad, const Quad& seed, float center_radius, float corner_radius,
+                       bool allow_reverse) {
+    const auto center = [](const Quad& q) { return .25F * (q[0] + q[1] + q[2] + q[3]); };
+    const auto center_delta = center(quad) - center(seed);
+    if (center_delta.dot(center_delta) > center_radius * center_radius)
+        return false;
+    const float radius_squared = corner_radius * corner_radius;
+    for (int shift = 0; shift < 4; ++shift) {
+        bool forward = true, reverse = allow_reverse;
+        for (int i = 0; i < 4 && (forward || reverse); ++i) {
+            const auto a = quad[i] - seed[(i + shift) % 4];
+            const auto b = quad[i] - seed[(shift + 4 - i) % 4];
+            forward = forward && a.dot(a) < radius_squared;
+            reverse = reverse && b.dot(b) < radius_squared;
+        }
+        if (forward || reverse)
+            return true;
+    }
+    return false;
 }
 inline float cross(Point a, Point b) {
     return a.x * b.y - a.y * b.x;
@@ -35,5 +64,8 @@ inline float bilinear(const cv::Mat& image, Point point) {
 
 // Updates the ordered quad when all four refined lines meet within the search bounds.
 bool refine_quad(const cv::Mat& gray, Quad& corners, bool uniform_surround, int coarse_stride = 0);
+
+// Use sixteen tangential samples per edge on a seed from a current-frame reduced image.
+bool refine_current_guide_quad(const cv::Mat& gray, Quad& corners, int maximum_radius_px);
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

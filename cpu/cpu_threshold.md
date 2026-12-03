@@ -53,12 +53,11 @@ therefore performs an integer comparison directly, avoiding both division and
 an intermediate mean image. The supported fast-path area is small enough to
 keep both the sum and the comparison boundary in signed 32-bit range.
 
-The row helper explicitly separates immutable input and output pointers. This
-permits compiler vectorization without introducing architecture-specific source
-or compiler flags. It reads the owned padded image so that writing an output
-cannot alter the source pixels read by a later window. When an output overlaps
-the input, the source is cloned before output headers or pixels can change.
-Different output planes must not overlap one another.
+The integral-row helper separates immutable input and output pointers and
+reads the owned padded image. On AArch64, the three-pixel window uses the same
+integer decision over 16-bit vertical sums and adjacent lanes, with replicated
+image edges. Both paths clone the source before writing when an output overlaps
+the input. Different output planes must not overlap one another.
 
 When OpenCV is configured with more than one thread, stripes with at least
 `parallel_min_pixels` pixels can threshold disjoint row groups in parallel. The

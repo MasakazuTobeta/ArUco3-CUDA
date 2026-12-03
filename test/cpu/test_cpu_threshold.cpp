@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "cpu_patch_threshold.hpp"
 #include "cpu_threshold.hpp"
 
 #include <gtest/gtest.h>
@@ -15,6 +16,45 @@
 namespace {
 
 using aruco3cuda::cpu::detail::ThresholdWorkspace;
+
+TEST(CanonicalPatchThreshold, UsesOpenCvForAnAmbiguousSplitOrUnsupportedStorage) {
+    using aruco3cuda::cpu::detail::small_patch_otsu;
+    const cv::Mat tie(std::vector<uchar>{0, 1, 2}, true);
+    EXPECT_FALSE(small_patch_otsu(tie));
+    const cv::Mat separated(std::vector<uchar>{21, 21, 200, 200}, true);
+    EXPECT_EQ(small_patch_otsu(separated), std::optional<int>(21));
+    cv::Mat padded(32, 40, CV_8U, cv::Scalar(0));
+    EXPECT_FALSE(small_patch_otsu(padded.colRange(0, 32)));
+    EXPECT_FALSE(small_patch_otsu(cv::Mat(65, 65, CV_8U, cv::Scalar(0))));
+}
+
+TEST(CanonicalPatchThreshold, MatchesOpenCvCutoffsAndNeverOverstatesInnerContrast) {
+    using aruco3cuda::cpu::detail::sampled_patch_has_contrast;
+    using aruco3cuda::cpu::detail::small_patch_otsu;
+    cv::RNG random(389157);
+    for (const int side : {8, 15, 24, 32, 63, 64}) {
+        for (int iteration = 0; iteration < 128; ++iteration) {
+            cv::Mat patch(side, side, CV_8U);
+            random.fill(patch, cv::RNG::UNIFORM, iteration % 64, 256 - iteration % 64);
+            if (const auto cutoff = small_patch_otsu(patch)) {
+                cv::Mat unused;
+                EXPECT_EQ(*cutoff,
+                          cv::threshold(patch, unused, 0., 255.,
+                                        cv::THRESH_BINARY | cv::THRESH_OTSU | cv::THRESH_DRYRUN));
+            }
+            constexpr int margin = 2;
+            cv::Scalar mean, stddev;
+            cv::meanStdDev(patch(cv::Rect(margin, margin, side - 2 * margin, side - 2 * margin)),
+                           mean, stddev);
+            EXPECT_FALSE(sampled_patch_has_contrast(patch, margin, stddev[0] + 1e-6));
+        }
+    }
+    cv::Mat patch(32, 32, CV_8U, cv::Scalar(128));
+    patch.colRange(0, 2).setTo(255);
+    EXPECT_FALSE(sampled_patch_has_contrast(patch, 2, 5.));
+    patch.colRange(2, 16).setTo(0);
+    EXPECT_TRUE(sampled_patch_has_contrast(patch, 2, 5.));
+}
 
 void expect_same_thresholds(ThresholdWorkspace& workspace, const cv::Mat& image,
                             const std::vector<int>& windows, double constant,

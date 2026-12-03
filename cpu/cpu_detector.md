@@ -26,11 +26,11 @@ Independent `CpuOptions` switches expose these experiments:
 | Switch | Implementation | Compatibility requirement |
 | --- | --- | --- |
 | `reuse_pyramid_` | Retain buffers and generate pyramid levels only when decoding or refinement needs their pixels. Compute all level dimensions before decoding. | Every generated level uses the same `pyrDown` operation, size and default border as `buildPyramid`. No previous-frame pixels are reused. |
-| `exact_dictionary_lookup_` | Precompute the complete first-acceptable-ID/rotation result for each known exact dictionary word, then binary-search definite input words. | Overlapping or missing cell mask bits and unknown words use the ordinary scan; initialization uses the configured correction limit without a minimum-distance assumption. |
+| `exact_dictionary_lookup_` | Precompute the complete first-acceptable-ID/rotation result for each known exact dictionary word, then binary-search definite input words. | For 36- and 49-bit payloads permitting at most three errors, four disjoint byte indices locate every possible match. A wildcard in the indexed bytes uses the ordinary scan. Both searches retain the first qualifying ID and its best rotation, including ties. |
 | `packed_dictionary_` | Cache the four rotations per ID as 64-bit words. Compute the error with two masks and a CPU population count. | Preserve ambiguous cells, the first acceptable ID, rotation tie breaking and early exact-match termination. |
-| `fused_cells_` | Reuse canonical-image and ratio buffers, use `Scalar` mean/deviation outputs, and count sampled cell pixels without per-cell `Mat` headers. | Preserve warp interpolation, inner crop, Otsu, cell margins and floating-point ratio division. |
+| `fused_cells_` | Reuse canonical-image and ratio buffers. A variance lower bound can establish sufficient contrast from a subset of pixels. Small patches with a clear Otsu optimum use an integer histogram. | Preserve warp interpolation, inner crop, Otsu, cell margins and floating-point ratio division. |
 | `multiwindow_threshold_` | Use the separately tested shared-integral threshold workspace. | See [threshold design](cpu_threshold.md). |
-| `dryrun_otsu_` | With `fused_cells_`, compute only the Otsu threshold and compare the original sampled pixels directly. | OpenCV `THRESH_DRYRUN` must return exactly the same threshold. No canonical-image threshold write pass is performed. |
+| `dryrun_otsu_` | When fused decoding calls OpenCV for a large patch or an ambiguous Otsu optimum, request only the threshold and compare the original samples directly. | OpenCV `THRESH_DRYRUN` must return exactly the same threshold. No canonical-image threshold write pass is performed. |
 | `component_candidates_` | Estimate one quad per eight-connected foreground region with centroid/opposite/line extrema, inlier ratio and edge support. | Explicitly changes candidate generation. It has no separate inner-boundary candidates or equivalent alternate contour retry; evaluate ground truth separately. |
 | `component_prefilter_` | Label eight-connected components and remove only those with `area * 8 < min_perimeter` before contour tracing. | A contour cannot exceed eight directed neighbor states per foreground pixel; disconnected components have independent boundaries. |
 | `simple_contours_` | Extract compact contours, recover their exact unit-chain length, discard those outside the perimeter limits and expand survivors before polygon approximation. | Preserve start point, traversal order, all unit-chain pixels and the original approximation epsilon. |
@@ -43,12 +43,18 @@ Independent `CpuOptions` switches expose these experiments:
 | `sparse_pyramid_` | Generate only demanded current-frame pyramid tiles, with monitored sampling and refinement footprints. | Keep global phase and coordinates, invalidate tile validity every frame, and preserve exact numerical behavior; see [sparse design](cpu_sparse_pyramid.md). |
 | `profile_stages_` | Record host wall-clock boundaries. | Disabled for latency measurements; pyramid generation performed lazily is attributed to decode/refinement rather than preprocessing. |
 
+In the ordered tag36h11 reader, matching IDs along a row or column can trigger a
+search for additional copies. The smallest verified seed sets the minimum
+candidate box area through `minimum_relative_box_area_`. Zero disables this
+size filter. Locations verified on the current frame can skip duplicate decoding.
+
 For `DICT_APRILTAG_36h11`, the following opt-in settings provide a host
 contour search with full-resolution tag sampling. They can be used together.
 
 | Setting | Effect |
 | --- | --- |
 | `decode_at_source_resolution_` | Search at the configured ArUco3 scale, then decode from the input pixels. When possible, skip identical leading and trailing rows of the segmentation image, retaining the threshold window's halo. |
+| `exposure_bracket_` | Acquire source-image quads at three luminance thresholds. The shadow and highlight passes trace connected components. The midtone pass traces contours. Sampled border contrast and source-image edges qualify the proposals for ordinary ArUco dictionary decoding. |
 | `candidate_box_stride_px_` | Zero uses the configured resize. Values 2–8 sample a centered 2×2 patch on a fixed grid. Both row averages and the final average round up at a half integer. A sparse grid can miss small or oblique tags. |
 | `decoded_grid_radius_px_` | Zero disables this refinement. Values 2–32 bound the local displacement search in pixels. Fit the outer edges first, then fit a projective correction from visible black-to-white transitions of the oriented payload. Accept updated corners when the original image decodes to the same ID and rotation. This requires one border cell. |
 | `search_frame_edges_` | Keep the full-frame results and retry bounded regions around dark runs on the physical frame perimeter. Only the candidate image gets a bright exterior. Accept an additional near-edge observation after checking its cells on the unpadded source. Requires source-resolution decoding, grid refinement and zero minimum border distance. `frame_edge_max_pixels_` limits the total input area of these regions (720,000 pixels by default). |
@@ -133,6 +139,62 @@ on successful detection. As in OpenCV, ArUco3 forces subpixel refinement even wh
 refinement setting is `kNone`. Multiple markers with the same ID remain distinct. A moved-from detector reports
 `kNotInitialized` from detection and can be reinitialized; unsuccessful reinitialization
 invalidates the previous configuration.
+
+### Exposure-bracket acquisition
+
+Call `configure_exposure_bracket(config, options)` to acquire candidates independently on each
+image. The detector samples the center of each cell in the original grayscale image. Each detection
+uses the configured ArUco dictionary and returns its canonical corner order. The default
+luminance thresholds are 64, 128 and 192 at sampling strides of 2, 4 and 4 pixels.
+The ring check samples eight positions per edge with the offset derived from the configured
+dictionary size and border width. A candidate must have sufficient measured contrast before
+the detector fits the edges at source resolution. The thresholds, strides, minimum number
+of supported samples and minimum contrast can be changed through `CpuExposureBracketOptions`.
+[Profile options](cpu_exposure_bracket.hpp)
+
+
+`configure_native_tiles` selects the same dictionary decoder with a local illumination
+estimate for small prints. The default 32-pixel tiles sample every second column on every
+fourth row to estimate a midpoint. The minimum contrast ranges from 8 gray levels in dim
+tiles to 64 in bright tiles. Each candidate-mask pixel records a dark observation in either
+of two consecutive source rows. At least two axial neighbors support interior mask pixels.
+Components spanning at least six sampled rows and columns are measured in this rectangular grid and verified against the original image.
+The ROI stride, the final partial tile and odd final rows are respected by all CPU backends.
+For 32-pixel tiles and widths divisible by 64, little-endian AArch64 and AVX2 builds
+pack two adjacent tiles into one output word. A pair below both contrast floors emits
+zero without rereading its rows. Other dimensions use the ordinary tile traversal.
+For tag36h11 with one border cell, a rejected native candidate with both diagonals at
+most 45 pixels can retry once. The retry reads the 64 projective cell centers
+with bilinear interpolation, estimates dark and light means, checks the outer
+ring, then uses the configured dictionary. It allows up to one corrected payload
+bit and four bright border cells, bounded by the detector's ordinary correction
+limits. Zero maximum diagonal disables the retry. Emitted corners retain the
+source-supported fit from candidate acquisition.
+The tile size, contrast floors, component limits and changeover between edge fits are
+configurable through `CpuNativeTileOptions`.
+
+For an unaligned medium-resolution view, the ordered tag36h11 detector starts with the
+exposure bracket. Broad central luminance variation with textured samples, or a dim
+scene with measurable variation, enables native tile acquisition. If the largest tag has
+a mean side below 48 pixels, the detector adds the tile search on the current image.
+Two small-print observations within three bracket searches also enable it on a view
+containing both large and small prints. Subsequent cuts start with tiles until a print
+reaches 128 pixels or the detector sees at least 16 markers. A sequence of at least two
+cuts with small detections can continue the tile search on aligned frames. After a
+single cut establishes a small print, an empty aligned search on a still-textured
+camera view retries native tiles. Each retry requires a prior verified detection.
+When exposure drops after a verified small print, the detector supplements the
+usual full bracket once if the current image retains edges and a luminance span
+of at least half its bright decile, bounded by the configured contrast floors.
+
+When a previously multi-marker tile view loses observations and retains only small
+results, a stride-three shadow-mask pass fits native edges before verifying the border.
+The finest image profile can supplement an empty ordinary result on an unaligned
+textured view. Each pass decodes current pixels. Duplicate merging uses both ID and
+location. Stream reset clears the mode history. The side, density and texture settings
+are editable through `CpuTag36h11VideoOptions`. Clearing `cut_native_tiles_`
+selects the exposure-only behavior.
+
 
 ## Goals
 

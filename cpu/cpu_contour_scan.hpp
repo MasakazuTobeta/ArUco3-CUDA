@@ -15,6 +15,9 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#if defined(__GNUC__) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #if defined(__aarch64__) && defined(__AARCH64EL__)
 #include "cpu_gray_bits.hpp"
 #endif
@@ -111,6 +114,76 @@ public:
         const int words = (size.width + 63) / 64;
         CV_Assert(input.size() == std::size_t(words) * size.height);
         const auto stride = prepare(size);
+        this->expand_packed_rows(size, input, words);
+        for (int y = 0; y < size.height; ++y) {
+            auto* pixels = padded_.ptr<std::uint8_t>(y + 1);
+            const auto* row = input.data() + std::size_t(y) * words;
+            std::uint64_t carry = 0;
+            for (int j = 0; j < words; ++j) {
+                const auto bits = row[j];
+                const auto crossings = bits ^ ((bits << 1) | carry);
+                visit_word<approximation, skip_single_pixel_holes>(y + 1, 1 + 64 * j, pixels, bits,
+                                                                   crossings, true, stride, accept);
+                carry = bits >> 63;
+            }
+            if (carry)
+                visit_word<approximation, skip_single_pixel_holes>(y + 1, size.width + 1, pixels, 0,
+                                                                   1, true, stride, accept);
+        }
+    }
+
+private:
+    // Materialize occupancy as bytes for neighbor visits during contour tracing.
+    // Mask the final store so the zero border remains intact on ragged rows.
+#if defined(__GNUC__) && defined(__x86_64__)
+    __attribute__((target("avx512bw"))) void expand_avx512(cv::Size size,
+                                                           const std::vector<std::uint64_t>& input,
+                                                           int words) {
+        const int full = size.width / 64;
+        const int tail = size.width % 64;
+        for (int y = 0; y < size.height; ++y) {
+            auto* output = padded_.ptr<std::uint8_t>(y + 1) + 1;
+            const auto* row = input.data() + std::size_t(y) * words;
+            for (int j = 0; j < full; ++j)
+                _mm512_storeu_si512(output + 64 * j, _mm512_movm_epi8(row[j]));
+            if (tail)
+                _mm512_mask_storeu_epi8(output + 64 * full, (std::uint64_t{1} << tail) - 1,
+                                        _mm512_movm_epi8(row[full]));
+        }
+    }
+
+    __attribute__((target("avx2"))) void expand_avx2(cv::Size size,
+                                                     const std::vector<std::uint64_t>& input,
+                                                     int words) {
+        // Broadcast each of the four input bytes to eight output lanes, then
+        // select the corresponding bit in each lane.
+        const auto select_bytes = _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL,
+                                                    0x0101010101010101LL, 0);
+        const auto select_bits = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ULL));
+        for (int y = 0; y < size.height; ++y) {
+            auto* output = padded_.ptr<std::uint8_t>(y + 1) + 1;
+            const auto* row = input.data() + std::size_t(y) * words;
+            int x = 0;
+            for (; x + 32 <= size.width; x += 32) {
+                const auto bits = static_cast<std::uint32_t>(row[x / 64] >> (x % 64));
+                const auto spread = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(bits)),
+                                                        select_bytes);
+                const auto selected =
+                        _mm256_cmpeq_epi8(_mm256_and_si256(spread, select_bits), select_bits);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + x), selected);
+            }
+            for (; x < size.width; ++x)
+                output[x] = ((row[x / 64] >> (x % 64)) & 1) ? 255 : 0;
+        }
+    }
+#endif
+    void expand_packed_rows(cv::Size size, const std::vector<std::uint64_t>& input, int words) {
+#if defined(__GNUC__) && defined(__x86_64__)
+        if (__builtin_cpu_supports("avx512bw"))
+            return expand_avx512(size, input, words);
+        if (__builtin_cpu_supports("avx2"))
+            return expand_avx2(size, input, words);
+#endif
         static constexpr auto expanded = [] {
             std::array<std::array<std::uint8_t, 8>, 256> bytes{};
             for (int value = 0; value < 256; ++value)
@@ -138,24 +211,7 @@ public:
                 }
             }
         }
-        for (int y = 0; y < size.height; ++y) {
-            auto* pixels = padded_.ptr<std::uint8_t>(y + 1);
-            const auto* row = input.data() + std::size_t(y) * words;
-            std::uint64_t carry = 0;
-            for (int j = 0; j < words; ++j) {
-                const auto bits = row[j];
-                const auto crossings = bits ^ ((bits << 1) | carry);
-                visit_word<approximation, skip_single_pixel_holes>(y + 1, 1 + 64 * j, pixels, bits,
-                                                                   crossings, true, stride, accept);
-                carry = bits >> 63;
-            }
-            if (carry)
-                visit_word<approximation, skip_single_pixel_holes>(y + 1, size.width + 1, pixels, 0,
-                                                                   1, true, stride, accept);
-        }
     }
-
-private:
     std::ptrdiff_t prepare(cv::Size size) {
         const cv::Size padded_size(size.width + 2, size.height + 2);
         if (this->padded_.size() != padded_size) {
@@ -205,6 +261,7 @@ private:
     template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
               class Consumer>
     void trace_packed_rows(bool skip_isolated, std::ptrdiff_t stride, Consumer& accept) {
+#if CV_SSE2
 #if !CV_SSE2
         const GrayComparisonBits pack;
         const auto state_bit = vdupq_n_u8(64);
@@ -245,6 +302,61 @@ private:
                 visit(x, occupancy);
             }
         }
+#else
+        const GrayComparisonBits pack;
+        const auto zero = vdupq_n_u8(0);
+        const auto white = vdupq_n_u8(kForeground);
+        const auto visited_right = vdupq_n_u8(kVisitedRight);
+        const int width = this->padded_.cols;
+        for (int row = 1; row < this->padded_.rows - 1; ++row) {
+            auto* pixels = this->padded_.ptr<std::uint8_t>(row);
+            // Visitation changes 255 to 200 or 100, and 200 to 100.
+            // Eligibility can only disappear after this word is loaded.
+            const auto visit = [&](int x, std::uint64_t starts) {
+                while (starts != 0) {
+                    const int column = x + __builtin_ctzll(starts);
+                    starts &= starts - 1;
+                    if (pixels[column] != 0U) {
+                        if (pixels[column] != kForeground)
+                            continue;
+                        if (skip_isolated && isolated(pixels + column, stride))
+                            pixels[column] = kVisitedRight;
+                        else if (this->trace_one<approximation>(row, column, true))
+                            accept(this->trace_);
+                    } else if (pixels[column - 1] > kVisitedRight && row > 1 &&
+                               !(skip_single_pixel_holes &&
+                                 mark_single_pixel_hole(pixels + column, stride)) &&
+                               this->trace_one<approximation>(row, column - 1, false)) {
+                        accept(this->trace_);
+                    }
+                }
+            };
+            const auto possible = [&](const std::uint8_t* p) {
+                const auto current = vld1q_u8(p), left = vld1q_u8(p - 1);
+                return vorrq_u8(vandq_u8(vceqq_u8(current, white), vceqq_u8(left, zero)),
+                                vandq_u8(vceqq_u8(current, zero), vcgtq_u8(left, visited_right)));
+            };
+            int x = 1;
+            for (; x + 64 <= width; x += 64) {
+                const auto* p = pixels + x;
+                visit(x,
+                      pack.pack(possible(p), possible(p + 16), possible(p + 32), possible(p + 48)));
+            }
+            // Process the complete 16-lane spans before the scalar tail.
+            for (; x + 16 <= width; x += 16) {
+                const auto none = vdupq_n_u8(0);
+                visit(x, pack.pack(possible(pixels + x), none, none, none));
+            }
+            std::uint64_t tail = 0;
+            for (int i = x; i < width; ++i) {
+                const auto current = pixels[i], left = pixels[i - 1];
+                const bool eligible = (current == kForeground && left == 0U) ||
+                                      (current == 0U && left > kVisitedRight);
+                tail |= std::uint64_t{eligible} << (i - x);
+            }
+            visit(x, tail);
+        }
+#endif
     }
 #endif
 
@@ -309,85 +421,96 @@ private:
         return true;
     }
 
+    // Inspect neighbors in the same cyclic order as the contour follower. Each
+    // direction names a fixed address relative to the current pixel.
+    static int next_direction(const std::uint8_t* p, std::ptrdiff_t stride, int from) {
+        for (int pass = 0; pass < 2; ++pass) {
+            switch (from) {
+                case 0:
+                    if (p[1] != 0U)
+                        return 0;
+                    [[fallthrough]];
+                case 1:
+                    if (p[1 - stride] != 0U)
+                        return 1;
+                    [[fallthrough]];
+                case 2:
+                    if (p[-stride] != 0U)
+                        return 2;
+                    [[fallthrough]];
+                case 3:
+                    if (p[-stride - 1] != 0U)
+                        return 3;
+                    [[fallthrough]];
+                case 4:
+                    if (p[-1] != 0U)
+                        return 4;
+                    [[fallthrough]];
+                case 5:
+                    if (p[stride - 1] != 0U)
+                        return 5;
+                    [[fallthrough]];
+                case 6:
+                    if (p[stride] != 0U)
+                        return 6;
+                    [[fallthrough]];
+                case 7:
+                    if (p[stride + 1] != 0U)
+                        return 7;
+                    break;
+            }
+            from = 0;
+        }
+        return -1;
+    }
+
     template <cv::ContourApproximationModes approximation>
     bool trace_one(int row, int column, bool external) {
         this->trace_.clear();
-        int x = column;
-        int y = row;
-        int start_direction = -1;
+        int x = column, y = row;
+        auto* current = this->padded_.ptr<std::uint8_t>(row) + column;
+        const auto* start = current;
+        const auto stride = static_cast<std::ptrdiff_t>(this->padded_.step[0]);
+        // A hole trace starts only when its first neighbor is northeast.
+        if (!external && current[1 - stride] == 0U)
+            return false;
+
         int search = external ? 5 : 1;
-        std::uint8_t* current = this->padded_.ptr<std::uint8_t>(row) + column;
-        const std::uint8_t* start = current;
-        int direction = -1;
-        bool first = true;
-
-        if (!external) {
-            int neighbor = 0;
-            for (; neighbor < 8; ++neighbor) {
-                const int index = search + neighbor;
-                if (*(current + this->offsets_[static_cast<std::size_t>(index)]) == 0U) {
-                    continue;
-                }
-                if (x + kDx[static_cast<std::size_t>(index & 7)] != column + 1 ||
-                    y + kDy[static_cast<std::size_t>(index & 7)] != row - 1) {
-                    return false;
-                }
-                break;
-            }
-            if (neighbor == 8) {
-                return false;
-            }
+        int direction = next_direction(current, stride, search);
+        this->trace_.emplace_back(x - 1, y - 1);
+        if (direction < 0) {
+            *current = kVisitedRight;
+            return true;
         }
-
-        int previous_direction = -1;
+        const int start_direction = direction;
+        // Bit d reproduces search <= 1 || d <= search - 2.
+        constexpr std::array<std::uint8_t, 8> right_marks{255, 255, 1, 3, 7, 15, 31, 63};
+        const auto mark = [&] {
+            *current = (right_marks[search] & (1U << direction)) ? kVisitedRight
+                                                                 : std::min(*current, kVisited);
+        };
+        mark();
         for (;;) {
-            if constexpr (approximation == cv::CHAIN_APPROX_NONE) {
+            current += this->offsets_[direction];
+            x += kDx[direction];
+            y += kDy[direction];
+            const int previous = direction;
+            search = (previous + 6) & 7;
+            // The previous foreground pixel remains a neighbor after marking.
+            direction = next_direction(current, stride, search);
+            mark();
+            if constexpr (approximation == cv::CHAIN_APPROX_NONE)
                 this->trace_.emplace_back(x - 1, y - 1);
-            }
-            for (int neighbor = 0; neighbor < 8; ++neighbor) {
-                const int index = search + neighbor;
-                std::uint8_t* next = current + this->offsets_[static_cast<std::size_t>(index)];
-                if (*next == 0U) {
-                    continue;
-                }
-                direction = index & 7;
+            if (current == start && direction == start_direction) {
                 if constexpr (approximation == cv::CHAIN_APPROX_SIMPLE) {
-                    if (first || direction != previous_direction)
-                        this->trace_.emplace_back(x - 1, y - 1);
+                    if (previous == direction)
+                        this->trace_.erase(this->trace_.begin());
                 }
-                y += kDy[static_cast<std::size_t>(direction)];
-                x += kDx[static_cast<std::size_t>(direction)];
-                if (search <= 1 || direction <= search - 2) {
-                    *current = kVisitedRight;
-                } else if (*current == kForeground) {
-                    *current = kVisited;
-                }
-                if (current == start && !first && direction == start_direction) {
-                    if constexpr (approximation == cv::CHAIN_APPROX_SIMPLE) {
-                        // The closed path has no extra endpoint. Drop its starting sample
-                        // when the incoming and outgoing steps lie on the same run.
-                        if (direction != previous_direction)
-                            this->trace_.pop_back();
-                        else if (!this->trace_.empty())
-                            this->trace_.erase(this->trace_.begin());
-                    }
-                    return true;
-                }
-                if constexpr (approximation == cv::CHAIN_APPROX_SIMPLE)
-                    previous_direction = direction;
-                current = next;
-                search = (direction + 6) & 7;
-                break;
+                return true;
             }
-            if (first) {
-                if (direction == -1) {
-                    if constexpr (approximation == cv::CHAIN_APPROX_SIMPLE)
-                        this->trace_.emplace_back(x - 1, y - 1);
-                    *current = kVisitedRight;
-                    return true;
-                }
-                start_direction = direction;
-                first = false;
+            if constexpr (approximation == cv::CHAIN_APPROX_SIMPLE) {
+                if (previous != direction)
+                    this->trace_.emplace_back(x - 1, y - 1);
             }
         }
     }

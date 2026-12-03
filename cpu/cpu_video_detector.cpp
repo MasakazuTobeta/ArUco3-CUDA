@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_video_detector.hpp"
 
+#include "cpu_boundary_search.hpp"
+#include "cpu_video_sampling.hpp"
+#include "small_tag_refinement.hpp"
+
 #include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -363,6 +367,37 @@ void merge_current_detections(CpuResult&& regional, CpuResult* full) {
 
 }  // namespace
 
+CpuVideoDetector::CpuVideoDetector() = default;
+CpuVideoDetector::~CpuVideoDetector() = default;
+CpuVideoDetector::CpuVideoDetector(CpuVideoDetector&&) noexcept = default;
+CpuVideoDetector& CpuVideoDetector::operator=(CpuVideoDetector&&) noexcept = default;
+
+Status CpuVideoDetector::detect_region(const cv::Mat& crop, CpuResult* out) {
+    if (crop.total() > this->options_.small_region_max_pixels_)
+        return this->regional_.detect(crop, out);
+    const int limit =
+            std::max(this->options_.small_region_scale_, this->options_.small_region_retry_scale_);
+    if (crop.cols > 65536 / limit || crop.rows > 65536 / limit ||
+        crop.total() > static_cast<std::size_t>(std::numeric_limits<int>::max()) / limit / limit)
+        return this->regional_.detect(crop, out);
+    int scale = this->options_.small_region_scale_;
+    cv::resize(crop, this->enlarged_, {}, scale, scale, cv::INTER_CUBIC);
+    Status status = this->small_.detect(this->enlarged_, out);
+    if (status == Status::kOk && out->ids_.empty() && this->options_.small_region_retry_scale_) {
+        scale = this->options_.small_region_retry_scale_;
+        cv::normalize(crop, this->normalized_, 0, 255, cv::NORM_MINMAX);
+        cv::resize(this->normalized_, this->enlarged_, {}, scale, scale, cv::INTER_CUBIC);
+        status = this->small_.detect(this->enlarged_, out);
+    }
+    if (status == Status::kOk) {
+        const cv::Point2f half_pixel(.5F, .5F);
+        for (auto& quad : out->corners_)
+            for (auto& point : quad)
+                point = (point + half_pixel) / static_cast<float>(scale) - half_pixel;
+    }
+    return status;
+}
+
 // Full-image ArUco3 scaling can hide a small tag decoded in a crop.
 // Only unmatched prior locations consume the existing crop budget.
 void CpuVideoDetector::recheck_prior_regions(const cv::Mat& image, CpuResult* full) {
@@ -381,7 +416,7 @@ void CpuVideoDetector::recheck_prior_regions(const cv::Mat& image, CpuResult* fu
         const auto& region = proposal.bounds_;
         CpuResult local;
         // The successful full search is also the fallback if this crop fails.
-        if (this->regional_.detect(image(region), &local) != Status::kOk)
+        if (this->detect_region(image(region), &local) != Status::kOk)
             continue;
         CpuResult translated;
         append_detections(std::move(local), region, &translated);
@@ -397,18 +432,49 @@ Status CpuVideoDetector::initialize(const std::string& dictionary_name,
         options.change_threshold_ > 255 || options.weak_change_threshold_ < 0 ||
         options.weak_change_threshold_ > 255 || options.padding_px_ < 0 ||
         options.padding_px_ > 65536 || options.max_rois_ == 0U || options.max_rois_ > 1024U ||
+        options.small_region_scale_ < 1 || options.small_region_scale_ > 8 ||
+        options.small_region_retry_scale_ < 0 || options.small_region_retry_scale_ > 8 ||
+        options.boundary_guide_side_px_ < 0 || options.boundary_guide_side_px_ > 32768 ||
+        options.small_region_canonical_side_px_ < 1 ||
         !std::isfinite(options.max_region_fraction_) || options.max_region_fraction_ <= 0.0 ||
         options.max_region_fraction_ > 1.0)
         return failure(Status::kInvalidConfig, "invalid video search bounds", out_message);
+    if ((options.refine_small_tag36h11_ || options.boundary_guide_side_px_) &&
+        (dictionary_name != "DICT_APRILTAG_36h11" || config.marker_border_bits_ != 1))
+        return failure(Status::kInvalidConfig,
+                       "small-tag refinement and boundary guides require one-border tag36h11",
+                       out_message);
     try {
         CpuDetector full;
-        Status status = full.initialize(dictionary_name, config, out_message);
+        Status status =
+                full.initialize(dictionary_name, config, out_message, options.detector_options_);
         if (status != Status::kOk)
             return status;
         CpuDetector regional;
-        status = regional.initialize(dictionary_name, config, out_message);
+        status = regional.initialize(dictionary_name, config, out_message,
+                                     options.detector_options_);
         if (status != Status::kOk)
             return status;
+        CpuDetector small;
+        if (options.small_region_max_pixels_) {
+            DetectorConfig sensitive = config;
+            sensitive.min_side_length_canonical_img_px_ = options.small_region_canonical_side_px_;
+            sensitive.min_marker_length_ratio_original_img_ = 0;
+            CpuOptions small_options = options.detector_options_;
+            small_options.search_frame_edges_ = false;
+            status = small.initialize(dictionary_name, sensitive, out_message, small_options);
+            if (status != Status::kOk)
+                return status;
+        }
+        std::unique_ptr<detail::CpuBoundarySearch> boundary;
+        if (options.boundary_guide_side_px_) {
+            boundary = std::make_unique<detail::CpuBoundarySearch>(options.boundary_field_);
+            status = boundary->initialize(config, options.detector_options_, out_message);
+            if (status != Status::kOk)
+                return status;
+        }
+        this->boundary_ = std::move(boundary);
+        this->small_ = std::move(small);
         this->full_ = std::move(full);
         this->regional_ = std::move(regional);
         this->options_ = options;
@@ -444,9 +510,20 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
     }
 
     try {
+        if (this->boundary_) {
+            CpuVideoResult boundary;
+            if (this->boundary_->detect(image, this->options_.boundary_guide_side_px_,
+                                        boundary.detections_)) {
+                this->reset();
+                boundary.full_frame_ = true;
+                *out = std::move(boundary);
+                return Status::kOk;
+            }
+        }
         const int step = this->options_.tile_side_px_ / 4;
         const cv::Size sample_size((image.cols + step - 1) / step, (image.rows + step - 1) / step);
-        cv::resize(image, this->current_samples_, sample_size, 0.0, 0.0, cv::INTER_NEAREST);
+        if (!detail::sample_integer_motion_plane(image, sample_size, this->current_samples_))
+            cv::resize(image, this->current_samples_, sample_size, 0.0, 0.0, cv::INTER_NEAREST);
         const cv::Rect frame(0, 0, image.cols, image.rows);
         const double area_limit = this->options_.max_region_fraction_ * frame.area();
         const bool same_size = image.size() == this->previous_size_;
@@ -479,7 +556,7 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
             for (const auto& proposal : regions) {
                 const auto& region = proposal.bounds_;
                 CpuResult local;
-                const Status status = this->regional_.detect(image(region), &local);
+                const Status status = this->detect_region(image(region), &local);
                 if (status != Status::kOk) {
                     regional_failed = true;
                     full = true;
@@ -566,6 +643,21 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
         this->adjusted_tracks_.swap(next_adjusted);
         result.full_frame_ = full;
         result.roi_count_ = full ? 0U : regions.size();
+        if (this->options_.refine_small_tag36h11_) {
+            const apriltag_small_cpu::SmallTagRefinementConfig fit;
+            if (image.total() >= fit.minimum_frame_pixels_) {
+                auto& detections = result.detections_;
+                std::vector<apriltag_small_cpu::Detection> tags(detections.ids_.size());
+                for (std::size_t i = 0; i < tags.size(); ++i) {
+                    tags[i].id_ = detections.ids_[i];
+                    tags[i].corrected_bits_ = 0;
+                    std::copy_n(detections.corners_[i].begin(), 4, tags[i].corners_px_.begin());
+                }
+                apriltag_small_cpu::detail::refine_small_tag_corners(image, tags, fit);
+                for (std::size_t i = 0; i < tags.size(); ++i)
+                    std::copy_n(tags[i].corners_px_.begin(), 4, detections.corners_[i].begin());
+            }
+        }
         this->previous_corners_ = result.detections_.corners_;
         this->previous_size_ = image.size();
         std::swap(this->previous_samples_, this->current_samples_);

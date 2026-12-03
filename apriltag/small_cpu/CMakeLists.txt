@@ -5,24 +5,16 @@ project(aruco3_apriltag_small_cpu LANGUAGES CXX)
 find_package(OpenCV 4.14.0 EXACT CONFIG REQUIRED COMPONENTS core imgproc)
 
 get_filename_component(repository_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${CMAKE_CURRENT_SOURCE_DIR}/component_target.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/video_target.cmake")
 add_library(aruco3_apriltag_small_cpu STATIC
-  detector.cpp
-  video_detector.cpp
-  motion_regions.cpp
+  $<TARGET_OBJECTS:aruco3_tag36h11_video>
+  exposure_bracket.cpp
   grid_alignment.cpp
-  kalibr_grid_search.cpp
-  isolated_ink.cpp
-  noisy_ink.cpp
-  noisy_print_search.cpp
-  guide_average.cpp
   curved_edges.cpp
-  dense_board_search.cpp
-  entering_strip_search.cpp
-  large_board_search.cpp
-  automatic_search.cpp
   border_search.cpp
   coarse_mask.cpp
-  component_candidates.cpp
+  $<TARGET_OBJECTS:aruco3_component_proposals>
   geometry.cpp
   small_tag_refinement.cpp
   "${repository_root}/cpu/cpu_grid_refine.cpp"

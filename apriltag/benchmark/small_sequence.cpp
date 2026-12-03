@@ -1,18 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
+#include "aruco3cuda/apriltag/small_cpu/exposure_bracket.hpp"
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
 #include "host_sequence.hpp"
 
 namespace {
-enum class Search { kDefault, kComponents, kSampledContours, kAuto, kVideo };
+enum class Search {
+    kDefault,
+    kComponents,
+    kSampledContours,
+    kAuto,
+    kVideo,
+    kStationaryVideo,
+    kExposureBracket
+};
 class SmallDetector {
 public:
     SmallDetector(int stride, Search search, int grid_radius, int threshold,
                   std::optional<int> alternate_threshold, bool border, bool recover) {
-        if (search == Search::kVideo) {
+        if (search == Search::kVideo || search == Search::kStationaryVideo) {
             if (stride != 2 || border || recover)
                 throw std::invalid_argument("video search requires stride 2 and owns its recovery");
-            video_.emplace();
+            aruco3cuda::apriltag_small_cpu::VideoConfig config;
+            if (search == Search::kStationaryVideo)
+                config.stationary_print_.emplace();
+            video_.emplace(config);
+        } else if (search == Search::kExposureBracket) {
+            if (stride != 0 || border || recover)
+                throw std::invalid_argument(
+                        "exposure-bracket uses its own sampling strides and stateless acquisition");
+            bracket_.emplace();
         } else {
             detector_.emplace(configuration(stride, search, grid_radius, threshold,
                                             alternate_threshold, border, recover));
@@ -21,11 +38,13 @@ public:
     void reset() {
         if (video_)
             video_->reset();
-        else
+        else if (detector_)
             detector_->reset();
     }
     void detect(const cv::Mat& image) {
-        results_ = video_ ? video_->detect(image) : detector_->detect(image);
+        results_ = bracket_ ? bracket_->detect(image)
+                   : video_ ? video_->detect(image)
+                            : detector_->detect(image);
     }
     void write(std::size_t index) const {
         for (const auto& tag : this->results_)
@@ -62,6 +81,7 @@ private:
     }
 
     std::optional<aruco3cuda::apriltag_small_cpu::Detector> detector_;
+    std::optional<aruco3cuda::apriltag_small_cpu::ExposureBracketDetector> bracket_;
     std::optional<aruco3cuda::apriltag_small_cpu::VideoDetector> video_;
     std::vector<aruco3cuda::apriltag_small_cpu::Detection> results_;
 };
@@ -79,13 +99,18 @@ int main(int argc, char** argv) {
                 search = Search::kComponents;
             else if (mode == "sampled-contours")
                 search = Search::kSampledContours;
+            else if (mode == "exposure-bracket")
+                search = Search::kExposureBracket;
+            else if (mode == "stationary-video")
+                search = Search::kStationaryVideo;
             else if (mode == "video")
                 search = Search::kVideo;
             else if (mode == "auto")
                 search = Search::kAuto;
             else
                 throw std::invalid_argument(
-                        "expected --search components, sampled-contours, auto, or video");
+                        "expected --search components, sampled-contours, exposure-bracket, auto, "
+                        "stationary-video, or video");
             options = 2;
             if (argc >= 5 && std::string_view(argv[3]) == "--grid-radius") {
                 if (search != Search::kComponents)

@@ -28,6 +28,10 @@ bool align_isolated_grid(const cv::Mat& gray, Detection& detection);
 // fitted intersections. The input corners are preserved if the measurements fail.
 bool try_align_curved_grid(const cv::Mat& gray, Detection& detection);
 
+// Fit broad, low-contrast rails from native plateau and transition intensities.
+// The returned geometry requires a current oriented payload and sufficiently long sides.
+bool align_smooth_grid(const cv::Mat& gray, Detection& tag, int contrast, int minimum_side_px);
+
 // Fits a diffuse optical transition on the native oriented grid. The caller verifies the payload.
 bool propose_diffuse_grid(const cv::Mat& gray, int id, int contrast,
                           std::array<cv::Point2f, 4>& corners);
@@ -38,6 +42,11 @@ bool propose_faint_grid(const cv::Mat& gray, int id, int minimum_contrast,
 
 // Tries only the narrow integrated-edge fit on a sharp, well-localized decoded grid.
 bool try_align_sharp_grid(const cv::Mat& gray, Detection& detection);
+
+// Test a single-corner affine prediction on severely distorted clipped quads.
+// The caller must decode the fitted hypothesis before accepting it.
+bool propose_affine_clipped_grid(const cv::Mat& gray, const Detection& tag,
+                                 std::array<cv::Point2f, 4>& hypothesis, float maximum_side_ratio);
 
 // Fits visible transitions of a partially clipped tag. The caller must verify
 // the returned hypothesis using an erasure-aware decoder before accepting it.

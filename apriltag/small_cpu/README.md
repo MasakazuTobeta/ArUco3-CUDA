@@ -22,7 +22,25 @@ Consumers can use `add_subdirectory` and link
 [Detector API](include/aruco3cuda/apriltag/small_cpu/detector.hpp) ·
 [Video API](include/aruco3cuda/apriltag/small_cpu/video_detector.hpp)
 
+### Single-image exposure bracket
+
+`ExposureBracketDetector` searches independent Gray8 images at three thresholds.
+By default the shadow, midtone and highlight passes use 64, 128 and 192 at strides
+of 2, 4 and 4 pixels. The earliest matching pass supplies the corners. Prints
+with the same ID at distinct locations remain separate. Configure the passes
+with `ExposureBracketConfig`, or select `--search exposure-bracket --stride 0`
+in the NAPA comparison. [API](include/aruco3cuda/apriltag/small_cpu/exposure_bracket.hpp) ·
+[FRC image measurements](../../docs/measurements/2026-12-02-apriltag-exposure-bracket/README.md)
+
 ### Ordered video search
+
+For a fixed camera over a textured background, enable
+`VideoConfig::stationary_print_` with `emplace()`. A searched empty frame
+supplies a quarter-resolution reference. A localized change triggers a
+native-image payload read. Ambiguous changes, scene cuts and scheduled
+refreshes request ordinary discovery. The stationary route needs dimensions
+divisible by four and can miss small low-contrast arrivals between refreshes.
+[Stationary print evaluation](../../docs/measurements/2026-12-02-stationary-apriltag/README.md)
 
 Keep one `VideoDetector` per stream. Call `reset()` before processing an
 unrelated stream. A change in image size resets the history automatically.
