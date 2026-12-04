@@ -108,10 +108,12 @@ public:
     /// @param input Foreground words in row order with the leftmost pixel in bit zero.
     /// Unused high bits are zero.
     /// @param accept Receives a temporary path reference, valid until the callback returns.
+    /// @param seed_rows Maximum number of leading rows to scan for new contour seeds. The
+    /// complete mask remains visible to every trace.
     /// @return No value. OpenCV reports invalid extents with cv::Exception.
     /// Example input is one row with its first eight bits set. Example output is its path.
-    void for_each_packed(cv::Size size, const std::vector<std::uint64_t>& input,
-                         Consumer&& accept) {
+    void for_each_packed(cv::Size size, const std::vector<std::uint64_t>& input, Consumer&& accept,
+                         int seed_rows = std::numeric_limits<int>::max()) {
         static_assert(approximation == cv::CHAIN_APPROX_NONE ||
                       approximation == cv::CHAIN_APPROX_SIMPLE);
         CV_Assert(size.width > 0 && size.height > 0 && size.width <= 65536 &&
@@ -119,10 +121,11 @@ public:
                   std::size_t(size.width) * size.height <=
                           static_cast<std::size_t>(std::numeric_limits<int>::max()));
         const int words = (size.width + 63) / 64;
-        CV_Assert(input.size() == std::size_t(words) * size.height);
+        CV_Assert(seed_rows >= 0 && input.size() == std::size_t(words) * size.height);
         const auto stride = prepare(size);
         this->expand_packed_rows(size, input, words);
-        for (int y = 0; y < size.height; ++y) {
+        const int scan_rows = std::min(size.height, seed_rows);
+        for (int y = 0; y < scan_rows; ++y) {
             auto* pixels = padded_.ptr<std::uint8_t>(y + 1);
             const auto* row = input.data() + std::size_t(y) * words;
             std::uint64_t carry = 0;

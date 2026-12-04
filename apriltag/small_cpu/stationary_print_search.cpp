@@ -572,9 +572,14 @@ bool StationaryPrintSearch::read_contour(const std::vector<cv::Point>& contour, 
     if (smooth_reference_ && !align_smooth_grid(gray, detection, config.faint_decode_contrast_,
                                                 smooth_grid_minimum_side_px_)) {
         auto fit = detection.corners_px_;
-        if (propose_faint_grid(gray, detection.id_, config.faint_decode_contrast_, fit) &&
-            verify_payload(gray, fit, detection.id_, 26, config.faint_decode_contrast_, 1))
-            detection.corners_px_ = fit;
+        if (propose_faint_grid(gray, detection.id_, config.faint_decode_contrast_, fit)) {
+            const auto corrected =
+                    verify_payload(gray, fit, detection.id_, 26, config.faint_decode_contrast_, 1);
+            if (corrected) {
+                detection.corners_px_ = fit;
+                detection.corrected_bits_ = *corrected;
+            }
+        }
     }
     return true;
 }
@@ -878,8 +883,12 @@ std::optional<std::vector<Detection>> StationaryPrintSearch::detect(const cv::Ma
         for (auto& tag : tags) {
             auto refined = tag.corners_px_;
             refine_quad(gray, refined, false);
-            if (verify_payload(gray, refined, tag.id_, 26, config.faint_decode_contrast_, 1))
+            const auto corrected =
+                    verify_payload(gray, refined, tag.id_, 26, config.faint_decode_contrast_, 1);
+            if (corrected) {
                 tag.corners_px_ = refined;
+                tag.corrected_bits_ = *corrected;
+            }
         }
     }
     return tags;

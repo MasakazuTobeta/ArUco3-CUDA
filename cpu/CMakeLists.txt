@@ -7,28 +7,18 @@ add_library(aruco3cuda_cpu STATIC
   $<TARGET_OBJECTS:aruco3_tag36h11_video>
   cpu_registered_print.cpp
   cpu_registered_region_search.cpp
-  cpu_repeated_print_rim.cpp
   cpu_repeated_print_search.cpp
-  cpu_returning_view_windows.cpp
   cpu_returning_view_search.cpp
   cpu_camera_reacquisition.cpp
-  cpu_returning_view_guard.cpp
   cpu_cut_print_search.cpp
   cpu_sparse_ink_region.cpp
   cpu_sparse_ink_regional.cpp
   cpu_stationary_field_search.cpp
   $<TARGET_OBJECTS:aruco3_component_proposals>
-  cpu_exposure_bracket.cpp
-  cpu_camera_rim.cpp
   cpu_distant_print_search.cpp
-  cpu_distant_print_bands.cpp
-  cpu_distant_print_payload.cpp
-  cpu_native_tile_mask.cpp
   ../apriltag/small_cpu/coarse_mask.cpp
-  cpu_local_component_mask.cpp
   cpu_coarse_component_search.cpp
   cpu_tag36h11_video.cpp
-  cpu_video_alignment.cpp
   cpu_detector.cpp
   cpu_video_detector.cpp
   cpu_boundary_search.cpp
@@ -51,7 +41,6 @@ add_library(aruco3cuda_cpu STATIC
   ../apriltag/small_cpu/small_tag_refinement.cpp
   ../src/dictionary/generated/dict_apriltag_36h11.cpp
   cpu_grid_refine.cpp
-  cpu_box_sample.cpp
   cpu_edge_regions.cpp
   cpu_component_candidates.cpp
   cpu_grouping.cpp

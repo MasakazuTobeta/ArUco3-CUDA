@@ -5,6 +5,10 @@
 #include <optional>
 #include <vector>
 
+namespace aruco3cuda::apriltag_small_cpu {
+struct Detection;
+}
+
 namespace aruco3cuda::cpu {
 
 /// Admission thresholds for alternating camera views. Differences are sums of Gray8 values.
@@ -56,6 +60,9 @@ public:
         : options_(options) {}
     void reset() noexcept;
     cv::Size image_size() const noexcept { return shape_; }
+    bool recently_recurring() const noexcept {
+        return this->strong_until_ && this->frame_ <= this->strong_until_;
+    }
     /// Match the frame to a view slot and select its acquisition route.
     /// @param image Current supported Gray8 frame.
     /// @return Ordinary, known-view, new-view or early-view admission.
@@ -73,8 +80,13 @@ public:
     /// Example input: A verified large tag. Example output: A qualified view when its payload
     /// confirms.
     void record(const cv::Mat& image, const CpuResult& result, bool ordinary);
+    void record(const cv::Mat& image, const std::vector<apriltag_small_cpu::Detection>& result,
+                bool ordinary);
 
 private:
+    template <typename DetectionAt>
+    void record_current(const cv::Mat& image, std::size_t count, bool ordinary,
+                        DetectionAt get_detection);
     using DistributedWitness = std::array<std::uint8_t, 48>;
     static DistributedWitness sample_witness(const cv::Mat& image);
     int match_witness(const DistributedWitness& witness, std::uint64_t max_age) const;

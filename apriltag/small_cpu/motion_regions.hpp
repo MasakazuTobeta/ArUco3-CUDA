@@ -23,6 +23,9 @@ public:
                 std::vector<cv::Rect>& changed, bool* reliable_overlap = nullptr);
     void reset();
 
+    // Check whether the latest reliable registration still predicts this input.
+    bool follows_registered_view(const cv::Mat& gray) const;
+
 private:
     struct Alignment {
         cv::Point shift;

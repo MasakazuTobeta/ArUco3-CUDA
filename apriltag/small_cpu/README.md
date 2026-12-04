@@ -34,6 +34,45 @@ in the NAPA comparison. [API](include/aruco3cuda/apriltag/small_cpu/exposure_bra
 
 ### Ordered video search
 
+Recurring camera views can use a shared guide and native payload decoder. [Returning camera views](returning_views.md)
+
+For changing camera views, the ordered detector can acquire distant and
+shadowed prints with native thresholds and narrow row bands. Clear
+`VideoConfig::camera_prints_` to use ordinary discovery on those frames.
+[Camera print acquisition](camera_print_search.md)
+
+Small repeated fields can search native crops beyond their dominant band and
+inside registered change regions. Clear `VideoConfig::repeated_field_->native_crops_`
+to disable only those crops. [Repeated print detection](repeated_field_search.md)
+
+On a wide fixed-camera view, a fully searched empty frame can bound later
+discovery to exact changed regions. Clear `VideoConfig::locked_wide_` to
+disable it. [Locked wide-frame search](locked_wide_search.md)
+
+For clipped prints, the bright and midtone boundary searches trace packed
+contours by default. They still decode the observed payload and refine the
+visible edges. The rest of the frame remains eligible for ordinary discovery.
+
+By default, the detector can acquire a background reference for noisy stationary
+views when both dimensions are divisible by eight and the configured frame-area
+limits are met. It verifies each change against current pixels and resumes
+ordinary discovery on ambiguous changes or at the full-search interval.
+Reset `VideoConfig::noisy_reference_` to disable this path.
+
+For weak gradients, a native contrast check and a sparse payload search can
+certify an empty smooth view. Ordinary empty-frame acquisition can also seed
+a textured view. Both routes decode changes in the current image. Reset
+`VideoConfig::gradient_reference_` to disable them.
+
+Motion-aligned searches can retry a compact, otherwise empty region using
+the visible paper outline as a seed for a native payload read. The same
+search can refit a distinct, already decoded print from its current edges.
+Reset `VideoConfig::compact_prints_` to retain ordinary regional alignment.
+
+On textured frames, the video detector can search a row or column of repeated
+tag36h11 words. It decodes each copy from current pixels and fits its corners at
+source resolution. Clear `VideoConfig::repeated_field_` to disable this search.
+
 For a fixed camera over a textured background, enable
 `VideoConfig::stationary_print_` with `emplace()`. A searched empty frame
 supplies a quarter-resolution reference. A localized change triggers a

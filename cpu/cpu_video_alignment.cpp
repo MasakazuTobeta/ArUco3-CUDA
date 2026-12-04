@@ -7,6 +7,8 @@
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 namespace aruco3cuda::cpu::detail {
@@ -40,7 +42,7 @@ CameraTexture sample_camera_texture(const cv::Mat& image) {
         return {};
     const apriltag_small_cpu::detail::LumaDistribution luma(histogram);
     return {luma.level_at_rank(count / 10), luma.level_at_rank(count - count / 10),
-            1000 * edges / count};
+            1000 * edges / count, luma.below(215) - luma.below(100), count};
 }
 
 bool CpuVideoAlignment::observe(const cv::Mat& image, const CpuVideoAlignmentOptions& options) {
@@ -109,6 +111,68 @@ bool CpuVideoAlignment::observe(const cv::Mat& image, const CpuVideoAlignmentOpt
             }
             aligned = best_score >= minimum;
             previous_offset_ = aligned ? best_position : origin;
+#elif defined(__AVX2__)
+            const int allowed = options.tolerance_;
+            if (allowed >= 0 && allowed <= 255) {
+                int best_score = minimum - 1, best_position = origin, offset = 0;
+                const auto tolerance = _mm256_set1_epi8(static_cast<char>(allowed));
+                const auto zero = _mm256_setzero_si256();
+                const auto largest = [](__m256i scores) {
+                    auto halves = _mm_max_epu8(_mm256_castsi256_si128(scores),
+                                               _mm256_extracti128_si256(scores, 1));
+                    halves = _mm_max_epu8(halves, _mm_srli_si128(halves, 8));
+                    halves = _mm_max_epu8(halves, _mm_srli_si128(halves, 4));
+                    halves = _mm_max_epu8(halves, _mm_srli_si128(halves, 2));
+                    halves = _mm_max_epu8(halves, _mm_srli_si128(halves, 1));
+                    return _mm_extract_epi8(halves, 0);
+                };
+                for (; offset + 32 <= area; offset += 32) {
+                    auto scores = zero;
+                    const auto count = [&](int i) {
+                        const auto patch = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                                this->patches_.data() + i * area + offset));
+                        const auto target = _mm256_set1_epi8(static_cast<char>(reference[i]));
+                        const auto delta = _mm256_max_epu8(_mm256_subs_epu8(patch, target),
+                                                           _mm256_subs_epu8(target, patch));
+                        const auto excess = _mm256_subs_epu8(delta, tolerance);
+                        scores = _mm256_sub_epi8(scores, _mm256_cmpeq_epi8(excess, zero));
+                    };
+                    constexpr int first_batch = kSamples / 2;
+                    for (int i = 0; i < first_batch; ++i)
+                        count(i);
+                    // Even unanimous remaining votes cannot bring a deficient
+                    // block above the first qualifying offset already seen.
+                    if (largest(scores) + kSamples - first_batch <= best_score)
+                        continue;
+                    for (int i = first_batch; i < kSamples; ++i)
+                        count(i);
+                    const int candidate = largest(scores);
+                    if (candidate > best_score) {
+                        const auto equal = _mm256_cmpeq_epi8(
+                                scores, _mm256_set1_epi8(static_cast<char>(candidate)));
+                        const auto bits = static_cast<unsigned>(_mm256_movemask_epi8(equal));
+                        best_score = candidate;
+#if defined(__GNUC__) || defined(__clang__)
+                        best_position = offset + __builtin_ctz(bits);
+#else
+                        best_position = offset;
+                        for (auto mask = bits; !(mask & 1U); mask >>= 1)
+                            ++best_position;
+#endif
+                    }
+                }
+                for (; offset < area; ++offset) {
+                    const int score = agreement(offset);
+                    if (score > best_score) {
+                        best_score = score;
+                        best_position = offset;
+                    }
+                }
+                aligned = best_score >= minimum;
+                this->previous_offset_ = best_position;
+            } else {
+                this->previous_offset_ = origin;
+            }
 #else
             scores_.assign(area, 0);
             for (int i = 0; i < kSamples; ++i) {

@@ -32,6 +32,7 @@ namespace detail {
 /// Example input: a flat field. Example output: a narrow luma range.
 struct CameraTexture {
     int low_ = 0, high_ = 0, edges_per_mille_ = 0;
+    int midtone_samples_ = 0, sample_count_ = 0;
     /// Test the measured span and edge density.
     /// @param options Required field contrast and texture.
     /// @return True when the field supports local acquisition.

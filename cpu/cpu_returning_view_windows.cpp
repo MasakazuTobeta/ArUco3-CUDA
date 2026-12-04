@@ -106,7 +106,7 @@ void classify(const cv::Mat& current, const cv::Mat& previous, cv::Mat& floors,
 }
 }  // namespace
 
-void ReturningWindowReference::update(const cv::Mat& guide, const CpuResult& result,
+void ReturningWindowReference::update(const cv::Mat& guide, const std::vector<cv::Rect>& detections,
                                       std::uint64_t current_generation, bool new_view) {
     const auto size = tile_size(guide);
     if (new_view || generation != current_generation || size != contrast_floor.size()) {
@@ -126,9 +126,7 @@ void ReturningWindowReference::update(const cv::Mat& guide, const CpuResult& res
         }
         generation = current_generation;
     }
-    prior_bounds.clear();
-    for (const auto& quad : result.corners_)
-        prior_bounds.push_back(cv::boundingRect(quad));
+    prior_bounds = detections;
     complete = true;
 }
 

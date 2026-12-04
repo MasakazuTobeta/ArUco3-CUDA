@@ -26,12 +26,19 @@ target_include_directories(aruco3_apriltag_small_cpu
   PRIVATE "${repository_root}/include" "${repository_root}/cpu")
 target_link_libraries(aruco3_apriltag_small_cpu PUBLIC opencv_core PRIVATE opencv_imgproc)
 
+option(ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES
+  "Use Advanced SIMD for interior AprilTag narrow edge samples on little-endian AArch64" ON)
+if(ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES)
+  target_compile_definitions(aruco3_apriltag_small_cpu
+    PRIVATE ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES=1)
+endif()
+
 if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
 endif()
 if(BUILD_TESTING)
   add_executable(aruco3_apriltag_small_cpu_test detector_test.cpp)
-  target_include_directories(aruco3_apriltag_small_cpu_test PRIVATE "${repository_root}/include" "${repository_root}/cpu")
+  target_include_directories(aruco3_apriltag_small_cpu_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${repository_root}/include" "${repository_root}/cpu")
   target_link_libraries(aruco3_apriltag_small_cpu_test PRIVATE aruco3_apriltag_small_cpu)
   add_test(NAME aruco3_apriltag_small_cpu COMMAND aruco3_apriltag_small_cpu_test)
   add_executable(aruco3_apriltag_isolated_ink_test isolated_ink_test.cpp)
@@ -41,6 +48,10 @@ if(BUILD_TESTING)
   add_executable(aruco3_apriltag_motion_regions_test motion_regions_test.cpp)
   target_link_libraries(aruco3_apriltag_motion_regions_test PRIVATE aruco3_apriltag_small_cpu opencv_imgproc)
   add_test(NAME aruco3_apriltag_motion_regions COMMAND aruco3_apriltag_motion_regions_test)
+  add_executable(aruco3_apriltag_returning_views_test returning_views_test.cpp)
+  target_include_directories(aruco3_apriltag_returning_views_test PRIVATE "${repository_root}/include")
+  target_link_libraries(aruco3_apriltag_returning_views_test PRIVATE aruco3_apriltag_small_cpu)
+  add_test(NAME aruco3_apriltag_returning_views COMMAND aruco3_apriltag_returning_views_test)
 endif()
 
 option(ARUCO3_APRILTAG_SMALL_BENCHMARK "Build the host sequence benchmark" OFF)

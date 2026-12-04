@@ -4,6 +4,8 @@
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
 #include "aruco3cuda/apriltag/small_cpu/read_noise_config.hpp"
 
+#include <array>
+
 namespace aruco3cuda::apriltag_small_cpu {
 
 // The Kalibr AprilGrid layout has two black border cells around a 6 x 6 payload.
@@ -58,6 +60,8 @@ struct LargeTagRefinementConfig {
     float minimum_blur_ratio_ = 1.35F;
     int minimum_ring_matches_ = 23;
     float minimum_decode_contrast_ = 12.F;
+    /// Straight board rails use native scan lines at this spacing. Zero uses bilinear profiles.
+    int board_scanline_spacing_px_ = 6;
 };
 
 /// Native corner refinement of detected small prints on wide-angle footage.
@@ -100,6 +104,124 @@ struct StationaryPrintConfig {
     float maximum_edge_search_fraction_ = .15F;
 };
 
+/// Bounded discovery from fully searched empty scenes with small, isolated changes.
+struct LockedWideConfig {
+    std::size_t minimum_frame_pixels_ = 5000000;
+    std::size_t maximum_frame_pixels_ = 12000000;
+    int maximum_changed_tiles_ = 40;
+    int region_padding_px_ = 12;
+    int maximum_region_side_px_ = 176;
+    unsigned maximum_reference_age_ = 32;
+    int residual_luma_delta_ = 9;
+    int maximum_unexplained_px_ = 24;
+    float minimum_outline_area_px2_ = 110.F;
+    float optical_short_side_px_ = 19.F;
+    float maximum_opposite_side_ratio_ = 1.18F;
+    int maximum_optical_hypotheses_ = 2;
+};
+
+/// Frame area limits for automatic reference acquisition on noisy stationary backgrounds.
+/// Ownership: value settings. Synchronization: read by the detector at construction.
+/// Example input: minimum_frame_pixels_ = 800000. Example output: only larger frames can seed
+/// a noise reference.
+struct NoisyReferenceConfig {
+    std::size_t minimum_frame_pixels_ = 600000;
+    std::size_t maximum_frame_pixels_ = 2600000;
+};
+
+/// Select source-frame print acquisition in textured camera footage.
+/// Ownership: value settings. Synchronization: read at detector construction.
+/// Example input: minimum_edges_per_mille_ = 80. Example output: admit frames with at least
+/// eighty significant local intensity changes per thousand samples.
+struct CameraPrintConfig {
+    std::size_t minimum_frame_pixels_ = 600000;
+    std::size_t maximum_frame_pixels_ = 2359296;
+    int minimum_luma_span_ = 60;
+    int minimum_edges_per_mille_ = 60;
+    /// Require a mixture of midtones, highlights and shadows for regular acquisition.
+    int minimum_midtone_per_mille_ = 120;
+    int maximum_midtone_per_mille_ = 800;
+    int dim_maximum_luma_ = 40;
+    int dim_minimum_luma_span_ = 12;
+    int native_entry_side_px_ = 48;
+    int native_exit_side_px_ = 128;
+    std::size_t maximum_sparse_tags_ = 16;
+    /// Frames without a reliable translation needed before skipping ordinary discovery.
+    /// Zero always allows the camera result to replace ordinary discovery.
+    int minimum_displaced_frames_ = 2;
+    /// Established camera acquisition survives up to this many aligned frames.
+    int maximum_aligned_frames_ = 4;
+    /// Darker row-band retry for small prints. Zero disables the retry.
+    int secondary_band_threshold_ = 96;
+    int secondary_band_stride_px_ = 6;
+    /// Admit the darker pass when a decoded seed has an edge at most this long.
+    int secondary_band_seed_side_px_ = 12;
+};
+
+/// Bounds for current-frame discovery around small repeated-field proposals.
+/// Ownership: value settings. Synchronization: read at detector construction.
+/// Example input: maximum_cached_crops_ = 0. Example output: verify without reuse.
+struct FieldCropConfig {
+    std::size_t minimum_frame_pixels_ = 250000;
+    std::size_t maximum_frame_pixels_ = 2359296;
+    std::array<int, 2> luma_thresholds_ = {96, 128};
+    std::array<float, 2> minimum_proposal_area_px2_ = {100.F, 64.F};
+    float maximum_proposal_area_px2_ = 529.F;
+    int maximum_seed_side_px_ = 22;
+    int maximum_registered_region_side_px_ = 144;
+    int minimum_decode_contrast_ = 8;
+    int maximum_tiny_side_px_ = 20;
+    std::size_t maximum_cached_crops_ = 96;
+};
+
+/// Admit repeated-word discovery on textured frames with visible midtone variation.
+/// Ownership: value settings. Synchronization: set before constructing the video detector.
+/// Example input: minimum_edges_per_mille_ = 150. Example output: textured frames may be searched.
+struct RepeatedFieldConfig {
+    int minimum_cell_contrast_ = 8;
+    int maximum_border_errors_ = 12;
+    int maximum_corrected_bits_ = 3;
+    float scout_expansion_px_ = .9F;
+    int minimum_edges_per_mille_ = 150;
+    int minimum_luma_span_ = 32;
+    unsigned retry_interval_ = 8;
+    /// Clear to retain the band search without additional native crops.
+    std::optional<FieldCropConfig> native_crops_ = FieldCropConfig{};
+};
+
+/// Frame bounds for verified stationary acquisition on a weakly lit gradient.
+/// Ownership: value settings. Synchronization: read by the detector at construction.
+/// Example input: maximum_frame_pixels_ = 1000000. Example output: 1080p views use ordinary
+/// discovery.
+struct GradientReferenceConfig {
+    std::size_t minimum_frame_pixels_ = 600000;
+    std::size_t maximum_frame_pixels_ = 2600000;
+};
+
+/// Limits for recovering weak prints from a bounded crop after motion alignment.
+/// Ownership: value settings. Synchronization: read by the detector at construction.
+/// Example input: maximum_change_side_px_ = 96. Example output: only smaller regions
+/// use the additional paper-outline search.
+struct CompactPrintConfig {
+    std::size_t minimum_frame_pixels_ = 600000;
+    std::size_t maximum_frame_pixels_ = 2600000;
+    int maximum_change_side_px_ = 128;
+    int minimum_decode_contrast_ = 8;
+};
+
+/// Bound work and photometric evidence on recurring camera scenes.
+/// Ownership: value settings. Synchronization: read at detector construction.
+/// Example input: retry_visits_ = 8. Example output: ordinary search on eight visits after
+/// repeated declines.
+struct ReturningViewConfig {
+    int maximum_declines_ = 2;
+    int retry_visits_ = 8;
+    int maximum_changed_regions_ = 40;
+    int guide_change_levels_ = 9;
+    int native_change_levels_ = 7;
+    float minimum_payload_contrast_ = 25.F;
+};
+
 /// Controls for the single-threaded, ordered-frame tag36h11 search.
 struct VideoConfig {
     int full_search_interval_ = 24;
@@ -140,6 +262,7 @@ struct VideoConfig {
     BorderConfig boundary_ = [] {
         BorderConfig config;
         config.grid_refinement_passes_ = 1;
+        config.packed_contours_ = true;
         config.fit_only_corrected_candidates_ = true;
         return config;
     }();
@@ -151,6 +274,7 @@ struct VideoConfig {
         config.maximum_window_pixels_per_side_ = 180000;
         config.maximum_candidates_per_side_ = 24;
         config.grid_refinement_passes_ = 1;
+        config.packed_contours_ = true;
         return config;
     }();
     int secondary_ink_threshold_ = 44;
@@ -204,6 +328,26 @@ struct VideoConfig {
     /// Acquire a quarter-scale background on textured, tag-free frames for a fixed camera.
     /// Full-frame discovery recurs at full_search_interval_ and on ambiguous changes.
     std::optional<StationaryPrintConfig> stationary_print_;
+    /// Use a certified empty noisy background to constrain current-frame decoding.
+    /// Reset this setting to disable it. Explicit stationary_print_ takes precedence.
+    std::optional<NoisyReferenceConfig> noisy_reference_{NoisyReferenceConfig{}};
+    /// Use a validated smooth or textured gradient background to guide current-frame searches.
+    /// Reset this setting to disable it. Explicit stationary_print_ takes precedence.
+    std::optional<GradientReferenceConfig> gradient_reference_{GradientReferenceConfig{}};
+    /// Retry compact changed regions and refine distinct prints after motion alignment.
+    /// Reset this setting to retain ordinary regional decoding and alignment.
+    std::optional<CompactPrintConfig> compact_prints_{CompactPrintConfig{}};
+    /// Search textured camera frames for current, independently decoded prints.
+    /// Clear to use the ordinary video search for every frame.
+    std::optional<CameraPrintConfig> camera_prints_ = CameraPrintConfig{};
+    /// A disengaged option uses ordinary acquisition on every view.
+    std::optional<ReturningViewConfig> returning_views_ = ReturningViewConfig{};
+    /// Clear to disable locked wide-scene reference discovery.
+    std::optional<LockedWideConfig> locked_wide_ = LockedWideConfig{};
+    /// Recover aligned, independently decoded copies of a word on textured surfaces.
+    std::optional<RepeatedFieldConfig> repeated_field_ = RepeatedFieldConfig{};
+    /// Fit and verify the visible grid on repeated words and prints near the image boundary.
+    bool refine_repeated_or_boundary_ = true;
 };
 
 /// Detects tags in a Gray8 video on one calling thread. Each result is decoded

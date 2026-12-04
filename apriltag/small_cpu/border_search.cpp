@@ -26,6 +26,7 @@ using aruco3cuda::MarkerCode;
 using aruco3cuda::generated::kDictApriltag36h11Table;
 using Result = Detection;
 constexpr MarkerCode all = (MarkerCode{1} << 36) - 1;
+constexpr int kMaximumContourTop = 7;
 struct Check {
     int index = -1, errors = 100;
 };
@@ -352,10 +353,20 @@ private:
             cv::threshold(local, this->binary_, this->config_.luma_threshold_, 255,
                           cv::THRESH_BINARY_INV);
         };
+        const int frame_extent = side % 2 ? img.rows : img.cols;
+        const auto usable_bounds = [&](const cv::Rect& rect) {
+            const bool cuts_left = this->offset_ > 0 && rect.x == 0;
+            const bool cuts_right =
+                    this->offset_ + local.cols < frame_extent && rect.x + rect.width >= local.cols;
+            return !cuts_left && !cuts_right && rect.y <= kMaximumContourTop && rect.width >= 16 &&
+                   rect.height >= 14 && rect.width <= this->config_.maximum_strip_depth_px_ * 1.5 &&
+                   rect.height < local.rows - 2;
+        };
         if (this->config_.packed_contours_) {
-            // Tiny holes and isolated pixels cannot meet the minimum quad area.
+            // Reject impossible boundary contours before copying them. Surviving
+            // contours keep the same ordering and candidate limits.
             const auto retain = [&](const auto& path) {
-                if (path.size() < 4)
+                if (path.size() < 4 || !usable_bounds(cv::boundingRect(path)))
                     return;
                 if (count == this->contours_.size())
                     this->contours_.emplace_back();
@@ -363,8 +374,10 @@ private:
             };
             if (ComponentCandidates::pack_trace_samples(local, this->config_.luma_threshold_, 1,
                                                         this->packed_)) {
+                // An outer path starts at its top row. A hole can be seeded one
+                // row below its top rail. Keep every pixel available to tracing.
                 this->scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(
-                        local.size(), this->packed_, retain);
+                        local.size(), this->packed_, retain, kMaximumContourTop + 2);
             } else {
                 mask();
                 this->scanner_.for_each<cv::CHAIN_APPROX_SIMPLE, true, true, 1>(this->binary_, true,
@@ -382,14 +395,8 @@ private:
             if (v.size() < 4)
                 continue;
             const auto rect = cv::boundingRect(v);
-            if (this->offset_ > 0 && rect.x == 0)
-                continue;
-            if (this->offset_ + local.cols < (side % 2 ? img.rows : img.cols) &&
-                rect.x + rect.width >= local.cols)
-                continue;
-            if (rect.y > 7 || rect.width < 16 || rect.height < 14 ||
-                rect.width > this->config_.maximum_strip_depth_px_ * 1.5 ||
-                rect.height >= local.rows - 2 || std::abs(cv::contourArea(v)) < 130)
+            if ((!this->config_.packed_contours_ && !usable_bounds(rect)) ||
+                std::abs(cv::contourArea(v)) < 130)
                 continue;
             if (candidates == 0)
                 break;
