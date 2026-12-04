@@ -7,8 +7,11 @@
 #include "automatic_search.hpp"
 #include "border_search.hpp"
 #include "bounded_quad_approximation.hpp"
+#include "camera_print_search.hpp"
 #include "coarse_mask.hpp"
+#include "compact_print_search.hpp"
 #include "component_candidates.hpp"
+#include "cpu_contour_scan.hpp"
 #include "cubic_patch.hpp"
 #include "curved_edges.hpp"
 #include "dense_board_search.hpp"
@@ -20,9 +23,11 @@
 #include "large_board_search.hpp"
 #include "local_payload_fit.hpp"
 #include "luma_distribution.hpp"
+#include "native_crop_reuse.hpp"
 #include "noisy_print_search.hpp"
 #include "planar_lattice.hpp"
 #include "planar_tag_shapes.hpp"
+#include "repeated_field_search.hpp"
 #include "small_tag_refinement.hpp"
 #include "stationary_print_search.hpp"
 #include "uniform_raster.hpp"
@@ -1523,6 +1528,38 @@ void check_packed_sample_grid() {
     }
 }
 
+void check_boundary_contour_seed_rows() {
+    using aruco3cuda::cpu::detail::ContourScanner;
+    constexpr int kTop = 7;
+    cv::Mat mask(44, 131, CV_8UC1, cv::Scalar(0));
+    // The hole's upper rail is in row seven, but its seed is in row eight.
+    mask(cv::Rect(49, kTop, 36, 24)).setTo(1);
+    mask(cv::Rect(53, kTop + 1, 27, 18)).setTo(0);
+    mask(cv::Rect(5, kTop + 1, 26, 19)).setTo(1);
+    const int words = (mask.cols + 63) / 64;
+    std::vector<std::uint64_t> packed(static_cast<std::size_t>(words) * mask.rows);
+    for (int y = 0; y < mask.rows; ++y)
+        for (int x = 0; x < mask.cols; ++x)
+            packed[std::size_t(y) * words + x / 64] |=
+                    std::uint64_t{mask.ptr<std::uint8_t>(y)[x] != 0} << (x % 64);
+
+    ContourScanner scanner;
+    const auto paths = [&](int rows) {
+        std::vector<std::vector<cv::Point>> result;
+        const auto retain = [&](const auto& path) {
+            if (cv::boundingRect(path).y <= kTop)
+                result.push_back(path);
+        };
+        scanner.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(mask.size(), packed, retain, rows);
+        return result;
+    };
+    const auto full = paths(mask.rows);
+    require(full.size() == 2, "Expected the outside border and the enclosed hole");
+    require(paths(kTop + 1).size() == 1, "The hole must be seeded below its top rail");
+    require(paths(kTop + 2) == full,
+            "Boundary seed limit changed path order or clipped the full trace");
+}
+
 void check_sampled_contours() {
     Config config;
     auto& sampled = config.components_.emplace();
@@ -2160,6 +2197,7 @@ void check_video_detector() {
             row[x] = static_cast<std::uint8_t>(104 + (x + y / 2) % 51);
     }
     put_tag(textured, textured_crop.tl() + cv::Point(-8, 60), 8, 1, 0, 36, 195, 42);
+    auto clipped_only = textured(textured_crop).clone();
     put_tag(textured, textured_crop.tl() + cv::Point(325, 260), 6, 2, 0, 29, 202, 63);
     const auto midtone = detector.detect(textured(textured_crop));
     require(midtone.size() == 2 &&
@@ -2168,6 +2206,27 @@ void check_video_detector() {
                     std::any_of(midtone.begin(), midtone.end(),
                                 [](const auto& tag) { return tag.id_ == 63; }),
             "Midtone boundary discovery lost a simultaneous interior or clipped tag");
+    VideoConfig unpacked = config;
+    unpacked.boundary_.packed_contours_ = false;
+    unpacked.midtone_boundary_.packed_contours_ = false;
+    auto ordinary = VideoDetector(unpacked).detect(textured(textured_crop).clone());
+    auto packed = VideoDetector(config).detect(textured(textured_crop));
+    require(packed.size() == ordinary.size(), "Packed boundary changed the detection count");
+    for (std::size_t i = 0; i < packed.size(); ++i) {
+        require(packed[i].id_ == ordinary[i].id_ &&
+                        packed[i].corrected_bits_ == ordinary[i].corrected_bits_ &&
+                        packed[i].corners_px_ == ordinary[i].corners_px_,
+                "Packed boundary changed contour order, payload or coordinates");
+    }
+    VideoDetector sequence(config);
+    const auto before_entry = sequence.detect(clipped_only);
+    require(before_entry.size() == 1 && before_entry[0].id_ == 42,
+            "Expected only the current clipped print before the entry");
+    put_tag(clipped_only, {312, 89}, 2, 0, 0, 15, 93, 63);
+    const auto after_entry = sequence.detect(clipped_only);
+    require(after_entry.size() == 2 && std::any_of(after_entry.begin(), after_entry.end(),
+                                                   [](const auto& tag) { return tag.id_ == 63; }),
+            "Boundary search missed a new dark interior print with two-pixel cells");
     config.full_search_interval_ = 0;
     require_invalid([&] { VideoDetector invalid(config); });
 }
@@ -2639,6 +2698,223 @@ void check_oblique_board_neighbors() {
     require_invalid([&] { LargeBoardSearch rejected(disabled); });
 }
 
+void check_noisy_background_reference() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    VideoConfig enabled;
+    enabled.full_search_interval_ = 4;
+    VideoDetector detector(enabled);
+    auto disabled = enabled;
+    disabled.noisy_reference_.reset();
+    VideoDetector ordinary(disabled);
+    auto invalid = enabled;
+    invalid.noisy_reference_->maximum_frame_pixels_ = 1;
+    require_invalid([&] { VideoDetector rejected(invalid); });
+
+    cv::Mat storage(727, 1293, CV_8U, cv::Scalar(255));
+    auto frame = storage(cv::Rect(5, 3, 1280, 720));
+    cv::RNG noise(129487);
+    cv::Mat background(frame.size(), frame.type());
+    for (int y = 0; y < background.rows; ++y) {
+        auto* row = background.ptr<std::uint8_t>(y);
+        for (int x = 0; x < background.cols; ++x)
+            row[x] = cv::saturate_cast<std::uint8_t>(136 + 34 * x / background.cols +
+                                                     noise.gaussian(7.));
+    }
+    background.copyTo(frame);
+    require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+            "A cold frame must establish the noisy reference before borrowing it");
+    require(ordinary.detect(frame).empty(), "Noisy setup produced a false detection");
+    put_tag(frame, {164, 172}, 6, 3, 1, 56, 176);
+    const auto entered = detector.detect(frame);
+    require(detector.used_stationary_reference() && entered.size() == 1 &&
+                    entered.front().id_ == kTagId && entered.front().corrected_bits_ == 1,
+            "Noisy-reference entry lost the current ID or corrected-bit count");
+    const auto payload = detail::decode(frame, entered.front().corners_px_, 16, 8, 3);
+    require(payload.id == kTagId && payload.rotation == 0 && payload.distance == 1,
+            "Noisy-reference corners did not encode the current canonical payload");
+    require(ordinary.detect(frame).size() == 1 && !ordinary.used_stationary_reference(),
+            "Disabling the noisy reference did not preserve ordinary detection");
+
+    background.copyTo(frame);
+    require(detector.detect(frame).empty() && detector.used_stationary_reference(),
+            "Noisy-reference acquisition returned a removed print");
+    frame.setTo(184);
+    put_tag(frame, {782, 326}, 8, 1, 0, 31, 184, kTagId + 1);
+    const auto after_cut = detector.detect(frame);
+    require(!detector.used_stationary_reference() && after_cut.size() == 1 &&
+                    after_cut.front().id_ == kTagId + 1,
+            "A new view did not invalidate the previous noisy background");
+    detector.reset();
+    background.copyTo(frame);
+    require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+            "Reset retained the previous noisy background");
+    for (int age = 1; age < enabled.full_search_interval_; ++age)
+        require(detector.detect(frame).empty() && detector.used_stationary_reference(),
+                "An unchanged noisy frame lost its reference before refresh");
+    require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+            "Noisy reference exceeded the full-search interval");
+    const cv::Mat smaller = frame(cv::Rect(5, 5, 480, 320));
+    require(detector.detect(smaller).empty() && !detector.used_stationary_reference(),
+            "A size change reused a previous noisy background");
+
+    detector.reset();
+    require(detector.detect(frame).empty(), "Failed to establish a fresh empty background");
+    put_tag(frame, {164, 172}, 6, 3, 0, 56, 176);
+    for (int age = 1; age <= enabled.full_search_interval_ + 1; ++age) {
+        const auto current = detector.detect(frame);
+        require(current.size() == 1 && current.front().id_ == kTagId,
+                "Scheduled reread lost a currently visible tag");
+        require(detector.used_stationary_reference() == (age != enabled.full_search_interval_),
+                "Scheduled full discovery did not independently renew the reference");
+    }
+}
+
+void check_compact_print_search() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    detail::CompactPrintSearch search(CompactPrintConfig{});
+    VideoConfig invalid;
+    invalid.compact_prints_->maximum_change_side_px_ = 2;
+    require_invalid([&] { VideoDetector rejected(invalid); });
+
+    cv::Mat storage(727, 1293, CV_8U, cv::Scalar(204));
+    const cv::Mat frame = storage(cv::Rect(5, 3, 1280, 720));
+    const cv::Rect region(174, 156, 110, 110);
+    cv::Mat crop = frame(region);
+    cv::Mat card(30, 30, CV_8U);
+    for (const int id : {kTagId, kTagId + 1}) {
+        card.setTo(158);
+        put_tag(card, {3, 3}, 3, id - kTagId, 0, 133, 158, id);
+        cv::Mat pose = cv::getRotationMatrix2D({14.5F, 14.5F}, 18. + 9. * (id - kTagId), 1.);
+        pose.at<double>(0, 2) += 40;
+        pose.at<double>(1, 2) += 40;
+        cv::warpAffine(card, crop, pose, crop.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                       cv::Scalar(22));
+        const auto found = search.find(frame, region);
+        require(found.size() == 1 && found.front().id_ == id && found.front().corrected_bits_ == 0,
+                "Compact paper search missed the current low-contrast payload");
+        const auto read = detail::decode(crop, found.front().corners_px_, 26, 8, 0);
+        require(read.id == id && read.rotation == 0 && read.distance == 0,
+                "Compact paper corners do not belong to the current canonical payload");
+    }
+    crop.setTo(22);
+    require(search.find(frame, region).empty(), "A compact empty crop repeated an old output");
+    require(search.find(frame, {0, 0, 110, 110}).empty(),
+            "The compact retry crossed the physical image edge");
+}
+
+void check_gradient_reference() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    VideoConfig settings;
+    settings.full_search_interval_ = 4;
+    VideoDetector detector(settings);
+    auto invalid = settings;
+    invalid.gradient_reference_->minimum_frame_pixels_ = 0;
+    require_invalid([&] { VideoDetector rejected(invalid); });
+    auto disabled = settings;
+    disabled.gradient_reference_.reset();
+    VideoDetector ordinary(disabled);
+    for (const int scale : {1, 2}) {
+        const int width = scale == 1 ? 1280 : 1920;
+        const int height = scale == 1 ? 720 : 1080;
+        cv::Mat storage(height + 7, width + 13, CV_8U, cv::Scalar(255));
+        auto frame = storage(cv::Rect(5, 3, width, height));
+        cv::Mat background(frame.size(), frame.type());
+        for (int y = 0; y < height; ++y) {
+            auto* row = background.ptr<std::uint8_t>(y);
+            for (int x = 0; x < width; ++x)
+                row[x] = static_cast<std::uint8_t>(112 + 40 * x / width);
+        }
+        background.copyTo(frame);
+        require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+                "A cold gradient frame returned a false detection");
+        require(ordinary.detect(frame).empty(), "Ordinary detection found a tag on the gradient");
+        const int cell = 10 + 2 * scale;
+        const cv::Point origin(196, 181);
+        put_tag(frame, origin, cell, 3, 0, 98, 119);
+        const auto first = detector.detect(frame);
+        const auto without_reference = ordinary.detect(frame);
+        require(without_reference.size() == 1 && without_reference.front().id_ == kTagId &&
+                        !ordinary.used_stationary_reference(),
+                "Disabling the gradient reference did not preserve ordinary detection");
+        require(detector.used_stationary_reference() && first.size() == 1 &&
+                        first.front().id_ == kTagId && first.front().corrected_bits_ == 0,
+                "Gradient reference missed a faint newly visible rotated payload");
+        const auto payload = detail::decode(frame, first.front().corners_px_, 16, 8, 1);
+        require(payload.id == kTagId && payload.rotation == 0 && payload.distance == 0,
+                "Gradient reference returned a noncanonical payload");
+
+        background.copyTo(frame);
+        put_tag(frame, origin + cv::Point(3, 5), cell, 1, 1, 98, 119, kTagId + 1);
+        const auto replacement = detector.detect(frame);
+        require(detector.used_stationary_reference() && replacement.size() == 1 &&
+                        replacement.front().id_ == kTagId + 1 &&
+                        replacement.front().corrected_bits_ == 1,
+                "A moved replacement did not return its current corrected payload");
+        background.copyTo(frame);
+        require(detector.detect(frame).empty() && detector.used_stationary_reference(),
+                "Gradient reference reported a removed tag");
+        require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+                "Gradient reference exceeded the full-search interval");
+
+        frame.setTo(174);
+        put_tag(frame, {482, 346}, 9, 2, 0, 22, 174, kTagId + 2);
+        const auto after_cut = detector.detect(frame);
+        require(!detector.used_stationary_reference() && after_cut.size() == 1 &&
+                        after_cut.front().id_ == kTagId + 2,
+                "Gradient reference did not resume ordinary search after a scene cut");
+        detector.reset();
+        background.copyTo(frame);
+        require(detector.detect(frame).empty() && !detector.used_stationary_reference(),
+                "Reset retained an earlier gradient reference");
+    }
+}
+
+void check_locked_wide_search() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    VideoConfig config;
+    config.locked_wide_->minimum_frame_pixels_ = 100000;
+    config.locked_wide_->maximum_reference_age_ = 8;
+    config.noisy_reference_.reset();
+    config.gradient_reference_.reset();
+    config.returning_views_.reset();
+    config.camera_prints_.reset();
+    config.repeated_field_.reset();
+    const cv::Mat background(480, 640, CV_8U, cv::Scalar(185));
+    auto frame = background.clone();
+    VideoDetector detector(config);
+    require(detector.detect(background).empty() && !detector.used_stationary_reference(),
+            "Locked wide search must discover its first frame");
+    put_tag(frame, {96, 96}, 5, 0, 0, 42, 185);
+    put_tag(frame, {440, 286}, 5, 1, 0, 42, 185, kTagId + 1);
+    const auto arrivals = detector.detect(frame);
+    require(detector.used_stationary_reference() && arrivals.size() == 2,
+            "Locked wide search lost a dispersed arrival");
+    for (const auto& tag : arrivals) {
+        const auto read = detail::decode<true>(frame, tag.corners_px_, 22, 8, 0);
+        require(read.id == tag.id_ && read.rotation == 0 && tag.corrected_bits_ == 0,
+                "Locked wide search must return current oriented words");
+    }
+
+    // Adjacent unexplained ink must not silently inherit a complete-search certificate.
+    frame(cv::Rect(155, 94, 18, 11)).setTo(70);
+    const auto beside_ink = detector.detect(frame);
+    require(!detector.used_stationary_reference() && beside_ink.size() == arrivals.size(),
+            "Locked wide search accepted unexplained ink next to a known print");
+    require(detector.detect(background).empty(), "Locked wide search retained a vanished print");
+    detector.reset();
+    require(detector.detect(background).empty() && !detector.used_stationary_reference(),
+            "Locked wide search retained its background on reset");
+    frame.setTo(123);
+    put_tag(frame, {287, 210}, 5, 1, 0, 33, 123, kTagId + 2);
+    const auto after_cut = detector.detect(frame);
+    require(!detector.used_stationary_reference() && after_cut.size() == 1 &&
+                    after_cut.front().id_ == kTagId + 2,
+            "Locked wide search must resume ordinary discovery after a cut");
+
+    config.locked_wide_->maximum_optical_hypotheses_ = 0;
+    require_invalid([&] { VideoDetector invalid(config); });
+}
+
 void check_stationary_print_search() {
     using namespace aruco3cuda::apriltag_small_cpu;
     VideoConfig config;
@@ -2775,6 +3051,7 @@ void check_stationary_patch_retry() {
     cv::subtract(cv::Scalar(65 + 213), invalid(center), invalid(center));
 
     VideoConfig config;
+    config.locked_wide_.reset();
     VideoDetector retry(config);
     config.stationary_patch_retry_.enabled_ = false;
     VideoDetector ordinary(config);
@@ -2980,12 +3257,170 @@ void check_known_payload() {
             "Known-word verification accepted a flat frame");
 }
 
+void check_repeated_field_search() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    detail::RepeatedFieldSearch search;
+    cv::Mat storage(315, 593, CV_8U, cv::Scalar(17));
+    cv::Mat frame = storage({5, 7, 581, 297});
+    frame.setTo(210);
+    for (int i = 0; i < 4; ++i)
+        put_tag(frame, {60 + i * 130, 125}, 4, i, 1, 20, 210);
+    const auto field = search.find(frame);
+    const auto& tags = field.tags_;
+    require(field.replaces_ordinary_ && tags.size() == 4,
+            "Repeated-word search missed an aligned copy");
+    for (const auto& tag : tags)
+        require(tag.id_ == kTagId && tag.corrected_bits_ == 1,
+                "Repeated-word scout changed the decoded word or correction count");
+    VideoConfig configured;
+    configured.repeated_field_->minimum_edges_per_mille_ = 0;
+    configured.repeated_field_->minimum_luma_span_ = 0;
+    VideoDetector detector(configured);
+    require(detector.detect(frame).size() == 4 && !detector.used_stationary_reference(),
+            "Current-frame repeated words were reported as a stationary reference");
+    put_tag(frame, {190, 125}, 4, 1, 0, 20, 210, 23);
+    const auto mixed = search.find(frame);
+    const auto distinct = std::find_if(mixed.tags_.begin(), mixed.tags_.end(),
+                                       [](const auto& tag) { return tag.id_ == 23; });
+    require(!mixed.replaces_ordinary_ && distinct != mixed.tags_.end() &&
+                    distinct->corrected_bits_ == 0,
+            "A mixed field lost an independently verified word");
+    detector.reset();
+    const auto combined = detector.detect(frame);
+    require(combined.size() == 4 &&
+                    std::count_if(combined.begin(), combined.end(),
+                                  [](const auto& tag) { return tag.id_ == 23; }) == 1,
+            "Ordinary discovery and mixed-field verification lost or duplicated a print");
+    frame.setTo(210);
+    require(detector.detect(frame).empty(), "A mixed-field detection survived a blank frame");
+    put_tag(frame, {190, 125}, 4, 1, 0, 20, 210);
+    require(search.find(frame).tags_.empty(), "A single word admitted a repeated field");
+    require(search.find(frame(cv::Rect(0, 0, 3, 3))).tags_.empty(), "A tiny crop retained a field");
+    VideoConfig config;
+    config.repeated_field_->maximum_corrected_bits_ = 6;
+    require_invalid([&] { VideoDetector rejected(config); });
+    config.repeated_field_->maximum_corrected_bits_ = 0;
+    config.repeated_field_->retry_interval_ = 0;
+    require_invalid([&] { VideoDetector rejected(config); });
+    config.repeated_field_ = RepeatedFieldConfig{};
+    config.repeated_field_->native_crops_->minimum_proposal_area_px2_[1] =
+            std::numeric_limits<float>::quiet_NaN();
+    require_invalid([&] { VideoDetector rejected(config); });
+    config.repeated_field_->native_crops_.reset();
+    VideoDetector control(config);
+    require(control.detect(frame).size() == detector.detect(frame).size(),
+            "Disabling native crops removed ordinary repeated field discovery");
+}
+
+void check_native_crop_reuse() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    detail::NativeCropReuse reader;
+    FieldCropConfig no_cache;
+    no_cache.maximum_cached_crops_ = 0;
+    cv::Mat parent(117, 153, CV_8U, cv::Scalar(9));
+    cv::Mat image = parent({7, 4, 133, 101});
+    image.setTo(203);
+    const cv::Point at{32, 28};
+    const detail::Quad seed{{{31.5F, 27.5F}, {63.5F, 27.5F}, {63.5F, 59.5F}, {31.5F, 59.5F}}};
+
+    put_tag(image, at, 4, 3, 1, 34, 203);
+    reader.begin_frame(image.size());
+    const auto first = reader.find(image, seed, 116);
+    require(first && first->id_ == kTagId && first->corrected_bits_ == 1 &&
+                    detail::verify_payload(image, first->corners_px_, kTagId, 22, 8, 1) == 1,
+            "Crop reader did not verify the real current correction count");
+    image({115, 80, 12, 4}).setTo(75);
+    reader.begin_frame(image.size());
+    const auto same = reader.find(image, seed, 116);
+    require(same && same->id_ == first->id_ && same->corners_px_ == first->corners_px_ &&
+                    same->corrected_bits_ == first->corrected_bits_,
+            "Unchanged padded ROI did not retain native geometry");
+
+    put_tag(image, at, 4, 1, 2, 34, 203, kTagId + 1);
+    reader.begin_frame(image.size());
+    const auto replacement = reader.find(image, seed, 116);
+    require(replacement && replacement->id_ == kTagId + 1 && replacement->corrected_bits_ == 2,
+            "Changed crop reused a word from the previous ROI");
+    image.setTo(203);
+    reader.begin_frame(image.size());
+    require(!reader.find(image, seed, 116), "Removed crop returned a stale detection");
+    put_tag(image, at, 4, 0, 0, 34, 203);
+    const auto uncached = reader.find(image, seed, 116, no_cache);
+    require(uncached && uncached->id_ == kTagId && uncached->corrected_bits_ == 0,
+            "The cache-disabled crop did not read current pixels");
+    image.setTo(203);
+    reader.reset();
+    reader.begin_frame(image.size());
+    require(!reader.find(image, seed, 116), "Reset retained an earlier crop");
+}
+
+void check_camera_print_search() {
+    using namespace aruco3cuda::apriltag_small_cpu;
+    CameraPrintConfig options;
+    options.minimum_luma_span_ = 0;
+    options.minimum_edges_per_mille_ = 0;
+    options.minimum_midtone_per_mille_ = 0;
+    options.maximum_midtone_per_mille_ = 1000;
+    options.minimum_displaced_frames_ = 0;
+    detail::CameraPrintSearch camera(options);
+    cv::Mat parent(720, 1023, CV_8U, cv::Scalar(5));
+    cv::Mat frame = parent({7, 9, 1001, 704});
+    const cv::Point location(452, 313);
+    for (int rotation = 0; rotation < 4; ++rotation) {
+        for (int flips = 0; flips <= 3; ++flips) {
+            frame.setTo(203);
+            put_tag(frame, location, 8, rotation, flips, 24, 203);
+            const auto tags = camera.find(frame).tags_;
+            require(tags.size() == 1 && tags.front().id_ == kTagId &&
+                            tags.front().corrected_bits_ == flips,
+                    "Camera print search changed the decoded ID or correction count");
+            const auto verified =
+                    detail::verify_payload(frame, tags.front().corners_px_, kTagId, 22, 10.F, 3);
+            require(verified == flips, "Camera print search changed the canonical corner order");
+        }
+    }
+    frame.setTo(203);
+    require(camera.find(frame).tags_.empty(), "Camera print search reused the removed tag");
+    camera.reset();
+    require(camera.find(frame).tags_.empty(), "Camera print search retained history after reset");
+
+    VideoConfig video_options;
+    video_options.camera_prints_ = options;
+    video_options.returning_views_.reset();
+    video_options.repeated_field_.reset();
+    video_options.gradient_reference_.reset();
+    video_options.noisy_reference_.reset();
+    VideoDetector video(video_options);
+    put_tag(frame, location, 8, 3, 2, 24, 203);
+    auto tags = video.detect(frame);
+    require(tags.size() == 1 && tags.front().id_ == kTagId && tags.front().corrected_bits_ == 2 &&
+                    !video.used_stationary_reference(),
+            "Public camera route did not return the current word and real correction count");
+
+    cv::Mat resized(700, 999, CV_8U, cv::Scalar(203));
+    put_tag(resized, {501, 300}, 8, 2, 1, 24, 203, kTagId + 1);
+    tags = video.detect(resized);
+    require(tags.size() == 1 && tags.front().id_ == kTagId + 1 &&
+                    tags.front().corrected_bits_ == 1 && !video.used_stationary_reference(),
+            "Public camera route reused an observation after a size change");
+
+    VideoConfig invalid;
+    invalid.camera_prints_->minimum_edges_per_mille_ = 1001;
+    require_invalid([&] { VideoDetector rejected(invalid); });
+    invalid.camera_prints_ = CameraPrintConfig{};
+    invalid.camera_prints_->secondary_band_seed_side_px_ = 0;
+    require_invalid([&] { VideoDetector rejected(invalid); });
+}
+
 }  // namespace
 
 int main() {
     check_cubic_patch();
     check_codebook_lookup();
     check_known_payload();
+    check_camera_print_search();
+    check_native_crop_reuse();
+    check_repeated_field_search();
     Detector detector;
     check_appearance(detector);
     check_edge_fit_bounds();
@@ -3017,6 +3452,7 @@ int main() {
     check_dark_cross_components();
     check_component_detector();
     check_component_exposure();
+    check_boundary_contour_seed_rows();
     check_sampled_contours();
     check_exposure_bracket();
     check_packed_sample_grid();
@@ -3032,7 +3468,11 @@ int main() {
     check_edge_curvature_consensus();
     check_refined_board_codes();
     check_stationary_patch_retry();
+    check_locked_wide_search();
     check_stationary_print_search();
+    check_noisy_background_reference();
+    check_gradient_reference();
+    check_compact_print_search();
     check_mixed_large_board();
     check_oblique_board_neighbors();
     check_sparse_board_probe();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_returning_view_guard.hpp"
+#include "aruco3cuda/apriltag/small_cpu/detector.hpp"
 #include "cpu_detector.hpp"
 #include "tag_codebook.hpp"
 
@@ -195,7 +196,9 @@ bool CpuReturningViewGuard::confirms_payload(const cv::Mat& image,
             .has_value();
 }
 
-void CpuReturningViewGuard::record(const cv::Mat& image, const CpuResult& result, bool ordinary) {
+template <typename DetectionAt>
+void CpuReturningViewGuard::record_current(const cv::Mat& image, std::size_t count, bool ordinary,
+                                           DetectionAt get_detection) {
     if (slot_ < 0)
         return;
     if (ordinary && small_hold_ > 0)
@@ -205,17 +208,32 @@ void CpuReturningViewGuard::record(const cv::Mat& image, const CpuResult& result
             !current.certified ||
             frame_ - current.certified >= static_cast<unsigned>(options_.signature_age_frames_ / 2);
     bool verified = false;
-    for (std::size_t i = 0; i < result.ids_.size(); ++i) {
-        const auto& corners = result.corners_[i];
-        if (apriltag_small_cpu::detail::length(corners[0] - corners[1]) <
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto [id, corners] = get_detection(i);
+        if (apriltag_small_cpu::detail::length((*corners)[0] - (*corners)[1]) <
             options_.minimum_certified_side_px_) {
             if (ordinary)
                 small_hold_ = options_.small_hold_frames_;
         } else if (recheck && !verified) {
-            verified = confirms_payload(image, corners, result.ids_[i], 0);
+            apriltag_small_cpu::detail::Quad quad;
+            std::copy_n(corners->data(), quad.size(), quad.begin());
+            verified =
+                    apriltag_small_cpu::detail::verify_payload(
+                            image, quad, id, options_.ring_contrast_, options_.payload_contrast_, 0)
+                            .has_value();
             if (verified)
                 current.certified = frame_;
         }
     }
+}
+void CpuReturningViewGuard::record(const cv::Mat& image, const CpuResult& result, bool ordinary) {
+    record_current(image, result.ids_.size(), ordinary,
+                   [&](std::size_t i) { return std::pair{result.ids_[i], &result.corners_[i]}; });
+}
+void CpuReturningViewGuard::record(const cv::Mat& image,
+                                   const std::vector<apriltag_small_cpu::Detection>& result,
+                                   bool ordinary) {
+    record_current(image, result.size(), ordinary,
+                   [&](std::size_t i) { return std::pair{result[i].id_, &result[i].corners_px_}; });
 }
 }  // namespace aruco3cuda::cpu::detail

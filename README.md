@@ -152,6 +152,30 @@ independently rendered 4K frames. The p50 does not capture the long
 OpenCV calls on the 4K checkerboard.
 [Throughput, tail latency, detection quality and conditions](Benchmark.md#single-images-vs-ordered-video)
 
+#### Ordered tag36h11 video against NAPA
+
+On nine workloads across seven CPU hosts, the native AprilTag detector had
+higher one-core median throughput than NAPA 0.6.1 in all 63 comparisons. It
+recovered all 120 labeled positions on the fixed-camera 4K input and 47/47
+on the photographic field.
+
+| CPU host | Locked 4K, project FPS | Locked 4K, NAPA FPS | Workloads faster than NAPA |
+| --- | ---: | ---: | ---: |
+| DGX Spark | 828 | 401 | 9/9 |
+| Jetson Orin NX | 251 | 130 | 9/9 |
+| Jetson AGX Orin | 266 | 140 | 9/9 |
+| Jetson AGX Thor | 462 | 237 | 9/9 |
+| Xeon w7-3565X | 545 | 288 | 9/9 |
+| Core i9-12900KS | 736 | 344 | 9/9 |
+| Core Ultra 7 265 | 798 | 380 | 9/9 |
+
+A broader 96-workload replay on DGX Spark showed a higher median FPS in 75
+workloads. The Core Ultra FRC events margin was inconclusive in repeated
+runs. The detector retained the previous release’s labeled detections.
+Shared corner RMSE increased relative to the release on 29 workloads in
+the broader Spark replay, including camera cuts.
+[Workload timings, accuracy and reproduction](docs/measurements/2026-12-04-apriltag-napa/README.md)
+
 #### CUDA
 
 Median detector-call latency (p50) on 32 changing 3840×2160 `tag36h11`

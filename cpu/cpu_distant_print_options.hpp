@@ -90,6 +90,12 @@ struct DistantPrintRegions {
     /// @param bounds Candidate rectangle in source pixels.
     /// Example input: a 12×12 rectangle with default bounds. Example output: one stored rectangle.
     void add(cv::Rect bounds);
+    /// Check native contrast across the four sides of a component.
+    /// @param image Current Gray8 frame.
+    /// @param box Component bounds in source pixels.
+    /// @return Whether enough sides have the configured dark-to-light contrast.
+    /// Example input: a component on a flat patch. Example output: false.
+    bool supports_component(const cv::Mat& image, cv::Rect box) const;
     bool supports_payload(const cv::Mat& image, const std::array<cv::Point2f, 4>& corners,
                           int shortest_extent) const;
 };

@@ -28,6 +28,12 @@ public:
     /// pixel-center corners.
     bool align(const cv::Mat& gray, std::array<cv::Point2f, 4>& quad, bool oblique = false);
 
+    /// Borrow the current threshold mask and its top-left source coordinate.
+    /// @param origin Receives the mask origin in native image pixels.
+    /// @return A view valid until the next prepare call, empty for an unsupported region.
+    /// Example input: A prepared image band. Example output: A mask for further rim searches.
+    cv::Mat mask(cv::Point& origin) const;
+
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

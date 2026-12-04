@@ -7,8 +7,16 @@
 #if (defined(ARUCO3CPU_NEON_EDGE_SAMPLES) && defined(__aarch64__) && defined(__AARCH64EL__) && \
      defined(__ARM_NEON)) ||                                                                   \
         (defined(ARUCO3CPU_X86_EDGE_SAMPLES) && (defined(__SSE2__) || defined(_M_X64)))
-#include "robust_edge_samples.hpp"
 #define ARUCO3_HAS_PACKED_EDGE_SAMPLES
+#endif
+
+#if (defined(ARUCO3CPU_NEON_EDGE_SAMPLES) || defined(ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES)) && \
+        defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON)
+#define ARUCO3_HAS_NARROW_NEON
+#endif
+
+#if defined(ARUCO3_HAS_PACKED_EDGE_SAMPLES) || defined(ARUCO3_HAS_NARROW_NEON)
+#include "robust_edge_samples.hpp"
 #endif
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
@@ -206,26 +214,90 @@ bool inside_for_narrow_fit(const cv::Mat& gray, Point point) {
            point.y < gray.rows - 1 - inset;
 }
 
+constexpr int kNarrowSamples = 8;
+constexpr int kNarrowBins = 9;
+
+#ifdef ARUCO3_HAS_NARROW_NEON
+// Each lane samples and votes for one position along the edge. Ties keep the
+// earlier bin, and the fit consumes the winning gradients in scalar order.
+Fit vote_narrow_edge(const cv::Mat& gray, Point initial, Point delta, Point normal) {
+    constexpr int lanes = edge_sampling::lanes;
+    const auto zero = edge_sampling::broadcast(0.F);
+    Fit fit;
+    for (int base = 0; base < kNarrowSamples; base += lanes) {
+        std::array<float, lanes> x, y;
+        for (int lane = 0; lane < lanes; ++lane) {
+            const float t = (base + lane + 1.F) / (kNarrowSamples + 1.F);
+            const Point point = initial + t * delta;
+            x[lane] = point.x;
+            y[lane] = point.y;
+        }
+        const auto px = edge_sampling::load_edge_values(x.data());
+        const auto py = edge_sampling::load_edge_values(y.data());
+        std::array<edge_sampling::EdgeVector, kNarrowBins> values, gradient;
+        for (int k = 0; k < kNarrowBins; ++k) {
+            const auto distance = edge_sampling::broadcast((k - kNarrowBins / 2) * .5F);
+            values[k] = edge_sampling::sample_line(gray, px, py, normal, distance);
+        }
+        gradient.front() = gradient.back() = zero;
+        for (int k = 1; k < kNarrowBins - 1; ++k)
+            gradient[k] = cv::v_max(zero, cv::v_sub(values[k + 1], values[k - 1]));
+        auto strength = zero, best = zero;
+        auto previous = zero, middle = zero, following = zero;
+        for (int k = 1; k < kNarrowBins - 1; ++k) {
+            const auto penalty = edge_sampling::broadcast(1.F - .06F * std::abs(k - 4));
+            const auto score = cv::v_mul(gradient[k], penalty);
+            const auto better = cv::v_gt(score, strength);
+            strength = cv::v_select(better, score, strength);
+            best = cv::v_select(better, edge_sampling::broadcast(float(k)), best);
+            previous = cv::v_select(better, gradient[k - 1], previous);
+            middle = cv::v_select(better, gradient[k], middle);
+            following = cv::v_select(better, gradient[k + 1], following);
+        }
+        std::array<float, lanes> raw_strength, raw_best, raw_previous, raw_middle, raw_following;
+        cv::v_store(raw_strength.data(), strength);
+        cv::v_store(raw_best.data(), best);
+        cv::v_store(raw_previous.data(), previous);
+        cv::v_store(raw_middle.data(), middle);
+        cv::v_store(raw_following.data(), following);
+        for (int lane = 0; lane < lanes; ++lane) {
+            if (raw_strength[lane] < 7.F)
+                continue;
+            const float t = (base + lane + 1.F) / (kNarrowSamples + 1.F);
+            const float sum = raw_previous[lane] + raw_middle[lane] + raw_following[lane];
+            const float offset =
+                    .5F * (raw_best[lane] - 4 + (raw_following[lane] - raw_previous[lane]) / sum);
+            fit.add({t, offset, raw_strength[lane]}, raw_strength[lane]);
+        }
+    }
+    return fit;
+}
+#endif
+
 // A crop inside a flat surround only needs the narrow signed transition fit.
 template <bool in_image>
 bool narrow_edge(const cv::Mat& gray, Point initial, Point delta, float side_px, Line& line) {
-    constexpr int kSamples = 8;
-    constexpr int kBins = 9;
     const Point unit = delta / side_px;
     const Point normal(unit.y, -unit.x);
+#ifdef ARUCO3_HAS_NARROW_NEON
+    if (in_image && gray.step[0] <= static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+                                            static_cast<std::size_t>(gray.rows))
+        return vote_narrow_edge(gray, initial, delta, normal)
+                .line(initial, delta, normal, 24.F, line);
+#endif
     Fit fit;
-    for (int i = 0; i < kSamples; ++i) {
-        const float t = (i + 1.0F) / (kSamples + 1.0F);
+    for (int i = 0; i < kNarrowSamples; ++i) {
+        const float t = (i + 1.0F) / (kNarrowSamples + 1.0F);
         const Point point = initial + t * delta;
-        std::array<float, kBins> luma{};
-        for (int k = 0; k < kBins; ++k) {
-            const Point at = point + ((k - kBins / 2) * 0.5F) * normal;
+        std::array<float, kNarrowBins> luma{};
+        for (int k = 0; k < kNarrowBins; ++k) {
+            const Point at = point + ((k - kNarrowBins / 2) * 0.5F) * normal;
             luma[k] = in_image ? visible_bilinear(gray, at) : bilinear(gray, at);
         }
         int best = -1;
         float strength = 0;
-        std::array<float, kBins> gradient{};
-        for (int k = 1; k < kBins - 1; ++k) {
+        std::array<float, kNarrowBins> gradient{};
+        for (int k = 1; k < kNarrowBins - 1; ++k) {
             if (!in_image && (luma[k - 1] < 0 || luma[k + 1] < 0)) {
                 continue;
             }

@@ -53,6 +53,10 @@ bool propose_affine_clipped_grid(const cv::Mat& gray, const Detection& tag,
 bool propose_visible_grid(const cv::Mat& gray, const Detection& tag,
                           std::array<cv::Point2f, 4>& hypothesis);
 
+// Compare two same-ID fits using signed native contrast across the canonical internal edges.
+bool prefers_grid_transition_fit(const cv::Mat& gray, const Detection& candidate,
+                                 const Detection& incumbent);
+
 // Fits the four outer borders from their signed transitions; failure preserves the proposal.
 bool try_fit_sharp_border(const cv::Mat& gray, std::array<cv::Point2f, 4>& corners);
 

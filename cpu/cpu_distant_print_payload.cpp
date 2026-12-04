@@ -29,6 +29,40 @@ bool distinct_payload(const cv::Mat& image, const tag::Quad& corners,
 }
 }  // namespace
 
+void DistantPrintRegions::add(cv::Rect bounds) {
+    const int small = std::min(bounds.width, bounds.height),
+              large = std::max(bounds.width, bounds.height);
+    if (small >= this->options_.minimum_component_side_px_ &&
+        large <= this->options_.maximum_component_side_px_ && large <= 3 * small)
+        this->boxes_.push_back(bounds);
+}
+
+bool DistantPrintRegions::supports_component(const cv::Mat& image, cv::Rect box) const {
+    const auto& options = this->options_;
+    const int left = box.x, right = box.br().x, top = box.y, bottom = box.br().y;
+    if (left < 3 || top < 3 || right + 3 >= image.cols || bottom + 3 >= image.rows)
+        return false;
+    const auto pixel = [&](int x, int y) { return image.ptr<std::uint8_t>(y)[x]; };
+    const int gradient = options.component_edge_contrast_;
+    int votes = 0;
+    for (int k = 1; k <= 3; ++k) {
+        const int x = left + box.width * k / 4, y = top + box.height * k / 4;
+        votes += pixel(left - 2, y) >
+                 std::min({pixel(left, y), pixel(left + 1, y), pixel(left + 2, y)}) + gradient;
+        votes += pixel(right + 1, y) >
+                 std::min({pixel(right - 1, y), pixel(right - 2, y), pixel(right - 3, y)}) +
+                         gradient;
+        votes += pixel(x, top - 2) >
+                 std::min({pixel(x, top), pixel(x, top + 1), pixel(x, top + 2)}) + gradient;
+        votes += pixel(x, bottom + 1) >
+                 std::min({pixel(x, bottom - 1), pixel(x, bottom - 2), pixel(x, bottom - 3)}) +
+                         gradient;
+    }
+    return votes >= (std::max(box.width, box.height) < options.compact_side_px_
+                             ? options.compact_edge_votes_
+                             : options.oblique_edge_votes_);
+}
+
 bool DistantPrintRegions::supports_payload(const cv::Mat& image, const tag::Quad& corners,
                                            int shortest_extent) const {
     if (!options_.payload_ || distinct_payload(image, corners, *options_.payload_))

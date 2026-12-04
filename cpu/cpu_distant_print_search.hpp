@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <array>
-#include "cpu_distant_print_options.hpp"
+#include "cpu_distant_print_bands.hpp"
+#include "cpu_distant_print_trace.hpp"
 #include "cpu_video_detector.hpp"
 
 namespace aruco3cuda::cpu::detail {
@@ -41,11 +42,8 @@ private:
     std::optional<CameraTexture> camera_;
     std::vector<cv::Rect> windows_;
     std::vector<std::pair<int, int>> bands_;
-    std::array<std::vector<std::uint64_t>, 3> rows_;
-    std::vector<std::uint64_t> starts_, ends_;
-    cv::Mat covered_;
-    std::vector<cv::Point> path_, hull_, polygon_;
-    void find_band_windows(const cv::Mat& image);
+    DistantPrintBands band_search_;
+    DistantPrintTrace trace_;
     void trace_window(const cv::Mat& image, cv::Rect window, CpuResult& result);
 };
 }  // namespace aruco3cuda::cpu::detail

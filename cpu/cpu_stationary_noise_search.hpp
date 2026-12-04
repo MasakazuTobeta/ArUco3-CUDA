@@ -28,8 +28,11 @@ class StationaryNoiseSearch {
 public:
     /// Initialize an empty reference history.
     /// @param options Reference lifetime and contrast limits.
+    /// @param print_options Settings for current-frame supplemental print discovery.
     /// Example input: default options. Example output: ready() is false.
-    explicit StationaryNoiseSearch(const CpuStationaryNoiseOptions& options) : options_(options) {}
+    explicit StationaryNoiseSearch(const CpuStationaryNoiseOptions& options,
+                                   const family::NoisyPrintConfig& print_options = {})
+        : print_(print_options), options_(options) {}
 
     /// Invalidate the established reference and previously decoded positions.
     /// Example input: a camera cut. Example output: ready() is false.
@@ -369,6 +372,7 @@ public:
                         family::detail::verify_payload<true>(crop, tag.corners_px_, tag.id_, 26,
                                                              config.read_noise_.minimum_contrast_,
                                                              0)) {
+                        tag.corrected_bits_ = 0;
                         for (auto& point : tag.corners_px_)
                             point += cv::Point2f(region.tl());
                         verified_edges.push_back(tag);
@@ -498,8 +502,10 @@ private:
                                                                   26, contrast, 2);
             const auto denoised = family::detail::verify_payload<true>(filtered, tag.corners_px_,
                                                                        tag.id_, 26, contrast, 2);
-            if (raw && denoised && (*raw == 0 || *denoised == 0))
+            if (raw && denoised && (*raw == 0 || *denoised == 0)) {
+                tag.corrected_bits_ = *denoised;
                 return true;
+            }
         }
         return false;
     }
@@ -606,7 +612,7 @@ private:
 
     family::Detector residual_detector_;
     family::detail::NoisyInk ink_;
-    family::detail::NoisyPrintSearch print_{family::NoisyPrintConfig{}};
+    family::detail::NoisyPrintSearch print_;
     std::vector<family::Detection> last_;
     cv::Mat filtered_, edge_filtered_, edge_mean_, edge_normalized_, edge_padded_;
     CpuStationaryNoiseOptions options_;

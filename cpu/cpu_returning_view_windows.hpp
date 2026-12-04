@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "cpu_returning_view_search.hpp"
+#include <cstdint>
+#include <opencv2/core.hpp>
+#include <vector>
+#include "cpu_returning_view_options.hpp"
 
 namespace aruco3cuda::cpu::detail {
 
@@ -13,8 +16,8 @@ struct ReturningWindowReference {
     bool complete = false;
     std::uint64_t generation = 0;
 
-    void update(const cv::Mat& guide, const CpuResult& result, std::uint64_t current_generation,
-                bool new_view);
+    void update(const cv::Mat& guide, const std::vector<cv::Rect>& detections,
+                std::uint64_t current_generation, bool new_view);
 };
 
 /// Localize changes against a complete reference in native windows aligned to guide tiles.

@@ -537,6 +537,13 @@ void RepeatedPrintRim::prepare(const cv::Mat& gray, cv::Rect bounds) {
     impl_->prepare(gray, bounds);
 }
 
+cv::Mat RepeatedPrintRim::mask(cv::Point& origin) const {
+    origin = this->impl_->origin_;
+    if (this->impl_->width_ == 0)
+        return {};
+    return this->impl_->mask_;
+}
+
 bool RepeatedPrintRim::align(const cv::Mat& gray, std::array<cv::Point2f, 4>& quad, bool oblique) {
     return impl_->align(gray, quad, oblique);
 }

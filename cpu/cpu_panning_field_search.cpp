@@ -212,8 +212,19 @@ bool CpuPanningFieldSearch::detect(const cv::Mat& gray, CpuVideoResult& value) {
         following_ = false;
         return false;
     }
-    if (!detector_)
-        detector_ = std::make_unique<apriltag_small_cpu::VideoDetector>();
+    if (!detector_) {
+        apriltag_small_cpu::VideoConfig native;
+        native.noisy_reference_.reset();
+        native.gradient_reference_.reset();
+        native.compact_prints_.reset();
+        native.camera_prints_.reset();
+        native.returning_views_.reset();
+        native.locked_wide_.reset();
+        native.repeated_field_.reset();
+        native.refine_repeated_or_boundary_ = false;
+        native.large_tag_refinement_.board_scanline_spacing_px_ = 0;
+        detector_ = std::make_unique<apriltag_small_cpu::VideoDetector>(native);
+    }
     const auto tags = detector_->detect(gray);
     following_ = true;
     CpuVideoResult result;

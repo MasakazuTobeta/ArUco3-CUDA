@@ -116,6 +116,39 @@ void MotionRegions::reset() {
     last_shift_ = {};
 }
 
+bool MotionRegions::follows_registered_view(const cv::Mat& gray) const {
+    if (previous_.empty() || size_ != gray.size() || previous_.cols < 24 || previous_.rows < 24)
+        return false;
+    const auto offset = phase_ + last_shift_;
+    const int dx = std::max(1, previous_.cols / 14);
+    const int dy = std::max(1, previous_.rows / 11);
+    constexpr int kDifference = 8;
+    for (int quadrant = 0; quadrant < 4; ++quadrant) {
+        const int left = (quadrant % 2) * previous_.cols / 2;
+        const int top = (quadrant / 2) * previous_.rows / 2;
+        const int right = left + previous_.cols / 2;
+        const int bottom = top + previous_.rows / 2;
+        int count = 0, matches = 0;
+        for (int y = top + dy / 2; y < bottom; y += dy) {
+            const int actual_y = kStride * y + offset.y;
+            if (actual_y < 0 || actual_y >= gray.rows)
+                continue;
+            const auto* before = previous_.ptr<std::uint8_t>(y);
+            const auto* now = gray.ptr<std::uint8_t>(actual_y);
+            for (int x = left + dx / 2; x < right; x += dx) {
+                const int actual_x = kStride * x + offset.x;
+                if (actual_x < 0 || actual_x >= gray.cols)
+                    continue;
+                matches += std::abs(before[x] - now[actual_x]) <= kDifference;
+                ++count;
+            }
+        }
+        if (count < 12 || 4 * matches < 3 * count)
+            return false;
+    }
+    return true;
+}
+
 MotionRegions::Alignment MotionRegions::align(const cv::Mat& gray,
                                               const cv::Point* retry_shift) const {
     struct Anchor {

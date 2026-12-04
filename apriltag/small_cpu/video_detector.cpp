@@ -3,21 +3,29 @@
 
 #include "automatic_search.hpp"
 #include "border_search.hpp"
+#include "camera_print_search.hpp"
+#include "compact_print_search.hpp"
+#include "cpu_stationary_noise_search.hpp"
+#include "cpu_video_alignment.hpp"
 #include "cubic_patch.hpp"
 #include "curved_edges.hpp"
 #include "dense_board_search.hpp"
 #include "entering_strip_search.hpp"
 #include "faint_guide.hpp"
 #include "geometry.hpp"
+#include "gradient_reference.hpp"
 #include "gray_view.hpp"
 #include "grid_alignment.hpp"
 #include "isolated_ink.hpp"
 #include "kalibr_grid_search.hpp"
 #include "large_board_search.hpp"
+#include "locked_wide_search.hpp"
 #include "luma_distribution.hpp"
 #include "motion_regions.hpp"
 #include "noisy_ink.hpp"
 #include "noisy_print_search.hpp"
+#include "repeated_field_search.hpp"
+#include "returning_views.hpp"
 #include "small_tag_refinement.hpp"
 #include "stationary_print_search.hpp"
 #include "uniform_raster.hpp"
@@ -260,6 +268,56 @@ public:
                   Config{}.maximum_corrected_bits_) {
         if (config.stationary_print_)
             stationary_.emplace(*config.stationary_print_);
+        if (config.returning_views_ && !config.stationary_print_)
+            this->returning_views_.emplace(*config.returning_views_);
+        if (config.locked_wide_ && !config.stationary_print_)
+            this->locked_wide_.emplace(config);
+        if (const auto& field = config.repeated_field_; field && !config.stationary_print_) {
+            if (field->minimum_edges_per_mille_ < 0 || field->minimum_edges_per_mille_ > 1000 ||
+                field->minimum_luma_span_ < 0 || field->minimum_luma_span_ > 255 ||
+                field->retry_interval_ == 0)
+                throw std::invalid_argument("invalid repeated field configuration");
+            this->repeated_field_.emplace(*field);
+        }
+        if (const auto& camera = config.camera_prints_; camera && !config.stationary_print_) {
+            if (camera->minimum_frame_pixels_ > camera->maximum_frame_pixels_ ||
+                camera->minimum_luma_span_ < 0 || camera->minimum_luma_span_ > 255 ||
+                camera->minimum_edges_per_mille_ < 0 || camera->minimum_edges_per_mille_ > 1000 ||
+                camera->minimum_midtone_per_mille_ < 0 ||
+                camera->minimum_midtone_per_mille_ > camera->maximum_midtone_per_mille_ ||
+                camera->maximum_midtone_per_mille_ > 1000 || camera->maximum_sparse_tags_ == 0 ||
+                camera->dim_maximum_luma_ < 0 || camera->dim_maximum_luma_ > 255 ||
+                camera->dim_minimum_luma_span_ < 0 || camera->dim_minimum_luma_span_ > 255 ||
+                camera->secondary_band_threshold_ < 0 || camera->secondary_band_threshold_ > 255 ||
+                camera->secondary_band_stride_px_ < 1 || camera->secondary_band_stride_px_ > 36 ||
+                camera->secondary_band_seed_side_px_ < 1 || camera->native_entry_side_px_ < 0 ||
+                camera->native_entry_side_px_ > camera->native_exit_side_px_)
+                throw std::invalid_argument("Invalid camera print search limits");
+            camera_prints_.emplace(*camera);
+        }
+        if (const auto& limits = config.noisy_reference_) {
+            if (!limits->minimum_frame_pixels_ ||
+                limits->minimum_frame_pixels_ > limits->maximum_frame_pixels_)
+                throw std::invalid_argument("Invalid noisy background reference area limits");
+            if (!config.stationary_print_ && config.read_noise_.enabled_)
+                this->noise_reference_.emplace(kNoiseReferenceOptions, config.noisy_print_);
+        }
+        if (const auto& limits = config.gradient_reference_) {
+            if (!limits->minimum_frame_pixels_ ||
+                limits->minimum_frame_pixels_ > limits->maximum_frame_pixels_)
+                throw std::invalid_argument("Invalid gradient reference area limits");
+            if (!config.stationary_print_)
+                this->gradient_reference_.emplace(*limits);
+        }
+        if (const auto& limits = config.compact_prints_) {
+            if (!limits->minimum_frame_pixels_ ||
+                limits->minimum_frame_pixels_ > limits->maximum_frame_pixels_ ||
+                limits->maximum_change_side_px_ < 16 || limits->maximum_change_side_px_ > 1024 ||
+                limits->minimum_decode_contrast_ < 1 || limits->minimum_decode_contrast_ > 255)
+                throw std::invalid_argument("Invalid compact print search limits");
+            if (!config.stationary_print_)
+                this->compact_prints_.emplace(*limits);
+        }
         const auto& fit = config.large_tag_refinement_;
         if (fit.maximum_tags_ > 512 ||
             !(fit.minimum_side_px_ >= 8 && fit.minimum_side_px_ < 32768) ||
@@ -267,6 +325,7 @@ public:
             fit.search_radius_px_ < 1 || fit.search_radius_px_ > 16 ||
             !(fit.maximum_corner_motion_px_ >= 0 && fit.maximum_corner_motion_px_ <= 128) ||
             !(fit.maximum_quadratic_px_ >= 0 && fit.maximum_quadratic_px_ <= 128) ||
+            fit.board_scanline_spacing_px_ < 0 || fit.board_scanline_spacing_px_ > 4096 ||
             !(fit.minimum_blur_ratio_ > 0 && fit.minimum_blur_ratio_ <= 64) ||
             fit.minimum_ring_matches_ < 1 || fit.minimum_ring_matches_ > detail::kRingSamples ||
             !(fit.minimum_decode_contrast_ > 0 && fit.minimum_decode_contrast_ <= 255))
@@ -368,21 +427,68 @@ public:
             throw std::invalid_argument("Invalid AprilTag video settings");
     }
 
-    bool used_stationary_reference() const noexcept { return ordinary_history_skipped_; }
+    bool used_stationary_reference() const noexcept { return this->used_stationary_reference_; }
 
     void refine_published_corners(const cv::Mat& gray, std::vector<Detection>& tags) const {
         detail::refine_small_tag_corners(gray, tags, this->settings_.small_tag_refinement_);
+        if (!this->settings_.refine_repeated_or_boundary_ || this->ordinary_history_skipped_ ||
+            this->camera_active_ || tags.empty())
+            return;
+        const bool repeated = tags.size() > 1 &&
+                              std::all_of(tags.begin() + 1, tags.end(), [&](const Detection& tag) {
+                                  return tag.id_ == tags.front().id_;
+                              });
+        for (auto& tag : tags) {
+            const bool near_boundary =
+                    std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
+                        return p.x < 3 || p.y < 3 || p.x > gray.cols - 4 || p.y > gray.rows - 4;
+                    });
+            if (!repeated && !near_boundary)
+                continue;
+            Detection fitted = tag;
+            if (!detail::try_align_sharp_grid(gray, fitted))
+                continue;
+            if (const auto errors =
+                        detail::verify_payload<true>(gray, fitted.corners_px_, fitted.id_, 20, 6,
+                                                     std::max(2, tag.corrected_bits_))) {
+                fitted.corrected_bits_ = *errors;
+                tag = fitted;
+            }
+        }
     }
 
     void reset() noexcept {
+        this->used_stationary_reference_ = false;
+        if (this->locked_wide_)
+            this->locked_wide_->reset();
+        this->locked_size_ = {};
+        this->locked_previous_.clear();
+        if (this->returning_views_)
+            this->returning_views_->reset();
+        this->returning_active_ = false;
+        if (this->repeated_field_)
+            this->repeated_field_->reset();
+        this->reset_acquisition();
+    }
+
+    void reset_acquisition() noexcept {
+        this->field_size_ = {};
+        this->field_retry_ = 0;
         if (stationary_)
             stationary_->reset();
+        this->reset_noise_reference();
+        if (this->gradient_reference_)
+            this->gradient_reference_->reset();
+        if (camera_prints_)
+            camera_prints_->reset();
         size_ = {};
         reset_ordinary_history();
     }
 
     void reset_ordinary_history() noexcept {
         ordinary_history_skipped_ = false;
+        camera_active_ = false;
+        localized_last_ = false;
         full_.reset();
         motion_.reset();
         previous_.clear();
@@ -393,21 +499,205 @@ public:
     }
 
     std::vector<Detection> detect(const cv::Mat& gray) {
+        if (this->locked_wide_) {
+            if (auto tags = this->locked_wide_->find(gray)) {
+                this->locked_size_ = gray.size();
+                this->ordinary_history_skipped_ = true;
+                this->used_stationary_reference_ = true;
+                this->locked_previous_ = *tags;
+                return std::move(*tags);
+            }
+            if (!this->locked_size_.empty()) {
+                this->reset_acquisition();
+                this->size_ = gray.size();
+                if (gray.size() == this->locked_size_)
+                    this->previous_ = std::move(this->locked_previous_);
+                this->locked_previous_.clear();
+                if (this->returning_views_)
+                    this->returning_views_->reset();
+                this->returning_active_ = false;
+                this->locked_size_ = {};
+            }
+        }
+        auto tags = this->detect_acquisition(gray);
+        if (this->locked_wide_ && tags.empty() && !this->ordinary_history_skipped_ &&
+            !this->localized_last_ && !this->returning_active_ && !this->used_stationary_reference_)
+            this->locked_wide_->observe_empty(gray);
+        return tags;
+    }
+
+    std::vector<Detection> detect_acquisition(const cv::Mat& gray) {
+        this->used_stationary_reference_ = false;
+        if (this->repeated_field_)
+            this->repeated_field_->begin_frame(gray.size());
+        // Once alternating views are verified, let their finite admission history
+        // survive ordinary fallbacks. A stable scene can use its cheaper reference first.
+        const bool recurring =
+                this->returning_views_ && this->returning_views_->recently_recurring();
+        if (!recurring) {
+            if (auto current = this->follow_existing_reference(gray)) {
+                if (this->returning_views_)
+                    this->returning_views_->reset();
+                this->returning_active_ = false;
+                return std::move(*current);
+            }
+        }
+        if (!this->returning_views_)
+            return this->detect_ordinary(gray);
+        if (auto current = this->returning_views_->acquire(gray)) {
+            if (!this->returning_active_) {
+                this->reset_acquisition();
+                this->size_ = gray.size();
+                this->returning_active_ = true;
+            }
+            this->ordinary_history_skipped_ = true;
+            return std::move(*current);
+        }
+        if (this->returning_active_) {
+            this->reset_acquisition();
+            this->size_ = gray.size();
+            this->returning_active_ = false;
+        }
+        if (recurring) {
+            if (auto current = this->follow_existing_reference(gray))
+                return std::move(*current);
+        }
+        auto tags = this->detect_ordinary(gray);
+        this->returning_views_->supplement(gray, tags);
+        return tags;
+    }
+
+    std::optional<std::vector<Detection>> follow_existing_reference(const cv::Mat& gray) {
+        if (gray.size() != this->size_)
+            return std::nullopt;
+        if (this->gradient_reference_ && this->gradient_reference_->ready()) {
+            if (auto current = this->gradient_reference_->follow(gray, this->settings_)) {
+                this->ordinary_history_skipped_ = true;
+                this->used_stationary_reference_ = true;
+                return std::move(*current);
+            }
+            this->gradient_reference_->reset();
+        }
+        if (this->noise_reference_ && this->noise_reference_->ready()) {
+            std::vector<Detection> current;
+            std::vector<Detection> edges;
+            const bool refresh = ++this->noise_age_ >= this->settings_.full_search_interval_;
+            if (this->noise_reference_->matches_frame(gray) &&
+                this->noise_reference_->find(gray, this->settings_, current, edges)) {
+                merge(current, std::move(edges));
+                if (refresh)
+                    return this->refresh_noise_reference(gray, current);
+                this->ordinary_history_skipped_ = true;
+                this->used_stationary_reference_ = true;
+                return current;
+            }
+            this->reset_noise_reference();
+        }
+        return std::nullopt;
+    }
+
+    std::vector<Detection> detect_ordinary(const cv::Mat& gray, bool refresh_noise = false) {
+        if (gray.size() != size_) {
+            this->reset_acquisition();
+            size_ = gray.size();
+        }
+
         if (stationary_ && gray.size() == size_) {
             auto current = stationary_->detect(gray, settings_);
             if (current) {
                 ordinary_history_skipped_ = true;
+                this->used_stationary_reference_ = true;
                 return std::move(*current);
             }
-            if (ordinary_history_skipped_)
-                reset_ordinary_history();
+        }
+        detail::FieldObservations field;
+        detail::CameraPrintResult camera;
+        if (!refresh_noise && camera_prints_) {
+            camera = camera_prints_->find(gray);
+            if (camera.replace_ordinary_ && !camera.tags_.empty()) {
+                ordinary_history_skipped_ = false;
+                camera_active_ = true;
+                return std::move(camera.tags_);
+            }
+        }
+        if (!refresh_noise && this->repeated_field_ && camera.tags_.empty() &&
+            !(camera_active_ && camera.replace_ordinary_)) {
+            const auto& config = *this->settings_.repeated_field_;
+            if (gray.size() != this->field_size_) {
+                this->field_size_ = gray.size();
+                this->field_retry_ = 0;
+            }
+            // Continuous localized motion already checks for entrants in current pixels.
+            // Reopen the independent field scout when the registered view no longer fits.
+            const bool registered = localized_last_ && !ordinary_history_skipped_ &&
+                                    !camera_active_ && frame_ != 0 &&
+                                    motion_.follows_registered_view(gray);
+            if (this->field_retry_ == 0 && !registered) {
+                const auto texture = cpu::detail::sample_camera_texture(gray);
+                if (texture.edges_per_mille_ >= config.minimum_edges_per_mille_ &&
+                    texture.high_ - texture.low_ >= config.minimum_luma_span_) {
+                    field = this->repeated_field_->find(gray);
+                    if (field.replaces_ordinary_) {
+                        this->ordinary_history_skipped_ = true;
+                        if (this->camera_prints_)
+                            this->camera_prints_->reset();
+                        this->reset_noise_reference();
+                        return std::move(field.tags_);
+                    }
+                }
+                this->field_retry_ = config.retry_interval_;
+            }
+            if (!registered)
+                --this->field_retry_;
+        }
+        if (ordinary_history_skipped_ || camera_active_)
+            reset_ordinary_history();
+        const bool gradient_eligible = !refresh_noise && this->gradient_reference_ &&
+                                       this->gradient_reference_->eligible(gray, this->settings_);
+        if (field.tags_.empty() && gradient_eligible &&
+            this->gradient_reference_->acquire_quiet(gray, this->settings_, this->isolated_ink_)) {
+            this->reset_noise_reference();
+            if (this->camera_prints_)
+                this->camera_prints_->reset();
+            this->reset_ordinary_history();
+            this->size_ = gray.size();
+            return {};
         }
         cv::Mat area4;
         std::vector<Detection> outline_retries;
         std::optional<bool> native_noise;
-        auto tags = this->detect_frame_regions(gray, area4, outline_retries, native_noise);
+        bool may_capture_noise_reference = false;
+        auto tags = this->detect_frame_regions(gray, area4, outline_retries, native_noise,
+                                               may_capture_noise_reference, refresh_noise);
         this->noisy_print_.append(gray, this->settings_, tags, area4, native_noise);
         merge(tags, std::move(outline_retries));
+        if (camera.verified_rim_ && !camera.tags_.empty()) {
+            const auto& candidate = camera.tags_.front();
+            const auto match = std::find_if(tags.begin(), tags.end(), [&](const Detection& tag) {
+                return same_location(tag, candidate) && tag.id_ == candidate.id_;
+            });
+            if (match != tags.end() && candidate.corrected_bits_ <= match->corrected_bits_ &&
+                detail::prefers_grid_transition_fit(gray, candidate, *match))
+                *match = candidate;
+        }
+        merge(tags, std::move(camera.tags_));
+        merge(tags, std::move(field.tags_));
+        if (may_capture_noise_reference) {
+            if (!tags.empty()) {
+                this->reset_noise_reference();
+            } else {
+                if (!this->noise_reference_->ready())
+                    this->noise_reference_->set(gray);
+                if (this->camera_prints_)
+                    this->camera_prints_->reset();
+            }
+        }
+        if (gradient_eligible && tags.empty() &&
+            (!this->noise_reference_ || !this->noise_reference_->ready())) {
+            this->gradient_reference_->acquire_textured(gray, this->settings_);
+            if (this->gradient_reference_->ready() && this->camera_prints_)
+                this->camera_prints_->reset();
+        }
         if (stationary_)
             stationary_->update(gray, textured_background_, tags.empty(), settings_);
         return tags;
@@ -415,13 +705,20 @@ public:
 
     std::vector<Detection> detect_frame_regions(const cv::Mat& gray, cv::Mat& area4,
                                                 std::vector<Detection>& outline_retries,
-                                                std::optional<bool>& native_noise) {
-        if (gray.size() != size_) {
-            reset();
-            size_ = gray.size();
-        }
+                                                std::optional<bool>& native_noise,
+                                                bool& may_capture_noise_reference,
+                                                bool refresh_noise) {
+        localized_last_ = false;
         const auto scene = profile(gray, settings_, previously_smooth_);
         textured_background_ = scene.soft_gradient || scene.textured_matte;
+        may_capture_noise_reference =
+                !refresh_noise && this->eligible_for_noise_reference(gray, scene);
+        if (may_capture_noise_reference) {
+            using ColdResult = cpu::detail::StationaryNoiseSearch::ColdResult;
+            if (this->noise_reference_->cold(gray, this->settings_) == ColdResult::confirmed)
+                return {};
+            this->reset_noise_reference();
+        }
         cv::Mat* shared_area = this->settings_.noisy_print_.enabled_ ? &area4 : nullptr;
 #if defined(__aarch64__) && defined(__linux__) && defined(__AARCH64EL__)
         // An exact quarter guide can use the same samples without storing the block
@@ -520,6 +817,58 @@ public:
     }
 
 private:
+    std::vector<Detection> refresh_noise_reference(const cv::Mat& gray,
+                                                   const std::vector<Detection>& expected) {
+        // Scheduled discovery still reads the full current input independently. Agreement
+        // allows reuse of the empty background without capturing a frame containing tags.
+        this->reset_ordinary_history();
+        auto current = this->detect_ordinary(gray, true);
+        this->noise_age_ = 0;
+        if (!same_noise_observations(expected, current))
+            this->reset_noise_reference();
+        return current;
+    }
+
+    static bool same_noise_observations(const std::vector<Detection>& expected,
+                                        const std::vector<Detection>& current) {
+        if (expected.size() != current.size())
+            return false;
+        std::vector<bool> matched(current.size());
+        for (const auto& tag : expected) {
+            std::size_t index = 0;
+            for (; index < current.size(); ++index) {
+                const auto& candidate = current[index];
+                if (!matched[index] && candidate.id_ == tag.id_ &&
+                    detail::close_quad(tag.corners_px_, candidate.corners_px_, 1.5F, 3.F, false))
+                    break;
+            }
+            if (index == current.size())
+                return false;
+            matched[index] = true;
+        }
+        return true;
+    }
+
+    bool eligible_for_noise_reference(const cv::Mat& gray, const SceneProfile& scene) const {
+        if (!this->noise_reference_ || gray.cols % 8 || gray.rows % 8 ||
+            gray.total() < this->settings_.noisy_reference_->minimum_frame_pixels_ ||
+            gray.total() > this->settings_.noisy_reference_->maximum_frame_pixels_)
+            return false;
+        namespace noise_grid = cpu::detail::noise_grid;
+        return scene.noisy_matte ||
+               (!scene.two_cell_field && !scene.light_surround &&
+                noise_grid::has_matte_surround(gray,
+                                               kNoiseReferenceOptions.moderate_surround_range_) &&
+                noise_grid::distributed_read_noise(
+                        gray, kNoiseReferenceOptions.moderate_minimum_residual_));
+    }
+
+    void reset_noise_reference() noexcept {
+        if (this->noise_reference_)
+            this->noise_reference_->reset();
+        this->noise_age_ = 0;
+    }
+
     std::vector<Detection> detect_standard(const cv::Mat& gray, const SceneProfile& scene) {
         const bool isolated_field =
                 scene.smooth_ink && !scene.midtone_edges && !scene.light_surround;
@@ -683,7 +1032,9 @@ private:
                 previous_ = large;
                 motion_.reset();
                 frame_ = 0;
-                detail::refine_large_tags(gray, large, settings_.large_tag_refinement_, true);
+                const auto& refinement = this->settings_.large_tag_refinement_;
+                detail::refine_large_tags(gray, large, refinement, true,
+                                          refinement.board_scanline_spacing_px_);
                 return large;
             }
         }
@@ -714,11 +1065,20 @@ private:
         bool reliable_overlap = false;
         const bool localized =
                 motion_.update(gray, frame_ == 0, translation, regions, &reliable_overlap);
+        localized_last_ = localized && reliable_overlap;
+        const bool compact =
+                localized_last_ && this->compact_prints_ && this->compact_prints_->eligible(gray);
         std::vector<Detection> tags;
         if (localized) {
             const bool one_change = regions.size() == 1;
-            for (const auto& region : regions)
+            for (const auto& region : regions) {
+                const auto count = tags.size();
                 verify(gray, region, tags);
+                if (compact && tags.size() == count)
+                    merge(tags, this->compact_prints_->find(gray, region), region.tl());
+                if (reliable_overlap && this->repeated_field_)
+                    this->repeated_field_->recover_registered(gray, region, previous_, tags);
+            }
             verify_tracks(gray, translation, regions, tags);
             merge(tags, entry_.detect(gray, translation));
             const auto& retry = this->settings_.stationary_patch_retry_;
@@ -751,6 +1111,13 @@ private:
         for (auto& tag : tags) {
             if (tags.size() >= settings_.dense_count_)
                 break;
+            if (compact &&
+                std::none_of(tags.begin(), tags.end(),
+                             [&](const Detection& other) {
+                                 return &other != &tag && other.id_ == tag.id_;
+                             }) &&
+                this->compact_prints_->refine(gray, tag))
+                continue;
             const auto& q = tag.corners_px_;
             if (localized || std::max(detail::length(q[0] - q[1]), detail::length(q[1] - q[2])) >
                                      settings_.full_frame_alignment_side_px_)
@@ -1054,10 +1421,27 @@ private:
         }
     }
 
+    static constexpr cpu::CpuStationaryNoiseOptions kNoiseReferenceOptions{};
     VideoConfig settings_;
+    std::optional<detail::ReturningViews> returning_views_;
+    std::optional<detail::LockedWideSearch> locked_wide_;
+    cv::Size locked_size_;
+    std::vector<Detection> locked_previous_;
+    bool returning_active_ = false;
+    std::optional<detail::RepeatedFieldSearch> repeated_field_;
+    cv::Size field_size_;
+    unsigned field_retry_ = 0;
+    std::optional<detail::CameraPrintSearch> camera_prints_;
     std::optional<detail::StationaryPrintSearch> stationary_;
+    std::optional<cpu::detail::StationaryNoiseSearch> noise_reference_;
+    std::optional<detail::GradientReferenceSearch> gradient_reference_;
+    std::optional<detail::CompactPrintSearch> compact_prints_;
+    int noise_age_ = 0;
     bool textured_background_ = false;
+    bool used_stationary_reference_ = false;
     bool ordinary_history_skipped_ = false;
+    bool camera_active_ = false;
+    bool localized_last_ = false;
     Detector ink_components_{[&] {
         auto config = component_config(settings_);
         config.components_->threshold_ = settings_.midtone_boundary_.luma_threshold_;

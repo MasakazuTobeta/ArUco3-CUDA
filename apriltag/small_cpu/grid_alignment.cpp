@@ -1414,6 +1414,16 @@ float transition_contrast(const cv::Mat& gray, const Grid& cells, const Quad& qu
 
 }  // namespace
 
+bool prefers_grid_transition_fit(const cv::Mat& gray, const Detection& candidate,
+                                 const Detection& incumbent) {
+    Grid cells{};
+    if (candidate.id_ != incumbent.id_ || !canonical_grid(candidate.id_, cells))
+        return false;
+    const float trial = transition_contrast(gray, cells, candidate.corners_px_);
+    const float baseline = transition_contrast(gray, cells, incumbent.corners_px_);
+    return trial > baseline;
+}
+
 bool try_fit_sharp_border(const cv::Mat& gray, Quad& corners) {
     std::array<BorderLine, 4> edges;
     for (int i = 0; i < 4; ++i)
@@ -1435,10 +1445,13 @@ bool align_smooth_grid(const cv::Mat& gray, Detection& tag, int contrast, int mi
     Grid cells{};
     auto trial = tag.corners_px_;
     if (!canonical_grid(tag.id_, cells) ||
-        !fit_sharp_grid(gray, cells, 0, trial, false, contrast, EdgeProfile::smooth) ||
-        !verify_payload(gray, trial, tag.id_, 26, contrast, 1))
+        !fit_sharp_grid(gray, cells, 0, trial, false, contrast, EdgeProfile::smooth))
+        return false;
+    const auto corrected = verify_payload(gray, trial, tag.id_, 26, contrast, 1);
+    if (!corrected)
         return false;
     tag.corners_px_ = trial;
+    tag.corrected_bits_ = *corrected;
     return true;
 }
 

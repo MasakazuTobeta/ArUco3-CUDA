@@ -69,13 +69,23 @@ void translated_regions() {
         bool overlap = true;
         require(!regions.update(original, false, shift, changes, &overlap) && !overlap,
                 "first frame already has a motion reference");
-        cv::Mat next;
+        cv::Mat padded(original.rows + 7, original.cols + 13, CV_8UC1, cv::Scalar(17));
+        cv::Mat next = padded(cv::Rect(8, 4, original.cols, original.rows));
         cv::Matx23d affine(1, 0, expected.x, 0, 1, expected.y);
         cv::warpAffine(original, next, affine, original.size(), cv::INTER_NEAREST,
                        cv::BORDER_REPLICATE);
         require(regions.update(next, false, shift, changes, &overlap) && overlap &&
                         shift == expected && changes.empty(),
                 "translation caused a spurious crop");
+        cv::Mat continued;
+        cv::warpAffine(next, continued, affine, next.size(), cv::INTER_NEAREST,
+                       cv::BORDER_REPLICATE);
+        require(regions.follows_registered_view(continued),
+                "established translation did not predict the current view");
+        continued(cv::Rect(0, 0, continued.cols / 2, continued.rows / 2)).setTo(0);
+        require(!regions.follows_registered_view(continued) &&
+                        !regions.follows_registered_view(continued(cv::Rect(0, 0, 128, 128))),
+                "registered view accepted a broken quadrant or a new size");
         const cv::Rect target(300, 220, 34, 30);
         next(target).setTo(0);
         require(regions.update(next, false, shift, changes) &&
@@ -85,6 +95,8 @@ void translated_regions() {
         require(!regions.update(next(cv::Rect(0, 0, 128, 128)), false, shift, changes, &overlap) &&
                         !overlap && shift == cv::Point(),
                 "size change reused previous coordinates");
+        regions.reset();
+        require(!regions.follows_registered_view(next), "reset retained a registration");
     }
 }
 
@@ -347,6 +359,19 @@ void binary_corner_accuracy() {
             fit.id_ = 0;
             for (int i = 0; i < 4; ++i)
                 fit.corners_px_[i] = truth[i] + cv::Point2f(i % 2 ? .43F : -.32F, .37F);
+            auto precise = fit, shifted = fit, wrong_id = fit;
+            precise.corners_px_ = truth;
+            shifted.corners_px_ = truth;
+            for (auto& corner : shifted.corners_px_)
+                corner += cv::Point2f(3.F, -2.F);
+            ++wrong_id.id_;
+            using aruco3cuda::apriltag_small_cpu::detail::prefers_grid_transition_fit;
+            require(prefers_grid_transition_fit(frame, precise, shifted) &&
+                            prefers_grid_transition_fit(frame.clone(), precise, shifted) &&
+                            !prefers_grid_transition_fit(frame, shifted, precise) &&
+                            !prefers_grid_transition_fit(frame, precise, precise) &&
+                            !prefers_grid_transition_fit(frame, precise, wrong_id),
+                    "native grid evidence did not distinguish two same-location fits");
             auto rough = fit;
             rough.corners_px_[2] += cv::Point2f(2.7F, -2.1F);
             require(try_align_sharp_grid(frame, rough),

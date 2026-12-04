@@ -139,15 +139,20 @@ int minimum_lane(__m256i samples) {
     return _mm_extract_epi16(_mm_minpos_epu16(lanes), 0);
 }
 
-void pack_tile_pair(const cv::Mat& image, int x, int y, int rows,
-                    const CpuNativeTileOptions& options, std::uint64_t* output, int row_words) {
-    // On x86 the low byte of each 16-bit lane contains an even-column sample.
+template <int kWords, bool kFullTile>
+void pack_avx2_tile_words(const cv::Mat& image, int x, int y, int rows,
+                          const CpuNativeTileOptions& options, std::uint64_t* output,
+                          int row_words) {
     const auto low_byte = _mm256_set1_epi16(255);
-    __m256i lowest[2] = {low_byte, low_byte};
-    __m256i highest[2] = {};
-    for (int j = 0; j < rows; j += 4) {
+    __m256i lowest[2 * kWords], highest[2 * kWords];
+    for (int half = 0; half < 2 * kWords; ++half) {
+        lowest[half] = low_byte;
+        highest[half] = _mm256_setzero_si256();
+    }
+    const int row_count = kFullTile ? 32 : rows;
+    for (int j = 0; j < row_count; j += 4) {
         const auto* row = image.ptr<std::uint8_t>(y + j) + x;
-        for (int half = 0; half < 2; ++half) {
+        for (int half = 0; half < 2 * kWords; ++half) {
             const auto pixels =
                     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 32 * half));
             const auto samples = _mm256_and_si256(pixels, low_byte);
@@ -155,33 +160,36 @@ void pack_tile_pair(const cv::Mat& image, int x, int y, int rows,
             highest[half] = _mm256_max_epu16(highest[half], samples);
         }
     }
-    const auto exclusive_limit = [&](int half) {
-        const int low = minimum_lane(lowest[half]);
-        const int high = 255 - minimum_lane(_mm256_xor_si256(highest[half], low_byte));
-        return threshold_for_range(low, high, options) + 1;
-    };
-    const int left = exclusive_limit(0), right = exclusive_limit(1);
-    if (left == 0 && right == 0) {
-        for (int j = 0; j < rows; j += 2)
-            output[static_cast<std::size_t>(j / 2) * row_words] = 0;
-        return;
+    bool needed[kWords];
+    __m256i limit[2 * kWords];
+    for (int word = 0; word < kWords; ++word) {
+        needed[word] = false;
+        for (int half = 2 * word; half < 2 * (word + 1); ++half) {
+            const int low = minimum_lane(lowest[half]);
+            const int high = 255 - minimum_lane(_mm256_xor_si256(highest[half], low_byte));
+            const int level = threshold_for_range(low, high, options) + 1;
+            needed[word] |= level != 0;
+            limit[half] = _mm256_set1_epi8(static_cast<char>(level ^ 128));
+        }
     }
     // Signed byte comparison after flipping the sign bit implements unsigned less-than.
     const auto bias = _mm256_set1_epi8(static_cast<char>(128));
-    const auto left_limit = _mm256_set1_epi8(static_cast<char>(left ^ 128));
-    const auto right_limit = _mm256_set1_epi8(static_cast<char>(right ^ 128));
-    for (int j = 0; j < rows; j += 2) {
+    for (int j = 0; j < row_count; j += 2) {
         const auto* top = image.ptr<std::uint8_t>(y + j) + x;
-        const auto* bottom = image.ptr<std::uint8_t>(std::min(y + j + 1, image.rows - 1)) + x;
-        const auto pack = [&](int offset, __m256i limit) {
-            const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(top + offset));
-            const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bottom + offset));
+        const int second_y = kFullTile ? y + j + 1 : std::min(y + j + 1, image.rows - 1);
+        const auto* bottom = image.ptr<std::uint8_t>(second_y) + x;
+        const auto pack = [&](int half) {
+            const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(top + 32 * half));
+            const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bottom + 32 * half));
             const auto darker = _mm256_xor_si256(_mm256_min_epu8(a, b), bias);
-            const auto below = _mm256_cmpgt_epi8(limit, darker);
+            const auto below = _mm256_cmpgt_epi8(limit[half], darker);
             return static_cast<std::uint32_t>(_mm256_movemask_epi8(below));
         };
-        output[static_cast<std::size_t>(j / 2) * row_words] =
-                (std::uint64_t(pack(32, right_limit)) << 32) | pack(0, left_limit);
+        auto* dest = output + static_cast<std::size_t>(j / 2) * row_words;
+        for (int word = 0; word < kWords; ++word) {
+            dest[word] =
+                    needed[word] ? (std::uint64_t(pack(2 * word + 1)) << 32) | pack(2 * word) : 0;
+        }
     }
 }
 #endif
@@ -214,8 +222,15 @@ cv::Size NativeTileMask::build(const cv::Mat& image, const CpuNativeTileOptions&
             for (; word < words; ++word)
                 pack_tile_words<1, false>(image, 64 * word, y, rows, options, first + word, words);
 #else
-            for (int x = 0; x < size.width; x += 64)
-                pack_tile_pair(image, x, y, rows, options, first + x / 64, words);
+            int word = 0;
+            if (rows == 32) {
+                for (; word + 1 < words; word += 2)
+                    pack_avx2_tile_words<2, true>(image, 64 * word, y, rows, options, first + word,
+                                                  words);
+            }
+            for (; word < words; ++word)
+                pack_avx2_tile_words<1, false>(image, 64 * word, y, rows, options, first + word,
+                                               words);
 #endif
             continue;
         }

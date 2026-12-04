@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <algorithm>
-#include "cpu_distant_print_search.hpp"
+#include "cpu_distant_print_bands.hpp"
 #include "cpu_gray_bits.hpp"
+
+#include <algorithm>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -11,7 +12,8 @@ namespace {
 using Word = std::uint64_t;
 
 // Zero guard words let paired edges cross a 64-pixel boundary.
-void pack_dark_row(const std::uint8_t* pixels, int width, int threshold, std::vector<Word>& row) {
+inline void pack_dark_row(const std::uint8_t* pixels, int width, int threshold,
+                          std::vector<Word>& row) {
     row.assign(static_cast<std::size_t>((width + 63) / 64) + 2, 0);
     int x = 0;
 #if defined(__aarch64__) && defined(__AARCH64EL__)
@@ -41,16 +43,16 @@ void pack_dark_row(const std::uint8_t* pixels, int width, int threshold, std::ve
         row[x / 64 + 1] |= Word(pixels[x] < threshold) << (x % 64);
 }
 
-Word leading(const std::vector<Word>& row, int i) {
+inline Word leading(const std::vector<Word>& row, int i) {
     return row[i] & ~((row[i] << 2) | (row[i - 1] >> 62));
 }
-Word trailing(const std::vector<Word>& row, int i) {
+inline Word trailing(const std::vector<Word>& row, int i) {
     return row[i] & ~((row[i] >> 2) | (row[i + 1] << 62));
 }
-Word adjacent(Word edges) {
+inline Word adjacent(Word edges) {
     return edges | (edges << 1) | (edges >> 1);
 }
-int first_bit(Word bits) {
+inline int first_bit(Word bits) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctzll(bits);
 #else
@@ -62,7 +64,7 @@ int first_bit(Word bits) {
     return i;
 #endif
 }
-int population(unsigned bits) {
+inline int population(unsigned bits) {
     int count = 0;
     while (bits) {
         bits &= bits - 1;
@@ -72,8 +74,8 @@ int population(unsigned bits) {
 }
 
 // Find opposite outward grayscale transitions above and below the proposed row.
-bool vertical_bounds(const cv::Mat& image, int center, int y, int width,
-                     const CpuDistantPrintOptions& options, int& top, int& bottom) {
+inline bool vertical_bounds(const cv::Mat& image, int center, int y, int width,
+                            const CpuDistantPrintOptions& options, int& top, int& bottom) {
     const int nearest = std::max(3, width / 4), furthest = std::min(39, 2 * width + 3);
     int above = 0, below = 0;
     const auto edge = [&](int inner, int outer) {
@@ -96,8 +98,8 @@ bool vertical_bounds(const cv::Mat& image, int center, int y, int width,
     return true;
 }
 
-bool supports_print(const cv::Mat& image, int left, int right, int top, int bottom,
-                    const CpuDistantPrintOptions& options) {
+inline bool supports_print(const cv::Mat& image, int left, int right, int top, int bottom,
+                           const CpuDistantPrintOptions& options) {
     const int width = right - left, height = bottom - top, gradient = options.border_edge_contrast_;
     int votes = 0;
     for (int k = 1; k <= 3; ++k) {
@@ -143,17 +145,19 @@ bool supports_print(const cv::Mat& image, int left, int right, int top, int bott
     return std::min(horizontal, vertical) >= 2 && ink >= 2 && ink <= 14 && outer_light >= 4 &&
            inner_dark >= 7;
 }
+
 }  // namespace
 
-void CpuDistantPrintSearch::find_band_windows(const cv::Mat& image) {
-    const auto& config = this->options();
+void DistantPrintBands::find(const cv::Mat& image, const CpuDistantPrintOptions& config,
+                             const std::vector<std::pair<int, int>>& bands,
+                             std::vector<cv::Rect>& windows) {
     const int words = (image.cols + 63) / 64;
     this->starts_.assign(words + 2, 0);
     this->ends_.assign(words + 2, 0);
     this->covered_.create((image.rows + 3) / 4, (image.cols + 3) / 4, CV_8U);
     this->covered_.setTo(0);
     for (int y = 4; y + 4 < image.rows; y += config.row_stride_px_) {
-        if (std::none_of(this->bands_.begin(), this->bands_.end(),
+        if (std::none_of(bands.begin(), bands.end(),
                          [y](const auto& band) { return y >= band.first && y <= band.second; }))
             continue;
         for (int k = 0; k < 3; ++k)
@@ -189,9 +193,9 @@ void CpuDistantPrintSearch::find_band_windows(const cv::Mat& image) {
                         !supports_print(image, left, right, top, bottom, config))
                         continue;
                     const int halo = config.band_padding_px_;
-                    this->windows_.push_back(cv::Rect(left - halo, top - halo, width + 2 * halo + 1,
-                                                      bottom - top + 2 * halo + 1) &
-                                             cv::Rect({}, image.size()));
+                    windows.push_back(cv::Rect(left - halo, top - halo, width + 2 * halo + 1,
+                                               bottom - top + 2 * halo + 1) &
+                                      cv::Rect({}, image.size()));
                     const auto occupied =
                             cv::Rect(left / 4, top / 4, (width + 3) / 4, (bottom - top + 3) / 4) &
                             cv::Rect({}, this->covered_.size());
