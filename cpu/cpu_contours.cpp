@@ -16,6 +16,27 @@
 namespace aruco3cuda::cpu::detail {
 namespace {
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+constexpr auto kPathMode = cv::CHAIN_APPROX_SIMPLE;
+#else
+constexpr auto kPathMode = cv::CHAIN_APPROX_NONE;
+#endif
+
+[[maybe_unused]] std::vector<cv::Point> expand_runs(const std::vector<cv::Point>& turns,
+                                                    std::size_t length) {
+    std::vector<cv::Point> full;
+    full.reserve(length);
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        auto point = turns[i];
+        const auto end = turns[(i + 1) % turns.size()];
+        const auto d = end - point;
+        const cv::Point step{(d.x > 0) - (d.x < 0), (d.y > 0) - (d.y < 0)};
+        for (; point != end; point += step)
+            full.push_back(point);
+    }
+    return full;
+}
+
 // Short runs benefit from visiting transitions in bit order; the byte scanner
 // skips long quiet stretches cheaply. Sample the current mask to choose between
 // equivalent scans without keeping any state from another frame.
@@ -40,19 +61,22 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
                                    int longest, std::size_t minimum, std::size_t maximum,
                                    std::vector<std::vector<cv::Point2f>>& candidates,
                                    std::vector<std::vector<cv::Point>>& contours) {
-    if (trace.size() > 1U && trace.back() == trace.front()) {
-        trace.pop_back();
+    std::size_t length;
+    if constexpr (kPathMode == cv::CHAIN_APPROX_SIMPLE) {
+        length = this->scanner_.run_perimeter();
+    } else {
+        if (trace.size() > 1U && trace.back() == trace.front())
+            trace.pop_back();
+        length = trace.size();
     }
-    const std::size_t length = trace.size();
     if (length < minimum || length > maximum) {
         return;
     }
     const double epsilon = static_cast<double>(length) * config.polygonal_approx_accuracy_rate_;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    // Consecutive points are unit steps, so paths of this length also meet
-    // the signed integer distance bound for the exact approximation.
+#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__AVX2__)
+    // The unit-step perimeter bounds every coordinate difference in the approximation.
     constexpr int maximum_fast_chain = 2048;
-    if (length >= 4 && length <= static_cast<std::size_t>(maximum_fast_chain)) {
+    if (trace.size() >= 4 && length <= static_cast<std::size_t>(maximum_fast_chain)) {
         if (!apriltag_small_cpu::detail::approximate_closed_bounded<4, 4, maximum_fast_chain>(
                     trace, epsilon, this->approximation_))
             return;
@@ -82,7 +106,10 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
                                         static_cast<float>(this->approximation_[corner].y));
     }
     candidates.push_back(std::move(candidate));
-    contours.push_back(trace);
+    if constexpr (kPathMode == cv::CHAIN_APPROX_SIMPLE)
+        contours.push_back(expand_runs(trace, length));
+    else
+        contours.push_back(trace);
 }
 
 void ContourWorkspace::append(const cv::Mat& binary, const DetectorConfig& config,
@@ -105,9 +132,9 @@ void ContourWorkspace::append(const cv::Mat& binary, const DetectorConfig& confi
         this->append_quad(trace, config, longest, minimum, maximum, candidates, contours);
     };
     if (minimum > 4U && has_short_runs(binary, packed_transition_fraction))
-        this->scanner_.for_each<cv::CHAIN_APPROX_NONE, true, true, 0>(binary, true, accept);
+        this->scanner_.for_each<kPathMode, true, true, 0>(binary, true, accept);
     else
-        this->scanner_.for_each<cv::CHAIN_APPROX_NONE>(binary, minimum > 1U, accept);
+        this->scanner_.for_each<kPathMode>(binary, minimum > 1U, accept);
     // The original finder returns reverse discovery order. Filter first and
     // reverse only this call's appended range to preserve both ordering and ownership.
     std::reverse(candidates.begin() + static_cast<std::ptrdiff_t>(start_candidates),

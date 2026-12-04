@@ -38,10 +38,12 @@ contrast thresholds and work limits. [Options](cpu_returning_view_search.hpp) ·
   A speculative early read never becomes the complete reference for a later
   visit.
 
-The Arm NEON change mask packs 16 comparisons at a time and preserves the
-3×3 median’s replicated edges. SIMD
-implementations of the guide, threshold and crop filters retain the scalar
-rounding and the image or crop boundary. [Formal measurements and correctness checks](../docs/measurements/2026-12-02-aruco-napa/streamed-guide-hosts.md)
+For the current guide, NEON and AVX2 pack four adjacent 16-pixel tiles into
+one 64-bit threshold mask per row. Each tile keeps its own cutoff, and a
+negative cutoff selects no pixels. A partial word uses the existing tile
+loop. The separate change mask preserves the 3×3 median’s replicated edges.
+The guide, threshold and crop filters retain scalar rounding at image and
+crop boundaries. [Camera-cut throughput and latency](../docs/measurements/2026-12-04-aruco-accuracy/README.md#one-core-throughput)
 
 ## Goals
 

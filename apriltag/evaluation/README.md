@@ -53,6 +53,52 @@ grayscale with Pillow (tested with 10.2.0).
 python3 apriltag/evaluation/field_corpus.py /path/to/apriltag/test/data build/field-corpus
 ```
 
+### Field corner coordinates
+
+The 47 Swarmathon reference quads use the upper-left **corner** of pixel (0,0)
+as the origin. AprilRobotics generated these regression coordinates at full
+resolution with edge refinement disabled. The corpus converter reorders the
+four corners and preserves their values. [Upstream coordinate convention](https://github.com/AprilRobotics/apriltag/blob/efa633d9dc6f4ee33bb79b0592250f4aa71e90a8/apriltag_detect.docstring#L43-L50) · [Reference generation change](https://github.com/AprilRobotics/apriltag/commit/a626ccede88315541b8c5c3eaac25d19207daad7) · [Corpus converter and input hashes](field_corpus.py)
+
+Three binary tag36h11 ID 17 prints on white 384 × 320 rasters checked the
+adapters independently. The black squares had left/top edges at (54,56),
+(69,67) and (84,78) and sides of 96, 128 and 160 pixels. The pinned upstream
+detector placed each coordinate within 0.009 px of the physical edge.
+OpenCV 4.14.0 with native-resolution AprilTag refinement agreed within
+0.000004 px. The project and NAPA 0.6.1 agreed within 0.00023 px after
+adding 0.5 to both coordinates. cuAprilTags returned the centers of the
+outermost black pixels. The same translation aligned its centroid and
+preserved its measured one-pixel shorter side.
+
+To reproduce the field comparison, supply the ordered project executable,
+OpenCV sequence executable, cuAprilTags executable and scorer. The first
+command pins both CPU detectors to the same core. The second scores those
+observations alongside the other two references. The regenerated manifest
+preserves all three image hashes and all 47 quads. The historical manifest
+also recorded image dimensions and has a different file hash. Generate both
+outputs below from the same manifest.
+
+```bash
+python3 apriltag/evaluation/field_corpus.py "$APRILTAG_SRC/test/data" build/field
+taskset -c "$CORE" python3 apriltag/benchmark/compare_napa_cpu.py \
+  build/field/manifest.json --native "$PROJECT" --scorer "$SCORER" \
+  --search aruco-video-returning-views --stride 0 --napa-min-tag-px 22 \
+  --napa-max-detections 64 --warmup 2 --passes 5 --repeats 5 --out build/field-pairs
+python3 apriltag/benchmark/compare_video_quality.py build/field/manifest.json \
+  build/field-pairs --opencv "$OPENCV" --nvidia "$CUAPRILTAGS" --scorer "$SCORER" \
+  --labels incomplete --label-origin pixel-corner --out build/field-quality
+```
+
+In `build/field-quality/summary.json`, the top-level comparisons preserve the
+unshifted API coordinates. Use `origin_aligned.comparisons` for errors in the
+reference coordinate system. Both apply the same checks for reference-only
+positions, ID and orientation, and shared-corner RMSE. With incomplete field
+labels, additional detections have unknown false-positive status.
+
+The FRC comparisons also use pixel-corner coordinates. The dataset generator
+copies corners from `pupil-apriltags 1.0.4.post11`, whose binding preserves the
+native half-integer pixel centers. [Native sampler](https://github.com/pupil-labs/apriltags-source/blob/1a0d17fb4031d70fca303d81c494fad7cfdcf0d8/apriltag.c#L507-L517) · [Python binding](https://github.com/pupil-labs/apriltags/blob/f5334c6e007dc7256386e30e948d63fef5dbc264/src/pupil_apriltags/bindings.py#L492-L501) · [FRC annotation generator](https://github.com/willtoth/apriltag_dataset/blob/41043c21abe310df9c367be40048911ceb4a9e77/src/apriltag_dataset/detect.py#L48-L62)
+
 ## Goals
 
 Collect observations with the [CPU comparison](../cpu/observe.py) or

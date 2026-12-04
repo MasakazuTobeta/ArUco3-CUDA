@@ -10,6 +10,7 @@
 namespace aruco3cuda::cpu::detail {
 
 struct DistantPrintRegions;
+struct RepeatedPrintProposals;
 
 /// Check exposure thresholds, strides and optional tile limits.
 /// @param options Proposed CPU exposure settings.
@@ -35,7 +36,7 @@ public:
     void find(const cv::Mat& image, const CpuExposureBracketOptions& options, int cells_across,
               int border_cells, std::vector<std::vector<cv::Point2f>>& candidates,
               std::vector<std::vector<cv::Point>>& contours, DistantPrintRegions* regions = nullptr,
-              const std::vector<std::array<cv::Point2f, 4>>* known = nullptr);
+              RepeatedPrintProposals* repeated = nullptr);
 
 private:
     apriltag_small_cpu::detail::ComponentCandidates components_;

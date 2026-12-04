@@ -96,6 +96,7 @@ __attribute__((target("arch=armv8.2-a+sve"))) void pack_native_stride_two(
         const auto* input = gray.ptr<std::uint8_t>(2 * y);
         auto* output = reinterpret_cast<std::uint8_t*>(packed.data() + std::size_t(y) * words);
         int x = 0;
+#pragma GCC unroll 4
         for (; gray.cols - x >= 2 * lanes; x += 2 * lanes) {
             const auto a = svcmple_n_u8(active, svld1_u8(active, input + x), level);
             const auto b = svcmple_n_u8(active, svld1_u8(active, input + x + lanes), level);
@@ -116,28 +117,86 @@ __attribute__((target("arch=armv8.2-a+sve"))) void pack_native_stride_two(
 #endif
 
 #if defined(__x86_64__) && defined(__GNUC__)
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__) && defined(__BMI2__)
+#define ARUCO3_USE_AVX512_BYTE_PACK 1
+template <int stride>
+std::uint64_t pack_sample_word(const std::uint8_t* row, int threshold) {
+    const auto level = _mm512_set1_epi8(static_cast<char>(threshold));
+    if constexpr (stride == 2) {
+        // One permutation takes the even pixels from two adjacent input vectors.
+        alignas(64) static constexpr auto indices = [] {
+            std::array<std::uint8_t, 64> lanes{};
+            for (std::size_t i = 0; i < lanes.size(); ++i)
+                lanes[i] = static_cast<std::uint8_t>(2 * i);
+            return lanes;
+        }();
+        const auto samples =
+                _mm512_permutex2var_epi8(_mm512_loadu_si512(row), _mm512_load_si512(indices.data()),
+                                         _mm512_loadu_si512(row + 64));
+        return _mm512_cmple_epu8_mask(samples, level);
+    } else {
+        const auto mask = [&](const std::uint8_t* p) {
+            return _mm512_cmple_epu8_mask(_mm512_loadu_si512(p), level);
+        };
+        if constexpr (stride == 1)
+            return mask(row);
+        std::uint64_t word = 0;
+        for (int i = 0; i < 4; ++i)
+            word |= _pext_u64(mask(row + i * 64), UINT64_C(0x2222222222222222)) << (i * 16);
+        return word;
+    }
+}
+#else
+// Each 16-bit lane starts with a sampled byte. Compare those bytes before
+// narrowing the lanes, then put the packed 64-bit groups back in source order.
+__attribute__((target("avx2,bmi2"))) std::uint32_t even_sample_mask(const std::uint8_t* row,
+                                                                    __m256i exclusive_limit) {
+    const auto compare = [&](const std::uint8_t* p) __attribute__((target("avx2,bmi2"))) {
+        const auto pixels = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        return _mm256_cmpgt_epi16(exclusive_limit,
+                                  _mm256_and_si256(pixels, _mm256_set1_epi16(255)));
+    };
+    const auto packed = _mm256_packs_epi16(compare(row), compare(row + 32));
+    const auto ordered = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+    return static_cast<std::uint32_t>(_mm256_movemask_epi8(ordered));
+}
+
+#endif
+
 template <int stride>
 __attribute__((target("avx2,bmi2"))) void pack_stride_x86(const cv::Mat& gray, int threshold,
                                                           std::vector<std::uint64_t>& bits) {
     static_assert(stride == 1 || stride == 2 || stride == 4);
     constexpr int center = (stride - 1) / 2;
     constexpr int block = 64 * stride;
-    constexpr std::uint64_t selected = stride == 1   ? UINT64_MAX
-                                       : stride == 2 ? UINT64_C(0x5555555555555555)
-                                                     : UINT64_C(0x2222222222222222);
     const int height = (gray.rows + stride - 1) / stride;
     const int words = (gray.cols + block - 1) / block;
     bits.resize(std::size_t(words) * height);
+#if !defined(ARUCO3_USE_AVX512_BYTE_PACK)
+    constexpr std::uint64_t selected = stride == 1   ? UINT64_MAX
+                                       : stride == 2 ? UINT64_C(0x5555555555555555)
+                                                     : UINT64_C(0x2222222222222222);
     const auto level = _mm256_set1_epi8(static_cast<char>(threshold));
+#endif
     for (int y = 0; y < height; ++y) {
         const auto* row = gray.ptr<std::uint8_t>(std::min(stride * y + center, gray.rows - 1));
         auto* output = bits.data() + std::size_t(words) * y;
+#if defined(ARUCO3_USE_AVX512_BYTE_PACK)
+        const auto full = [&](const std::uint8_t* first) {
+            return pack_sample_word<stride>(first, threshold);
+        };
+#else
         const auto mask = [&](const std::uint8_t* p) __attribute__((target("avx2,bmi2"))) {
             const auto samples = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
             return static_cast<std::uint32_t>(_mm256_movemask_epi8(
                     _mm256_cmpeq_epi8(_mm256_min_epu8(samples, level), samples)));
         };
         const auto full = [&](const std::uint8_t* first) __attribute__((target("avx2,bmi2"))) {
+            if constexpr (stride == 2) {
+                const auto limit = _mm256_set1_epi16(static_cast<short>(threshold + 1));
+                return std::uint64_t(even_sample_mask(first, limit)) |
+                       (std::uint64_t(even_sample_mask(first + 64, limit)) << 32);
+            }
             std::uint64_t word = 0;
             for (int i = 0; i < stride; ++i) {
                 const auto* p = first + 64 * i;
@@ -146,9 +205,31 @@ __attribute__((target("avx2,bmi2"))) void pack_stride_x86(const cv::Mat& gray, i
             }
             return word;
         };
+#endif
         int x = 0;
-        for (; gray.cols - x >= block; x += block)
+#if !defined(ARUCO3_USE_AVX512_BYTE_PACK)
+        const auto* ahead = row;
+        if constexpr (stride == 2)
+            ahead = gray.ptr<std::uint8_t>(2 * std::min(y + 2, height - 1));
+#endif
+        for (; gray.cols - x >= block; x += block) {
+#if defined(ARUCO3_USE_AVX512_BYTE_PACK)
+            // Stream future sampled rows into L1. The bottom partial row may be clamped.
+            constexpr int kAheadRows = 8;
+            if (height - y > kAheadRows + 1) {
+                const auto* future = row + gray.step[0] * (stride * kAheadRows) + x;
+                for (int i = 0; i < stride; ++i)
+                    _mm_prefetch(reinterpret_cast<const char*>(future + 64 * i), _MM_HINT_T0);
+            }
+#else
+            if constexpr (stride == 2) {
+                // Bring the two cache lines of the next sampled word into L2.
+                _mm_prefetch(reinterpret_cast<const char*>(ahead + x), _MM_HINT_T1);
+                _mm_prefetch(reinterpret_cast<const char*>(ahead + x + 64), _MM_HINT_T1);
+            }
+#endif
             *output++ = full(row + x);
+        }
         if (x < gray.cols) {
             std::uint64_t tail = 0;
             // An aligned window ending inside the source row covers the last complete samples.
@@ -583,18 +664,20 @@ void ComponentCandidates::extract_impl(const cv::Mat& input, const ComponentConf
             while ((kPacked || previous < previous_end) && this->runs_[previous].end_ < x)
                 ++previous;
             int label = -1;
-            for (int j = previous; (kPacked || j < previous_end) && this->runs_[j].left_ <= end;
-                 ++j) {
-                const int neighbor = this->runs_[j].label_;
-                // Most neighbors are already roots or point directly to one.
-                const int parent = this->parents_[neighbor];
-                const int adjacent = parent == neighbor ? neighbor : this->root(parent);
-                if (label < 0) {
-                    label = adjacent;
-                } else if (adjacent != label) {
-                    this->parents_[adjacent] = label;
-                    this->stats_[label].merge(this->stats_[adjacent]);
+            int j = previous;
+            if ((kPacked || j < previous_end) && this->runs_[j].left_ <= end) {
+                label = this->runs_[j++].label_;
+                for (; (kPacked || j < previous_end) && this->runs_[j].left_ <= end; ++j) {
+                    const int neighbor = this->runs_[j].label_;
+                    if (neighbor == label)
+                        continue;
+                    label = this->root(label);
+                    const int adjacent = this->root(neighbor);
+                    if (adjacent != label)
+                        this->parents_[adjacent] = label;
                 }
+                // Only the last overlapping run can reach the next run in this row.
+                previous = j - 1;
             }
             if (label < 0) {
                 if constexpr (kInput == Input::packed) {
@@ -653,6 +736,15 @@ void ComponentCandidates::extract_impl(const cv::Mat& input, const ComponentConf
         previous_end = static_cast<int>(this->runs_.size());
     }
 
+    // Runs accumulate statistics on their provisional label. Merge each label's
+    // contribution once, after all connections between adjacent rows are known.
+    for (int i = 0; i < static_cast<int>(this->parents_.size()); ++i) {
+        if (this->parents_[i] != i) {
+            const int root = this->root(i);
+            this->parents_[i] = root;
+            this->stats_[root].merge(this->stats_[i]);
+        }
+    }
     if (supplemental) {
         supplemental->polygons_.clear();
         supplemental_envelopes_.clear();
@@ -688,8 +780,6 @@ void ComponentCandidates::extract_impl(const cv::Mat& input, const ComponentConf
         this->envelopes_.resize(count);
     for (int i = 0; i < count; ++i)
         this->envelopes_[i].clear();
-    for (int i = 0; i < static_cast<int>(this->parents_.size()); ++i)
-        this->parents_[i] = this->root(i);
     if (kInput == Input::packed && width >= 128) {
         // Parent links have been flattened and are no longer needed by the scan.
         for (auto& label : this->parents_)

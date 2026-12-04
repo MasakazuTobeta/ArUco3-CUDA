@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
 #include <opencv2/objdetect/aruco_detector.hpp>
+#include "cpu_camera_rim.hpp"
 #include "cpu_distant_print_search.hpp"
 #include "cpu_tag36h11_video.hpp"
 
@@ -54,6 +55,72 @@ TEST(CpuDistantPrint, RetainsIndependentSameIdPositionsAndClearsNativeBounds) {
     result.full_frame_ = true;
     search.supplement(frame, result);
     EXPECT_EQ(result.detections_.ids_, (std::vector<int>{13, 13}));
+}
+
+TEST(CpuDistantPrint, ShadowRetryRequiresCurrentCameraEvidence) {
+    const auto options = small_fixture();
+    detail::CpuDistantPrintSearch search(options);
+    cv::Mat storage(149, 235, CV_8U, cv::Scalar(80));
+    const auto image = storage(cv::Rect(7, 3, 216, 140));
+    cv::Mat marker;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11)
+            .generateImageMarker(42, 48, marker);
+    marker.convertTo(marker, CV_8U, 68. / 255., 12.);
+    marker.copyTo(image(cv::Rect(96, 44, 48, 48)));
+    CpuVideoResult current;
+    current.full_frame_ = true;
+    search.observe_camera({12, 85, 115});
+    search.supplement(image, current);
+    ASSERT_EQ(current.detections_.ids_, std::vector<int>{42});
+    search.supplement(image, current);
+    EXPECT_EQ(current.detections_.ids_, std::vector<int>{42});
+    search.begin_frame();
+    current.detections_ = {};
+    search.supplement(image, current);
+    EXPECT_TRUE(current.detections_.ids_.empty());
+    auto invalid = options;
+    invalid.oblique_->shadow_threshold_ = 253;
+    invalid.oblique_->maximum_shadow_luma_ = 255;
+    EXPECT_TRUE(detail::valid_distant_print_options(invalid));
+    EXPECT_NO_THROW({ detail::CpuDistantPrintSearch upper(invalid); });
+    invalid.oblique_->shadow_threshold_ = 254;
+    EXPECT_FALSE(detail::valid_distant_print_options(invalid));
+}
+
+TEST(CpuDistantPrint, RimRefinementUsesVisibleGrayEdgesAndSupportsStridedInput) {
+    const CpuDistantPrintOptions options;
+    cv::Mat storage(173, 241, CV_8U, cv::Scalar(190));
+    auto image = storage(cv::Rect(7, 4, 220, 160));
+    const std::vector<cv::Point2f> seed = {{68, 48}, {135, 50}, {132, 116}, {69, 113}};
+    auto corners = seed;
+    detail::refine_camera_rim(image, 34, corners, options);
+    EXPECT_EQ(corners, seed);
+    cv::Mat marker;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11)
+            .generateImageMarker(34, 64, marker);
+    marker.convertTo(marker, CV_8U, 150. / 255., 40.);
+    marker.copyTo(image(cv::Rect(70, 50, 64, 64)));
+    detail::refine_camera_rim(image, 34, corners, options);
+    const std::vector<cv::Point2f> truth = {
+            {69.5F, 49.5F}, {133.5F, 49.5F}, {133.5F, 113.5F}, {69.5F, 113.5F}};
+    for (std::size_t i = 0; i < 4; ++i)
+        EXPECT_LT(cv::norm(corners[i] - truth[i]), 1.);
+    cv::Mat neighbor;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11)
+            .generateImageMarker(35, 64, neighbor);
+    neighbor.copyTo(image(cv::Rect(141, 50, 64, 64)));
+    auto wrong_id = seed;
+    detail::refine_camera_rim(image, 35, wrong_id, options);
+    EXPECT_EQ(wrong_id, seed);
+    auto rotated = seed;
+    std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+    const auto wrong_rotation = rotated;
+    detail::refine_camera_rim(image, 34, rotated, options);
+    EXPECT_EQ(rotated, wrong_rotation);
+    auto clipped = std::vector<cv::Point2f>{{2, 2}, {50, 2}, {50, 50}, {2, 50}};
+    const auto original = clipped;
+    detail::refine_camera_rim(image, 34, clipped, options);
+    EXPECT_EQ(clipped, original);
 }
 
 TEST(CpuDistantPrint, ChecksConfigurationAndNativeBounds) {

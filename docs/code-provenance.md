@@ -241,6 +241,14 @@ the documented bounds. The Intel BSD-3-Clause source notice is retained in
 the [module license](../apriltag/small_cpu/LICENSE.opencv-approx) and the source
 is listed in `NOTICE`.
 
+### Current-frame repeated-print corners
+
+The CPU repeated-print rim fitter uses the gradient-weighted line and curvature
+model described by the AprilTag detector and implemented in OpenCV's BSD-licensed
+AprilTag source. The seed-localized trace, workspace and corner selection were
+implemented for this project. [Module design](../cpu/cpu_repeated_print_rim.md) ·
+[Pinned OpenCV source](https://github.com/opencv/opencv/blob/0654a42e19215ef25b1d367d822f3c630447e7c7/modules/objdetect/src/aruco/apriltag/apriltag_quad_thresh.cpp)
+
 ## Goals
 
 - Add at least one line of record per implementation PR, keeping the basis explainable after the fact.

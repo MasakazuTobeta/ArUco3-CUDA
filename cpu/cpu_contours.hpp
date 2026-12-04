@@ -41,7 +41,7 @@ private:
                      std::size_t minimum, std::size_t maximum,
                      std::vector<std::vector<cv::Point2f>>& candidates,
                      std::vector<std::vector<cv::Point>>& contours);
-    ContourScanner scanner_;
+    BasicContourScanner<true> scanner_;
     std::vector<cv::Point> approximation_;
 };
 

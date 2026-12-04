@@ -24,15 +24,22 @@
 
 namespace aruco3cuda::cpu::detail {
 
+template <bool kAnchoredRuns>
 /// Trace an isolated binary image and visit its paths in discovery order.
 /// Reverse the collected paths for OpenCV RETR_LIST order.
+/// @tparam kAnchoredRuns Preserve the discovery pixel when compressing straight runs.
 /// Ownership applies to all public member functions. Callers own the source and any saved paths.
 /// Synchronization applies to all public member functions. Calls run on the caller's thread and
 /// each concurrent caller needs its own scanner.
 /// Example input is a threshold image containing separated printed borders.
 /// Example output is the sequence of outer and inner paths passed to a callback.
-class ContourScanner {
+class BasicContourScanner {
 public:
+    /// Unit-step perimeter of the anchored run path in the current callback.
+    /// @return One for an isolated foreground pixel, or the number of steps to closure.
+    /// Example input is the outline of a solid 5 by 5 square. Example output is 16.
+    std::size_t run_perimeter() const { return this->run_perimeter_; }
+
     template <cv::ContourApproximationModes approximation, bool packed_scan = false,
               bool skip_single_pixel_holes = false, int kMinimumPackedColumns = 640, class Consumer>
     /// Scan the image with full points or with straight runs compressed to their ends.
@@ -66,7 +73,7 @@ public:
         }
 #endif
         for (int row = 1; row < this->padded_.rows - 1; ++row) {
-            std::uint8_t* pixels = this->padded_.ptr<std::uint8_t>(row);
+            std::uint8_t* pixels = this->padded_.template ptr<std::uint8_t>(row);
             for (int column = 1; column < this->padded_.cols - 1;) {
                 column = find_transition(pixels, this->padded_.cols, column, true);
                 if (column >= this->padded_.cols) {
@@ -268,7 +275,7 @@ private:
 #endif
         const int width = this->padded_.cols;
         for (int row = 1; row < this->padded_.rows - 1; ++row) {
-            auto* pixels = this->padded_.ptr<std::uint8_t>(row);
+            auto* pixels = this->padded_.template ptr<std::uint8_t>(row);
             std::uint64_t carry = 0;
             // Tracing marks foreground bytes without changing their occupancy.
             // The transition positions stay valid while each trace updates its visited state.
@@ -309,7 +316,7 @@ private:
         const auto visited_right = vdupq_n_u8(kVisitedRight);
         const int width = this->padded_.cols;
         for (int row = 1; row < this->padded_.rows - 1; ++row) {
-            auto* pixels = this->padded_.ptr<std::uint8_t>(row);
+            auto* pixels = this->padded_.template ptr<std::uint8_t>(row);
             // Visitation changes 255 to 200 or 100, and 200 to 100.
             // Eligibility can only disappear after this word is loaded.
             const auto visit = [&](int x, std::uint64_t starts) {
@@ -464,11 +471,61 @@ private:
         return -1;
     }
 
+    static bool right_mark(int search, int direction) {
+        return search <= 1 || direction + 2 <= search;
+    }
+
+    static void mark_pixel(std::uint8_t* pixel, bool right) {
+        *pixel = right ? kVisitedRight : std::min(*pixel, kVisited);
+    }
+
+    // Preserve the discovery pixel even when it lies on a straight edge. It
+    // fixes the order of tied vertices during the closed polygon approximation.
+    std::size_t trace_runs(std::uint8_t* current, std::ptrdiff_t stride, cv::Point point,
+                           int start_direction) {
+        const auto* start = current;
+        int direction = start_direction;
+        std::size_t perimeter = 0;
+        for (;;) {
+            const int previous = direction;
+            const int search = (previous + 6) & 7;
+            const auto first = this->offsets_[search], second = this->offsets_[search + 1];
+            const auto forward = this->offsets_[previous];
+            const bool straight_mark = right_mark(search, previous);
+            int steps = 0;
+            for (;;) {
+                current += forward;
+                ++steps;
+                // The current leg continues if the two neighbors preceding
+                // its forward neighbor in cyclic search order are empty.
+                if (current[first])
+                    direction = search;
+                else if (current[second])
+                    direction = (search + 1) & 7;
+                else if (current[forward]) {
+                    mark_pixel(current, straight_mark);
+                    if (current == start && previous == start_direction)
+                        return perimeter + steps;
+                    continue;
+                } else
+                    direction = next_direction(current, stride, (previous + 1) & 7);
+                break;
+            }
+            perimeter += steps;
+            mark_pixel(current, right_mark(search, direction));
+            if (current == start && direction == start_direction)
+                return perimeter;
+            point.x += steps * kDx[previous];
+            point.y += steps * kDy[previous];
+            this->trace_.push_back(point);
+        }
+    }
+
     template <cv::ContourApproximationModes approximation>
     bool trace_one(int row, int column, bool external) {
         this->trace_.clear();
         int x = column, y = row;
-        auto* current = this->padded_.ptr<std::uint8_t>(row) + column;
+        auto* current = this->padded_.template ptr<std::uint8_t>(row) + column;
         const auto* start = current;
         const auto stride = static_cast<std::ptrdiff_t>(this->padded_.step[0]);
         // A hole trace starts only when its first neighbor is northeast.
@@ -479,17 +536,19 @@ private:
         int direction = next_direction(current, stride, search);
         this->trace_.emplace_back(x - 1, y - 1);
         if (direction < 0) {
+            if constexpr (kAnchoredRuns && approximation == cv::CHAIN_APPROX_SIMPLE)
+                this->run_perimeter_ = 1;
             *current = kVisitedRight;
             return true;
         }
         const int start_direction = direction;
-        // Bit d reproduces search <= 1 || d <= search - 2.
-        constexpr std::array<std::uint8_t, 8> right_marks{255, 255, 1, 3, 7, 15, 31, 63};
-        const auto mark = [&] {
-            *current = (right_marks[search] & (1U << direction)) ? kVisitedRight
-                                                                 : std::min(*current, kVisited);
-        };
+        const auto mark = [&] { mark_pixel(current, right_mark(search, direction)); };
         mark();
+        if constexpr (kAnchoredRuns && approximation == cv::CHAIN_APPROX_SIMPLE) {
+            this->run_perimeter_ =
+                    this->trace_runs(current, stride, this->trace_.front(), direction);
+            return true;
+        }
         for (;;) {
             current += this->offsets_[direction];
             x += kDx[direction];
@@ -515,9 +574,12 @@ private:
         }
     }
 
+    std::size_t run_perimeter_ = 0;
     cv::Mat padded_;
     std::array<std::ptrdiff_t, 16> offsets_{};
     std::vector<cv::Point> trace_;
 };
+
+using ContourScanner = BasicContourScanner<false>;
 
 }  // namespace aruco3cuda::cpu::detail

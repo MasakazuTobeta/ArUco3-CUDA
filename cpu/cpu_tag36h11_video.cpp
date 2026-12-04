@@ -324,6 +324,10 @@ Status CpuTag36h11VideoDetector::initialize(const CpuTag36h11VideoOptions& optio
         sparse_board_ = std::move(sparse_board);
         contrast_regions_ = std::move(contrast);
         repeated_prints_ = std::move(repeated);
+        minimum_repeated_count_ =
+                options.repeated_prints_
+                        ? std::size_t(options.repeated_prints_->minimum_follow_count_)
+                        : 0;
         this->camera_reacquisition_ = std::move(reacquisition);
         this->distant_prints_ = std::move(distant);
         photo_prints_ = std::move(photo);
@@ -416,6 +420,8 @@ std::optional<Status> CpuTag36h11VideoDetector::try_established_camera_search(
 Status CpuTag36h11VideoDetector::acquire_cut(const cv::Mat& image, CpuResult& current,
                                              const detail::CameraTexture& texture,
                                              std::string* message) {
+    if (this->distant_prints_)
+        this->distant_prints_->observe_camera(texture);
     if (native_tiles_ && !texture.supports(camera_texture_options_)) {
         const bool dropped = prefer_native_tiles_ && previous_small_count_ != 0 &&
                              texture.supports_exposure_drop(camera_texture_options_);
@@ -603,6 +609,35 @@ Status CpuTag36h11VideoDetector::detect_current(const cv::Mat& image, CpuVideoRe
     const bool use_contrast_regions = search == 2 && contrast_regions_ && valid_gray;
     const bool fine_stationary = search == 0 && stationary_ && valid_gray;
     try {
+        const bool follow_repeated = search == 0 && valid_gray && repeated_prints_ &&
+                                     native_tiles_ && previous_repeated_size_ == image.size();
+        previous_repeated_size_ = {};
+        if (follow_repeated) {
+            // Previous observations select the reader only. Search the whole new frame
+            // for every dictionary ID before adding any verified copies in its occupied band.
+            CpuResult seeds;
+            const auto status =
+                    repeated_prints_->scout(image, detectors_[0]->full_, seeds, message);
+            if (status != Status::kOk) {
+                reset_current();
+                return status;
+            }
+            if (seeds.ids_.size() >= 2 &&
+                std::all_of(seeds.ids_.begin(), seeds.ids_.end(),
+                            [&](int id) { return id == seeds.ids_.front(); })) {
+                const auto prior = seeds.ids_.size();
+                auto extra = repeated_prints_->detect(image, seeds, *native_tiles_, true);
+                append_acquired(std::move(extra), seeds);
+                if (seeds.ids_.size() > prior && seeds.ids_.size() >= minimum_repeated_count_) {
+                    reset_current();
+                    previous_repeated_size_ = image.size();
+                    *out = {};
+                    out->full_frame_ = true;
+                    out->detections_ = std::move(seeds);
+                    return Status::kOk;
+                }
+            }
+        }
         if (medium) {
             if (const auto status = this->try_established_camera_search(image, *out, message))
                 return *status;
@@ -729,6 +764,10 @@ Status CpuTag36h11VideoDetector::detect_current(const cv::Mat& image, CpuVideoRe
             append_acquired(std::move(reads), value.detections_);
             if (!value.full_frame_ && value.detections_.ids_.size() > prior)
                 ++value.roi_count_;
+            const auto& ids = value.detections_.ids_;
+            if (ids.size() > prior && ids.size() >= minimum_repeated_count_ &&
+                std::all_of(ids.begin(), ids.end(), [&](int id) { return id == ids.front(); }))
+                previous_repeated_size_ = image.size();
         };
         const bool registered_eligible = registered_regions_ && valid_gray;
         const auto supplement_compact_board = [&](CpuVideoResult& value) {
@@ -967,6 +1006,7 @@ void CpuTag36h11VideoDetector::reset() noexcept {
 }
 
 void CpuTag36h11VideoDetector::reset_current() noexcept {
+    previous_repeated_size_ = {};
     if (cut_prints_)
         cut_prints_->reset();
     reset_other_searches();

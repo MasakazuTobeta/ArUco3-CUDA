@@ -11,9 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <limits>
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__FAST_MATH__)
+#include <arm_neon.h>
+#define ARUCO3_NEON_NORMAL_MATRIX 1
+#endif
 
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
 #include <immintrin.h>
@@ -38,6 +44,15 @@ namespace {
 constexpr int kGridSide = 8;
 constexpr float kCellWidth = 1.0F / kGridSide;
 constexpr int kSearchLimit = 18;
+
+// AVX2 updates complete four-double groups. Mirroring the upper triangle
+// replaces any extra lanes accumulated before the diagonal.
+#if defined(ARUCO3_FAINT_STRIP_AVX2) && !defined(__AVX512F__) && defined(__GNUC__) && \
+        !defined(__clang__)
+constexpr int kNormalMatrixGroup = 4;
+#else
+constexpr int kNormalMatrixGroup = 1;
+#endif
 
 // Each transition supplies a scalar displacement along its normal in source pixels.
 // Positions are centered and scaled by the tag side for the projective least-squares solve.
@@ -163,6 +178,44 @@ void accumulate_first_pass(const Offsets& offsets, int count, cv::Matx<double, 8
         _mm512_storeu_pd(matrix.val + 8 * k, rows[k]);
     _mm512_storeu_pd(rhs.val, projected);
 }
+#elif defined(ARUCO3_NEON_NORMAL_MATRIX)
+// Two adjacent Jacobian coefficients update two rows of the normal matrix.
+// Only the blocks intersecting the upper triangle contribute to the solve.
+template <int pair>
+void accumulate_row_pair(float64x2_t (&rows)[8][4], float64x2_t (&rhs)[4],
+                         const float64x2_t (&values)[4], const EdgeOffset& edge) {
+    const auto weighted = vmulq_n_f64(values[pair], edge.weight);
+    rhs[pair] = vaddq_f64(rhs[pair], vmulq_n_f64(weighted, edge.offset));
+#pragma GCC unroll 4
+    for (int column = pair; column < 4; ++column) {
+        auto& upper = rows[2 * pair][column];
+        auto& lower = rows[2 * pair + 1][column];
+        upper = vaddq_f64(upper, vmulq_laneq_f64(values[column], weighted, 0));
+        lower = vaddq_f64(lower, vmulq_laneq_f64(values[column], weighted, 1));
+    }
+}
+
+void accumulate_first_pass(const Offsets& offsets, int count, cv::Matx<double, 8, 8>& matrix,
+                           Parameters& rhs) {
+    float64x2_t rows[8][4]{}, projected[4]{};
+    for (int i = 0; i < count; ++i) {
+        const auto& edge = offsets[i];
+        const auto jacobian = edge_jacobian(edge);
+        float64x2_t values[4];
+#pragma GCC unroll 4
+        for (int k = 0; k < 4; ++k)
+            values[k] = vld1q_f64(jacobian.val + 2 * k);
+        accumulate_row_pair<0>(rows, projected, values, edge);
+        accumulate_row_pair<1>(rows, projected, values, edge);
+        accumulate_row_pair<2>(rows, projected, values, edge);
+        accumulate_row_pair<3>(rows, projected, values, edge);
+    }
+    for (int row = 0; row < 8; ++row)
+        for (int k = row / 2; k < 4; ++k)
+            vst1q_f64(matrix.val + 8 * row + 2 * k, rows[row][k]);
+    for (int k = 0; k < 4; ++k)
+        vst1q_f64(rhs.val + 2 * k, projected[k]);
+}
 #endif
 
 bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int passes) {
@@ -170,7 +223,7 @@ bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int 
     for (int pass = 0; pass < passes; ++pass) {
         auto system = cv::Matx<double, 8, 8>::zeros();
         auto rhs = Parameters::all(0);
-#if defined(ARUCO3_FAINT_STRIP_AVX2) && defined(__AVX512F__)
+#if (defined(ARUCO3_FAINT_STRIP_AVX2) && defined(__AVX512F__)) || defined(ARUCO3_NEON_NORMAL_MATRIX)
         if (pass == 0) {
             accumulate_first_pass(offsets, count, system, rhs);
         } else
@@ -180,9 +233,13 @@ bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int 
                 const Parameters jacobian = edge_jacobian(m);
                 const double error = std::abs(double(m.offset) - jacobian.dot(solution));
                 const double weight = double(m.weight) / (pass ? std::max(1.0, error / 0.65) : 1.0);
+#if defined(ARUCO3_FAINT_STRIP_AVX2) && !defined(__AVX512F__) && defined(__GNUC__) && \
+        !defined(__clang__)
+#pragma GCC unroll 8
+#endif
                 for (int j = 0; j < 8; ++j) {
                     rhs[j] += weight * jacobian[j] * double(m.offset);
-                    for (int k = j; k < 8; ++k)
+                    for (int k = j / kNormalMatrixGroup * kNormalMatrixGroup; k < 8; ++k)
                         system(j, k) += weight * jacobian[j] * jacobian[k];
                 }
             }
@@ -356,9 +413,16 @@ __attribute__((target("arch=armv8.2-a+sve"))) inline svfloat32_t strip_mean(svbo
                                                                             svuint32_t a,
                                                                             svuint32_t b,
                                                                             svuint32_t c) {
-    return svdiv_n_f32_x(active,
-                         svcvt_f32_u32_x(active, svadd_u32_x(active, svadd_u32_x(active, a, b), c)),
-                         3.F);
+    // Three Gray8 samples have only 766 possible sums. The caller selects
+    // this table only when the active rounding mode matches its entries.
+    static constexpr auto means = [] {
+        std::array<float, 3 * std::numeric_limits<std::uint8_t>::max() + 1> out{};
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = static_cast<float>(i) / 3.F;
+        return out;
+    }();
+    const auto sum = svadd_u32_x(active, svadd_u32_x(active, a, b), c);
+    return svld1_gather_u32index_f32(active, means.data(), sum);
 }
 
 // Bounds are resolved per lane, including the wider plateau of a blurred edge.
@@ -538,16 +602,17 @@ int measure_x86_strips(const cv::Mat& gray, Point start, float slope, float norm
                                                     _mm512_mul_ps(_mm512_set1_ps(.05F),
                                                                   _mm512_abs_ps(contrast))),
                                       _CMP_LE_OQ));
-    counts.accepted += __builtin_popcount(bits);
-    samples += __builtin_popcount(bits);
-    alignas(64) float values[16];
-    _mm512_store_ps(values, correction);
-    // Keep the scalar order of floating-point accumulation.
-    while (bits) {
-        const auto i = __builtin_ctz(bits);
-        bits &= bits - 1;
-        sum_position += position + i * direction;
-        sum_displacement += values[i];
+    const int count = __builtin_popcount(bits);
+    counts.accepted += count;
+    samples += count;
+    if (count > 0) {
+        // Positions of at most sixteen lanes below 65,536 sum exactly in float.
+        sum_position += static_cast<float>(_mm512_mask_reduce_add_epi32(bits, positions));
+        alignas(64) float values[16];
+        _mm512_store_ps(values, _mm512_maskz_compress_ps(bits, correction));
+        // Compression preserves ascending lane order and the scalar sum's rounding.
+        for (int i = 0; i < count; ++i)
+            sum_displacement += values[i];
     }
     return lanes;
 }
@@ -678,7 +743,7 @@ int measure_x86_strips(const cv::Mat& gray, Point start, float slope, float norm
 [[maybe_unused]] bool can_batch_faint_strips(const cv::Mat& gray) {
 #ifdef ARUCO3_FAINT_STRIP_SVE
     static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) && strip_math_contracts();
-    return sve && gray.rows > 0 &&
+    return sve && std::fegetround() == FE_TONEAREST && gray.rows > 0 &&
            gray.step[0] <= std::numeric_limits<std::uint32_t>::max() / gray.rows;
 #elif defined(ARUCO3_FAINT_STRIP_AVX2)
     static const bool fused = strip_math_contracts();

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
+#include "cpu_camera_rim.hpp"
 #include "geometry.hpp"
 #include "tag_codebook.hpp"
 
@@ -48,6 +49,22 @@ bool supports_component(const cv::Mat& image, cv::Rect box, const CpuDistantPrin
 }  // namespace
 
 bool valid_distant_print_options(const CpuDistantPrintOptions& o) noexcept {
+    if (o.oblique_) {
+        const auto& p = *o.oblique_;
+        if (p.shadow_threshold_ < 1 || p.shadow_threshold_ > 253 ||
+            p.maximum_shadow_luma_ <= p.shadow_threshold_ || p.maximum_shadow_luma_ > 255 ||
+            p.minimum_shadow_edges_per_mille_ < 0 || p.minimum_shadow_edges_per_mille_ > 1000 ||
+            !(p.maximum_shadow_aspect_ >= 1. && p.maximum_shadow_aspect_ < 32768.) ||
+            p.maximum_camera_dark_luma_ < 0 ||
+            p.maximum_camera_dark_luma_ >= p.maximum_camera_bright_luma_ ||
+            p.maximum_camera_bright_luma_ > 255 || p.minimum_camera_span_ < 1 ||
+            p.minimum_camera_span_ > 255 || p.minimum_camera_edges_per_mille_ < 0 ||
+            p.minimum_camera_edges_per_mille_ > 1000 || p.minimum_rim_side_px_ < 8 ||
+            p.maximum_rim_side_px_ < p.minimum_rim_side_px_ || p.maximum_rim_side_px_ > 256 ||
+            !(p.minimum_rim_shift_px_ >= 0.F && p.minimum_rim_shift_px_ <= 8.F) ||
+            !(p.boundary_shift_ratio_ > 0.F && p.boundary_shift_ratio_ <= .25F))
+            return false;
+    }
     if (o.payload_) {
         const auto& p = *o.payload_;
         if (p.minimum_span_ < 1 || p.maximum_span_ < p.minimum_span_ || p.maximum_span_ > 255 ||
@@ -78,6 +95,61 @@ bool valid_distant_print_options(const CpuDistantPrintOptions& o) noexcept {
            valid_texture(o.search_texture_) && valid_texture(o.cut_texture_);
 }
 
+CpuDistantPrintSearch::CpuDistantPrintSearch(const CpuDistantPrintOptions& options)
+    : regions_{options, {}} {
+    if (!options.oblique_)
+        return;
+    DetectorConfig config;
+    CpuOptions search;
+    configure_exposure_bracket(config, search);
+    auto& bracket = *search.exposure_bracket_;
+    bracket.thresholds_[0] = options.oblique_->shadow_threshold_;
+    bracket.thresholds_[1] = std::max(bracket.thresholds_[1], bracket.thresholds_[0] + 1);
+    bracket.thresholds_[2] = std::max(bracket.thresholds_[2], bracket.thresholds_[1] + 1);
+    bracket.mask_count_ = 1;
+    bracket.maximum_component_aspect_ = options.oblique_->maximum_shadow_aspect_;
+    this->shadow_ = std::make_unique<CpuDetector>();
+    std::string message;
+    if (this->shadow_->initialize("DICT_APRILTAG_36h11", config, &message, search) != Status::kOk)
+        throw std::invalid_argument(message);
+}
+
+void CpuDistantPrintSearch::inspect_isolated_print(const cv::Mat& image, CpuResult& result) {
+    if (!this->camera_ || !this->shadow_ || result.ids_.size() > 1)
+        return;
+    const auto& texture = *this->camera_;
+    const auto& config = *this->options().oblique_;
+    if (texture.high_ <= config.maximum_shadow_luma_ &&
+        texture.edges_per_mille_ >= config.minimum_shadow_edges_per_mille_) {
+        cv::Rect band({}, image.size());
+        if (!result.corners_.empty()) {
+            const auto bounds = cv::boundingRect(result.corners_.front());
+            const int margin = std::max(32, 2 * std::max(bounds.width, bounds.height));
+            const int top = std::max(0, bounds.y - margin) & ~3;
+            band.y = top;
+            band.height = std::min(image.rows, bounds.br().y + margin) - top;
+        }
+        CpuResult extra;
+        std::string message;
+        if (this->shadow_->detect(image(band), &extra, &message) != Status::kOk)
+            throw std::runtime_error(message);
+        for (std::size_t i = 0; i < extra.ids_.size(); ++i) {
+            auto& q = extra.corners_[i];
+            for (auto& p : q)
+                p.y += static_cast<float>(band.y);
+            const auto diagonal = q[0] - q[2];
+            if (!occupied(result, (q[0] + q[2]) * .5F, .04F * diagonal.dot(diagonal))) {
+                result.ids_.push_back(extra.ids_[i]);
+                result.corners_.push_back(std::move(q));
+            }
+        }
+    }
+    if (result.ids_.size() == 1 && texture.low_ <= config.maximum_camera_dark_luma_ &&
+        texture.high_ <= config.maximum_camera_bright_luma_ &&
+        texture.high_ - texture.low_ >= config.minimum_camera_span_ &&
+        texture.edges_per_mille_ >= config.minimum_camera_edges_per_mille_)
+        refine_camera_rim(image, result.ids_.front(), result.corners_.front(), this->options());
+}
 void DistantPrintRegions::add(cv::Rect bounds) {
     const int small = std::min(bounds.width, bounds.height),
               large = std::max(bounds.width, bounds.height);
@@ -187,6 +259,7 @@ void CpuDistantPrintSearch::supplement(const cv::Mat& image, CpuVideoResult& val
         return;
     const auto& config = this->options();
     auto& result = value.detections_;
+    this->inspect_isolated_print(image, result);
     const double maximum = config.maximum_known_side_px_;
     for (const auto& q : result.corners_)
         for (int i = 0; i < 4; ++i)

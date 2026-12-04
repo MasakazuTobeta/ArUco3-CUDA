@@ -69,6 +69,135 @@ void expect_marker_geometry(const CpuResult& expected, const CpuResult& actual,
     }
 }
 
+TEST_F(CpuVideoDetectorTest, FitsNewRegionalInkCornersOnStridedFrames) {
+    const cv::Point origin(873, 543);
+    const int end = kMarkerSidePx - 1;
+    const std::array<cv::Point2f, 4> expected = {origin, origin + cv::Point(end, 0),
+                                                 origin + cv::Point(end, end),
+                                                 origin + cv::Point(0, end)};
+    for (const bool refine : {false, true}) {
+        CpuVideoOptions options;
+        options.refine_regional_edges_ = refine;
+        CpuVideoDetector video;
+        ASSERT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kOk);
+        cv::Mat storage(727, 1291, CV_8UC1, cv::Scalar(220));
+        auto image = storage(cv::Rect(5, 3, 1280, 720));
+        CpuVideoResult result;
+        ASSERT_EQ(video.detect(image, &result), Status::kOk);
+        draw_marker(image, 17, origin, false, 180, 220);
+        ASSERT_EQ(video.detect(image, &result), Status::kOk);
+        ASSERT_FALSE(result.full_frame_);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{17});
+        for (int i = 0; i < 4; ++i) {
+            const double error = cv::norm(result.detections_.corners_[0][i] - expected[i]);
+            EXPECT_LT(error, refine ? .01 : 2.);
+        }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, RedecodesTranslatedLowContrastMarkerAfterRegionalFit) {
+    constexpr int side = 84;
+    constexpr int id = 85;
+    cv::Mat marker;
+    cv::aruco::generateImageMarker(cv::aruco::getPredefinedDictionary(cv::aruco::DICT_5X5_100), id,
+                                   side, marker);
+    marker.convertTo(marker, CV_8U, 16.0 / 255, 136);
+    const cv::Point origin{184, 376};
+    cv::Mat blank(540, 960, CV_8UC1, cv::Scalar(96));
+    cv::rectangle(blank, cv::Rect(origin - cv::Point(12, 12), cv::Size(side + 26, side + 26)), 152,
+                  cv::FILLED);
+    CpuVideoDetector detector;
+    CpuVideoResult result;
+    ASSERT_EQ(detector.initialize("DICT_5X5_100", {}), Status::kOk);
+    ASSERT_EQ(detector.detect(blank, &result), Status::kOk);
+    const float u = side - 1;
+    const std::vector<cv::Point2f> source{{0, 0}, {u, 0}, {u, u}, {0, u}};
+    for (int shift : {0, 4}) {
+        cv::Mat frame = blank.clone();
+        const cv::Rect crop(origin - cv::Point(8, 8), cv::Size(side + 22, side + 20));
+        cv::Mat roi = frame(crop);
+        std::vector<cv::Point2f> corners{{.07F * u, .04F * u},
+                                         {.98F * u, .13F * u},
+                                         {.92F * u, .97F * u},
+                                         {.02F * u, .90F * u}};
+        for (auto& p : corners)
+            p += cv::Point2f(8 + shift, 8);
+        cv::warpPerspective(marker, roi, cv::getPerspectiveTransform(source, corners), roi.size(),
+                            cv::INTER_LINEAR, cv::BORDER_CONSTANT, 152);
+        cv::GaussianBlur(roi, roi, {3, 3}, .55);
+        ASSERT_EQ(detector.detect(frame, &result), Status::kOk);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{id});
+        for (int k = 0; k < 4; ++k)
+            EXPECT_LT(cv::norm(result.detections_.corners_[0][k] -
+                               (corners[k] + cv::Point2f(crop.tl()))),
+                      2.);
+    }
+    ASSERT_EQ(detector.detect(blank, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
+}
+
+TEST_F(CpuVideoDetectorTest, TracksFaintDiagonalMotionAcrossSamplingPhases) {
+    constexpr int side_px = 56, paper = 152, id = 240;
+    const cv::Point origin(683, 55);
+    cv::Mat marker;
+    cv::aruco::generateImageMarker(cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_250), id,
+                                   side_px, marker);
+    marker.convertTo(marker, CV_8U, 14. / 255, paper - 14);
+    cv::Mat blank(540, 960, CV_8U, cv::Scalar(48));
+    const cv::Rect board(origin - cv::Point(12, 12), cv::Size(side_px + 26, side_px + 26));
+    blank(board).setTo(paper);
+    const cv::Rect crop(origin - cv::Point(8, 8), cv::Size(side_px + 22, side_px + 20));
+    CpuVideoDetector detector;
+    CpuVideoResult result;
+    ASSERT_EQ(detector.initialize("DICT_4X4_250", {}), Status::kOk);
+    ASSERT_EQ(detector.detect(blank, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
+    const float side = static_cast<float>(side_px - 1);
+    const std::array<cv::Point2f, 4> square{{{0, 0}, {side, 0}, {side, side}, {0, side}}};
+    for (float shift : {0.F, 6.25F}) {
+        cv::Mat image = blank.clone();
+        cv::Mat pixels = image(crop);
+        std::array<cv::Point2f, 4> corners{{{.07F * side, .12F * side},
+                                            {.98F * side, .03F * side},
+                                            {.92F * side, .91F * side},
+                                            {.02F * side, .98F * side}}};
+        for (auto& corner : corners)
+            corner += cv::Point2f(8.F + shift, 8.F + shift * .4F);
+        cv::warpPerspective(marker, pixels, cv::getPerspectiveTransform(square, corners),
+                            pixels.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT, paper);
+        cv::GaussianBlur(pixels, pixels, {3, 3}, .7);
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{id});
+        for (std::size_t k = 0; k < corners.size(); ++k)
+            EXPECT_LT(cv::norm(result.detections_.corners_[0][k] -
+                               (corners[k] + cv::Point2f(crop.tl()))),
+                      .5);
+    }
+    ASSERT_EQ(detector.detect(blank, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
+}
+
+TEST_F(CpuVideoDetectorTest, RechecksPayloadWhenMotionSamplesAreUnchanged) {
+    CpuVideoDetector detector;
+    ASSERT_EQ(detector.initialize(kDictionaryName, {}), Status::kOk);
+    cv::Mat frame(720, 1280, CV_8U, cv::Scalar(230));
+    const cv::Point origin(410, 263);
+    draw_marker(frame, 17, origin);
+    CpuVideoResult result;
+    for (int call = 0; call < 5; ++call) {
+        ASSERT_EQ(detector.detect(frame, &result), Status::kOk);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{17});
+    }
+    // Replace the payload but preserve every nearest-neighbor motion sample.
+    cv::Mat updated = frame.clone();
+    draw_marker(updated, 51, origin);
+    for (int y = 0; y < frame.rows; y += 8)
+        for (int x = 0; x < frame.cols; x += 8)
+            updated.at<uchar>(y, x) = frame.at<uchar>(y, x);
+    ASSERT_EQ(detector.detect(updated, &result), Status::kOk);
+    EXPECT_EQ(result.detections_.ids_, std::vector<int>{51});
+}
+
 TEST_F(CpuVideoDetectorTest, IntegerGuideRimMatchesExactResizeOnStridedViews) {
     for (const auto size : {cv::Size(7, 9), cv::Size(38, 19), cv::Size(65, 41)}) {
         for (const int scale : {2, 3, 6, 7}) {
@@ -551,6 +680,64 @@ TEST_F(CpuVideoDetectorTest, WeakEntryOnSampleTileBoundary) {
     ASSERT_EQ(expected.ids_, std::vector<int>{51});
     ASSERT_EQ(video.detect(frame, &result), Status::kOk);
     expect_marker_geometry(expected, result.detections_, 2.5);
+}
+
+TEST_F(CpuVideoDetectorTest, WeakEntryWithCellEdgesBetweenSampleTiles) {
+    CpuVideoDetector video;
+    CpuDetector full;
+    ASSERT_EQ(video.initialize("DICT_4X4_50", {}), Status::kOk);
+    ASSERT_EQ(full.initialize("DICT_4X4_50", {}), Status::kOk);
+    cv::Mat frame(2160, 3840, CV_8UC1, cv::Scalar(220));
+    CpuVideoResult detected;
+    ASSERT_EQ(video.detect(frame, &detected), Status::kOk);
+
+    // The 64 px cells span complete 32 px motion tiles on this sampling phase.
+    cv::Mat marker;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50).generateImageMarker(17, 384, marker);
+    marker.convertTo(frame(cv::Rect(2619, 1629, 384, 384)), CV_8U, 15.0 / 255.0, 205.0);
+    CpuResult expected;
+    ASSERT_EQ(full.detect(frame, &expected), Status::kOk);
+    ASSERT_EQ(expected.ids_, std::vector<int>{17});
+    ASSERT_EQ(video.detect(frame, &detected), Status::kOk);
+    expect_marker_geometry(expected, detected.detections_, 0.0);
+}
+
+TEST_F(CpuVideoDetectorTest, RechecksWeakMotionOnTheStrongSampleCutoff) {
+    CpuVideoDetector video;
+    CpuDetector full;
+    ASSERT_EQ(video.initialize("DICT_4X4_50", {}), Status::kOk);
+    ASSERT_EQ(full.initialize("DICT_4X4_50", {}), Status::kOk);
+
+    const cv::Rect patch(734, 268, 166, 164);
+    cv::Mat background(540, 960, CV_8U, cv::Scalar(140));
+    background(cv::Rect(730, 264, 170, 170)).setTo(145);
+    CpuVideoResult result;
+    ASSERT_EQ(video.detect(background, &result), Status::kOk);
+    cv::Mat marker;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50).generateImageMarker(1, 144, marker);
+    marker.convertTo(marker, CV_8U, 16.0 / 255.0, 129.0);
+    const float side = static_cast<float>(marker.rows - 1);
+    const std::array<cv::Point2f, 4> square = {{{0, 0}, {side, 0}, {side, side}, {0, side}}};
+    for (int shift : {0, 4}) {
+        std::array<cv::Point2f, 4> corners = {{{.07F * side, .04F * side},
+                                               {.98F * side, .13F * side},
+                                               {.92F * side, .97F * side},
+                                               {.02F * side, .90F * side}}};
+        for (auto& point : corners)
+            point += cv::Point2f(static_cast<float>(8 + shift), 8.F);
+        auto frame = background.clone();
+        cv::Mat region = frame(patch);
+        cv::warpPerspective(marker, region, cv::getPerspectiveTransform(square, corners),
+                            region.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(145));
+        cv::GaussianBlur(region, region, {3, 3}, .55);
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        if (shift != 0) {
+            CpuResult expected;
+            ASSERT_EQ(full.detect(frame, &expected), Status::kOk);
+            ASSERT_EQ(expected.ids_, std::vector<int>{1});
+            expect_marker_geometry(expected, result.detections_, 1.0);
+        }
+    }
 }
 
 TEST_F(CpuVideoDetectorTest, WeakEntryIsFoundAtEachAgeOfTheRefreshCycle) {

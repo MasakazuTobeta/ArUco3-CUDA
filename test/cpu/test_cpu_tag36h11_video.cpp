@@ -399,6 +399,11 @@ TEST(Tag36h11Video, RepeatedPrintBandsDecodeCurrentWordsAcrossPitchedRows) {
     CpuDetector native;
     auto extra = search.detect(image, seeds, native);
     EXPECT_EQ(extra.ids_, (std::vector<int>{218, 218, 218}));
+    CpuRepeatedPrintOptions limited;
+    limited.maximum_rim_pixels_ = 64;
+    detail::CpuRepeatedPrintSearch limited_search(limited);
+    EXPECT_EQ(limited_search.detect(image, seeds, native).ids_, extra.ids_);
+    EXPECT_TRUE(limited_search.detect(image, seeds, native, true).ids_.empty());
     image(cv::Rect(400, 118, 24, 24)).setTo(205);
     extra = search.detect(image, seeds, native);
     EXPECT_EQ(extra.ids_, (std::vector<int>{218, 218}));
@@ -1010,6 +1015,10 @@ TEST(Tag36h11Video, PrintedBoardRetainsNeighborAndIsolatedCodesAcrossSceneChange
     put(391, 168, {530, 224});
     ASSERT_EQ(detector.detect(frame, &result), Status::kOk);
     EXPECT_EQ(result.detections_.ids_, (std::vector<int>{391}));
+    options.printed_board_->rail_sample_spacing_px_ = -1;
+    EXPECT_EQ(detector.initialize(options), Status::kInvalidConfig);
+    options.printed_board_->rail_sample_spacing_px_ = 0;
+    EXPECT_EQ(detector.initialize(options), Status::kOk);
     options.printed_board_->minimum_light_luma_ = options.printed_board_->maximum_dark_luma_;
     EXPECT_EQ(detector.initialize(options), Status::kInvalidConfig);
     detector.reset();

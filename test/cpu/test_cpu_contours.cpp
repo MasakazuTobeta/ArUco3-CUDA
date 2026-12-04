@@ -193,6 +193,52 @@ TEST_F(CpuContoursTest, packed_candidates_keep_exact_paths_across_reused_dense_m
     }
 }
 
+TEST_F(CpuContoursTest, anchored_runs_preserve_the_scan_origin_and_all_unit_steps) {
+    using namespace aruco3cuda::cpu::detail;
+    BasicContourScanner<true> scanner;
+    cv::Mat owner(111, 663, CV_8UC1, cv::Scalar(77));
+    cv::Mat mask = owner(cv::Rect(7, 2, 645, 105));
+    mask.setTo(0);
+    cv::rectangle(mask, {0, 0}, {75, 90}, cv::Scalar(255), cv::FILLED);
+    cv::rectangle(mask, {10, 10}, {65, 75}, cv::Scalar(0), cv::FILLED);
+    const std::vector<cv::Point> polygon{{127, 6},  {166, 6},  {191, 31}, {191, 69},
+                                         {168, 92}, {126, 92}, {107, 73}, {107, 26}};
+    cv::fillConvexPoly(mask, polygon, cv::Scalar(255));
+    cv::line(mask, {191, 69}, {250, 10}, cv::Scalar(255), 1);
+    cv::line(mask, {641, 104}, {642, 104}, cv::Scalar(255), 1);
+    mask.at<std::uint8_t>(0, 644) = 255;
+
+    for (int invert = 0; invert < 2; ++invert) {
+        Contours expected;
+        cv::findContours(mask.clone(), expected, cv::RETR_LIST, cv::CHAIN_APPROX_NONE);
+        std::reverse(expected.begin(), expected.end());
+        Contours actual;
+        scanner.for_each<cv::CHAIN_APPROX_SIMPLE, true, false, 0>(
+                mask, false, [&](const auto& runs) {
+                    auto& path = actual.emplace_back();
+                    if (runs.size() == 1) {
+                        path = runs;
+                        EXPECT_EQ(scanner.run_perimeter(), 1U);
+                        return;
+                    }
+                    for (std::size_t i = 0; i < runs.size(); ++i) {
+                        auto point = runs[i];
+                        const auto end = runs[(i + 1) % runs.size()];
+                        const auto delta = end - point;
+                        ASSERT_TRUE(delta.x == 0 || delta.y == 0 ||
+                                    std::abs(delta.x) == std::abs(delta.y));
+                        const cv::Point step((delta.x > 0) - (delta.x < 0),
+                                             (delta.y > 0) - (delta.y < 0));
+                        for (; point != end; point += step)
+                            path.push_back(point);
+                    }
+                    EXPECT_EQ(scanner.run_perimeter(), path.size());
+                });
+        EXPECT_EQ(actual, expected);
+        cv::bitwise_not(mask, mask);
+    }
+}
+
 TEST_F(CpuContoursTest, invalid_images_fail_before_scratch_access) {
     ContourWorkspace workspace;
     DetectorConfig config;

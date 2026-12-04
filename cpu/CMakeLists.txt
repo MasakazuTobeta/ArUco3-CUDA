@@ -7,6 +7,7 @@ add_library(aruco3cuda_cpu STATIC
   $<TARGET_OBJECTS:aruco3_tag36h11_video>
   cpu_registered_print.cpp
   cpu_registered_region_search.cpp
+  cpu_repeated_print_rim.cpp
   cpu_repeated_print_search.cpp
   cpu_returning_view_windows.cpp
   cpu_returning_view_search.cpp
@@ -18,6 +19,7 @@ add_library(aruco3cuda_cpu STATIC
   cpu_stationary_field_search.cpp
   $<TARGET_OBJECTS:aruco3_component_proposals>
   cpu_exposure_bracket.cpp
+  cpu_camera_rim.cpp
   cpu_distant_print_search.cpp
   cpu_distant_print_bands.cpp
   cpu_distant_print_payload.cpp
@@ -108,6 +110,10 @@ target_link_libraries(aruco3cuda_cpu_video_tracking_trial
 
 add_executable(aruco3cuda_cpu_video_entry_audit ../tools/cpu_quality/video_entry_audit.cpp)
 target_link_libraries(aruco3cuda_cpu_video_entry_audit
+  PRIVATE aruco3cuda::cpu aruco3cuda::warnings aruco3cuda::coverage)
+
+add_executable(aruco3cuda_cpu_photo_entry_audit ../tools/cpu_quality/photo_entry_audit.cpp)
+target_link_libraries(aruco3cuda_cpu_photo_entry_audit
   PRIVATE aruco3cuda::cpu aruco3cuda::warnings aruco3cuda::coverage)
 
 # Architecture tuning is explicit and never changes floating-point semantics.

@@ -198,6 +198,7 @@ std::optional<cv::Rect> StationaryPrintSearch::smooth_masks(const cv::Mat& gray,
                 __builtin_prefetch(future + x, 0, 3);
         }
         auto darker = vdupq_n_u8(0), brighter = vdupq_n_u8(0);
+#pragma GCC unroll 4
         for (int block = 0; block < blocks; ++block) {
             const auto* pixels = source + 128 * block;
             const auto current = vuzp1q_u8(vld4q_u8(pixels).val[1], vld4q_u8(pixels + 64).val[1]);
@@ -238,15 +239,20 @@ std::optional<cv::Rect> StationaryPrintSearch::smooth_masks(const cv::Mat& gray,
     for (int y = 0; y < base_.rows; y += 2) {
         const auto* reference = base_.ptr<std::uint8_t>(y);
         const auto* source = gray.ptr<std::uint8_t>(kScale * y + 1);
+#if defined(__AVX2__)
+        const auto prefetch_block = [&](int x) {
+            if (y + 6 < base_.rows) {
+                const auto* ahead = gray.ptr<std::uint8_t>(kScale * (y + 6) + 1) + kScale * x;
+                _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(ahead + 64), _MM_HINT_T0);
+            }
+        };
+#endif
         int x = 0;
 #if defined(__AVX512VBMI__) && defined(__AVX512VL__)
         for (; x + 32 <= base_.cols; x += 32) {
             const auto* block = source + 4 * x;
-            if (y + 6 < base_.rows) {
-                const auto* ahead = gray.ptr<std::uint8_t>(kScale * (y + 6) + 1) + 4 * x;
-                _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(ahead + 64), _MM_HINT_T0);
-            }
+            prefetch_block(x);
             // Keep native columns 1, 9, ... across two adjacent cache lines.
             const auto map =
                     _mm512_setr_epi64(0x3931292119110901LL, 0x7971696159514941LL, 0, 0, 0, 0, 0, 0);
@@ -277,6 +283,7 @@ std::optional<cv::Rect> StationaryPrintSearch::smooth_masks(const cv::Mat& gray,
         const auto cutoff = _mm_set1_epi8(static_cast<char>(threshold - 128));
         for (; x + 32 <= base_.cols; x += 32) {
             const auto* block = source + kScale * x;
+            prefetch_block(x);
             const auto lo = _mm256_unpacklo_epi16(four(block), four(block + 32));
             const auto hi = _mm256_unpacklo_epi16(four(block + 64), four(block + 96));
             const auto grouped = _mm256_unpacklo_epi32(lo, hi);

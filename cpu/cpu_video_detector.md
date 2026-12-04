@@ -44,6 +44,13 @@ serves one ordered stream. [Configuration and API](cpu_tag36h11_video.hpp)
 | Photographic backgrounds | Local dark components and distant-print proposals supplement ordinary results after native verification. [Distant prints](cpu_distant_print_search.md) |
 | Alternating camera views | Enable `returning_views_` to verify prints in regions nominated by a previously seen view. Shape and generation must match the stored reference. Inconclusive reads fall back to ordinary acquisition. [Admission](cpu_returning_view_guard.md) · [Verification and limits](cpu_returning_view_search.md) |
 
+On large printed-board markers, the detector fits each straight edge to intensity
+transitions measured along native image rows or columns. The default probe spacing
+is six pixels along the longer image axis of the edge. Set
+`printed_board_->rail_sample_spacing_px_` to zero to use interpolated profiles
+perpendicular to the edge. Both fits verify the refined quadrilateral against the
+current image.
+
 ### General video wrapper
 
 First frames, resets and size changes request full-frame search. A periodic
@@ -60,9 +67,17 @@ patch, and support from two nearby changed tiles in a five-by-five tile window.
 For a mostly unchanged background the detector also checks small local changes.
 It samples up to 64 points across the frame. If at most 1/16 differ, local
 pairs and a neighborhood changing predominantly in one direction can support
-a proposal even when the marker is too small to cover three tiles. The quiet
-support checks clipping so a global exposure shift can pass without a proposal. A low-dynamic-range weak proposal that the regional
-results do not cover can request full-frame confirmation. Set
+a proposal even when the marker is too small to cover three tiles. When a large cell edge falls between sample tiles, an eight-by-eight sample
+neighborhood can contain both a coherent change and quiet pixels. If no tile
+produces a region, that evidence triggers a full-frame search. The quiet-pixel
+check accounts for clipping during exposure changes. An uncovered low-contrast
+proposal can also request a full-frame search. For an empty changed crop on a
+quiet background, the detector also retries when most changed samples fall in
+the weak range. This comparison uses the previous frame to exclude stationary
+texture in the crop. If the full and regional searches both fail, conventional
+ArUco video can stretch a weak proposal using the gray levels of its changed
+samples. The detector decodes the current crop and fits its edges in the
+original pixels. Set
 `weak_change_threshold_` to zero to disable weak proposals.
 
 When fewer instances of a prior ID are decoded, the detector confirms the
@@ -71,11 +86,31 @@ at distinct locations. Full-frame geometry takes precedence when the two
 detections' centers lie within each other's quadrilateral. If a full search
 recovers a prior tag at the same location after a crop misses it, the next
 crop reduces positive padding by one pixel to shift the sampling grid.
+If both searches miss a prior conventional ArUco marker, the regional edge
+fitter gets a crop with up to two motion samples of context around its prior
+location. This also covers translations too small to trigger a motion proposal. When
+the current marker area's intensity range is positive and at most twice
+the sample change cutoff, the detector stretches that range, decodes the
+current crop and fits its edges against the original pixels.
 A scheduled or budget-triggered full search can also miss a small tag.
 The detector rechecks unmatched prior locations within the configured area
 and count limits. A recheck always decodes the new frame. In the diagnostics,
 `full_frame_` identifies calls with a full search and `roi_count_` counts
 regions only on regional-only calls.
+
+On conventional ArUco regional searches with no motion proposal, the detector can
+reuse contour proposals after comparing every byte of the current segmentation
+plane with the saved plane. It groups and decodes those candidates and refines
+their corners against the current frame. Reset and frame-size changes release
+the saved planes.
+
+With subpixel refinement enabled, conventional ArUco regional searches fit the four
+ink edges on rows or columns of the original Gray8 image. Each profile locates the
+inside raster sample of the light-to-dark transition. Weak, inconsistent or clipped
+profiles leave the decoded corners intact. The search uses the configured corner
+refinement window, up to 16 px. Set `refine_regional_edges_` to false to retain the
+crop detector's geometry. Full searches retain full-frame coordinates, and the
+tag36h11 camera and board searches use their own physical-edge fits.
 
 Changes between sparse samples or without sufficient local contrast can still
 escape search until refresh. Crop dimensions affect ArUco3 scaling and corner

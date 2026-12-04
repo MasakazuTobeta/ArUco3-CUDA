@@ -55,6 +55,8 @@ struct CpuVideoOptions {
     /// Maximum short side of the bright-field boundary guide for tag36h11. Zero disables it.
     int boundary_guide_side_px_ = 0;
     CpuBoundaryFieldOptions boundary_field_;
+    /// Fit regional ArUco raster edges in native pixels when subpixel refinement is enabled.
+    bool refine_regional_edges_ = true;
 };
 
 /// A frame's detections with search diagnostics.
@@ -109,10 +111,13 @@ public:
     void reset() noexcept;
 
 private:
-    void recheck_prior_regions(const cv::Mat& image, CpuResult* full);
+    friend class CpuTag36h11VideoDetector;
+    void recheck_prior_regions(const cv::Mat& image, CpuResult* full, bool weak_track);
 
-    Status detect_region(const cv::Mat& crop, CpuResult* out);
+    Status detect_region(const cv::Mat& crop, CpuResult* out,
+                         detail::CpuRegionProposals* prior = nullptr);
 
+    std::vector<detail::CpuRegionProposals> prior_regions_;
     std::unique_ptr<detail::CpuBoundarySearch> boundary_;
     CpuDetector small_;
     cv::Mat enlarged_, normalized_;
@@ -126,6 +131,7 @@ private:
     std::vector<int> previous_ids_;
     std::vector<int> previous_sorted_ids_;
     std::vector<std::size_t> adjusted_tracks_;
+    int regional_edge_radius_px_ = 0;
     int frames_since_full_ = 0;
     bool initialized_ = false;
 };
