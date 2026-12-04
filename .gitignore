@@ -28,8 +28,9 @@ docker/.env
 !/docs/measurements/**/*.hpp
 !/docs/measurements/**/*.patch
 !/docs/measurements/**/Dockerfile
-# Fixed input to the historical audit, not generated result/checksum output.
+# Fixed inputs for reproducible measurements.
 !/docs/measurements/2026-11-17-cpu-multihost/qa-source-hashes.json
+!/docs/measurements/2026-12-05-apriltag-first-call/first-call-inputs.tsv
 
 # Downloaded packages. clang_format-*.whl was committed by accident in
 # e55bf2f; the toolchain uses clang-format-18 from the container, never a

@@ -32,6 +32,10 @@ The AprilTag lookup accepts `DICT_APRILTAG_16h5`, `DICT_APRILTAG_25h9`,
 lookup so programs that enumerate the 17 ArUco dictionaries retain their original
 ordering. [AprilTag dictionary API](../include/aruco3cuda/apriltag_dictionary.hpp)
 
+The tag36h11 table and its CPU lookup index use the same generated
+`dict_apriltag_36h11_codes.inc`. Generate the table definition with
+`--format table-wrapper` and the codewords with `--format codewords`.
+
 ### What is deliberately not bundled
 
 **`DICT_ARUCO_ORIGINAL`.** It contains markers that are unchanged by a 180 degree rotation, so their orientation cannot be recovered: decoding a marker rotated by 2 reports rotation 0, and by 3 reports rotation 1. Its minimum Hamming distance over all ids and rotations is also 1, meaning two of its markers differ by a single bit, while OpenCV declares one correctable bit for it. Every other bundled Dictionary satisfies `maxCorrectionBits = (minimum distance - 1) / 2`; this one does not. Bundling a Dictionary whose orientation is ambiguous would put a defect into every pose a caller computes from it.

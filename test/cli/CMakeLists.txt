@@ -135,8 +135,12 @@ foreach(kDictionary IN LISTS kBundledDictionaries)
   string(TOLOWER "${kDictionary}" kDictionaryFile)
   set(kCommitted "${PROJECT_SOURCE_DIR}/src/dictionary/generated/${kDictionaryFile}.cpp")
 
+  set(kFormat)
+  if(kDictionary STREQUAL "DICT_APRILTAG_36h11")
+    set(kFormat --format table-wrapper)
+  endif()
   aruco3cuda_add_cli_test("cli.dictgen.check_generated.${kDictionary}" aruco3cuda_dictgen TRUE
-    --dictionary "${kDictionary}" --check "${kCommitted}")
+    --dictionary "${kDictionary}" ${kFormat} --check "${kCommitted}")
 
   add_test(NAME "cli.dictgen.generate_matches_committed.${kDictionary}"
     COMMAND "${CMAKE_COMMAND}"
@@ -148,6 +152,16 @@ foreach(kDictionary IN LISTS kBundledDictionaries)
   set_tests_properties("cli.dictgen.generate_matches_committed.${kDictionary}"
     PROPERTIES TIMEOUT 300)
 endforeach()
+
+aruco3cuda_add_cli_test(cli.dictgen.check_generated_36h11_codewords aruco3cuda_dictgen TRUE
+  --dictionary DICT_APRILTAG_36h11 --format codewords --check
+  "${PROJECT_SOURCE_DIR}/src/dictionary/generated/dict_apriltag_36h11_codes.inc")
+aruco3cuda_add_cli_test(cli.dictgen.invalid_format aruco3cuda_dictgen FALSE
+  --dictionary DICT_APRILTAG_36h11 --format invalid --output
+  "${CMAKE_CURRENT_BINARY_DIR}/cli-dictgen-invalid.cpp")
+aruco3cuda_add_cli_test(cli.dictgen.unsupported_format aruco3cuda_dictgen FALSE
+  --dictionary DICT_APRILTAG_36h10 --format codewords --output
+  "${CMAKE_CURRENT_BINARY_DIR}/cli-dictgen-unsupported.inc")
 
 # The count is asserted separately, so that removing a name from the list above
 # without removing the table is caught too.

@@ -152,6 +152,10 @@ independently rendered 4K frames. The p50 does not capture the long
 OpenCV calls on the 4K checkerboard.
 [Throughput, tail latency, detection quality and conditions](Benchmark.md#single-images-vs-ordered-video)
 
+On six tag-bearing images, the first `VideoDetector` call in a new process was
+1.92–5.33× faster than at `760af3d` across seven hosts.
+[First-call measurements and warm controls](docs/measurements/2026-12-05-apriltag-first-call/README.md)
+
 #### Ordered tag36h11 video against NAPA
 
 On nine workloads across seven CPU hosts, the native AprilTag detector had
@@ -161,20 +165,20 @@ on the photographic field.
 
 | CPU host | Locked 4K, project FPS | Locked 4K, NAPA FPS | Workloads faster than NAPA |
 | --- | ---: | ---: | ---: |
-| DGX Spark | 828 | 401 | 9/9 |
+| DGX Spark | 823 | 398 | 9/9 |
 | Jetson Orin NX | 251 | 130 | 9/9 |
 | Jetson AGX Orin | 266 | 140 | 9/9 |
-| Jetson AGX Thor | 462 | 237 | 9/9 |
-| Xeon w7-3565X | 545 | 288 | 9/9 |
-| Core i9-12900KS | 736 | 344 | 9/9 |
-| Core Ultra 7 265 | 798 | 380 | 9/9 |
+| Jetson AGX Thor | 464 | 237 | 9/9 |
+| Xeon w7-3565X | 543 | 286 | 9/9 |
+| Core i9-12900KS | 735 | 343 | 9/9 |
+| Core Ultra 7 265 | 799 | 378 | 9/9 |
 
-A broader 96-workload replay on DGX Spark showed a higher median FPS in 75
-workloads. The Core Ultra FRC events margin was inconclusive in repeated
-runs. The detector retained the previous release’s labeled detections.
+The December 4 replay of 96 workloads on DGX Spark showed a higher median FPS in 75
+workloads. In the 16-pair follow-up, Core Ultra FRC events was close to parity
+(1.0026×). The detector retained the previous release’s labeled detections.
 Shared corner RMSE increased relative to the release on 29 workloads in
 the broader Spark replay, including camera cuts.
-[Workload timings, accuracy and reproduction](docs/measurements/2026-12-04-apriltag-napa/README.md)
+[Ordered rerun](docs/measurements/2026-12-05-apriltag-first-call/README.md#ordered-video) · [December 4 accuracy and reproduction](docs/measurements/2026-12-04-apriltag-napa/README.md)
 
 #### CUDA
 

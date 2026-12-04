@@ -2,7 +2,7 @@
 # Native tag36h11 video search used by both standalone CPU libraries.
 include_guard(GLOBAL)
 add_library(aruco3_tag36h11_video OBJECT)
-foreach(source IN ITEMS detector video_detector stationary_print_search motion_regions
+foreach(source IN ITEMS code_index detector video_detector stationary_print_search motion_regions
         kalibr_grid_search isolated_ink noisy_ink noisy_print_search guide_average compact_print_search
         dense_board_search entering_strip_search large_board_search automatic_search
         camera_print_search returning_views locked_wide_search optical_print_fit)

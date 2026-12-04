@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "code_index.hpp"
 #include "tag_decode.hpp"
 
 #include <algorithm>
 #include <optional>
 #include <utility>
-#include <vector>
 
 namespace aruco3cuda::generated {
 extern const DictionaryTable kDictApriltag36h11Table;
@@ -30,59 +30,19 @@ struct Decode {
 // word is exact. Within five errors at least one word differs by at most one bit.
 // The full Hamming distance verifies the match and is unique through radius five.
 class CodeIndex {
-    static constexpr int kWordBits = 12;
-    static constexpr int kBuckets = 1 << kWordBits;
-    struct Group {
-        std::array<std::uint32_t, kBuckets + 1> offsets{};
-        std::array<std::uint32_t, kBuckets> exact_end{};
-        std::vector<std::uint16_t> indices;
-    };
-    using Groups = std::array<Group, 3>;
-
-    static int word(MarkerCode code, int group) {
-        return (code >> (kWordBits * group)) & (kBuckets - 1);
-    }
-
-    static const Groups& groups() {
-        static const Groups table = [] {
-            Groups result;
-            const auto& dictionary = generated::kDictApriltag36h11Table;
-            for (int i = 0; i < 3; ++i) {
-                auto& group = result[i];
-                std::vector<std::vector<std::uint16_t>> exact(kBuckets);
-                for (int j = 0; j < 4 * dictionary.code_count_; ++j)
-                    exact[word(dictionary.codes_[j], i)].push_back(static_cast<std::uint16_t>(j));
-                auto& indices = group.indices;
-                indices.reserve((1 + kWordBits) * 4 * dictionary.code_count_);
-                for (int key = 0; key < kBuckets; ++key) {
-                    group.offsets[key] = indices.size();
-                    indices.insert(indices.end(), exact[key].begin(), exact[key].end());
-                    group.exact_end[key] = indices.size();
-                    for (int bit = 0; bit < kWordBits; ++bit) {
-                        const auto& neighbours = exact[key ^ (1 << bit)];
-                        indices.insert(indices.end(), neighbours.begin(), neighbours.end());
-                    }
-                }
-                group.offsets.back() = indices.size();
-            }
-            return result;
-        }();
-        return table;
-    }
-
 public:
     static std::pair<int, int> match(MarkerCode code, int radius = kRadius) {
-        const auto& table = groups();
         const auto& dictionary = generated::kDictApriltag36h11Table;
-        const int keys[] = {word(code, 0), word(code, 1), word(code, 2)};
+        const int keys[] = {code_index_word(code, 0), code_index_word(code, 1),
+                            code_index_word(code, 2)};
         for (int pass = 0; pass < (radius > 2 ? 2 : 1); ++pass) {
-            for (int i = 0; i < 3; ++i) {
-                const auto& group = table[i];
+            for (int i = 0; i < kCodeIndexGroupCount; ++i) {
+                const auto& group = kCodeIndexGroups[i];
                 const int key = keys[i];
-                const auto first = pass ? group.exact_end[key] : group.offsets[key];
-                const auto end = pass ? group.offsets[key + 1] : group.exact_end[key];
+                const auto first = pass ? group.exact_end_[key] : group.offsets_[key];
+                const auto end = pass ? group.offsets_[key + 1] : group.exact_end_[key];
                 for (auto at = first; at < end; ++at) {
-                    const int index = group.indices[at];
+                    const int index = group.indices_[at];
                     const int distance = bit_count(code ^ dictionary.codes_[index]);
                     if (distance <= radius)
                         return {index, distance};
