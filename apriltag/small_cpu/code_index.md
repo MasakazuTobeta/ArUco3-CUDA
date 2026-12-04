@@ -2,15 +2,17 @@
 
 ## Purpose
 
-Remove dictionary index construction from the first CPU detection.
+Keep dictionary index construction out of CPU detector startup and detection.
 
 ## Scope
 
-The private native reader uses the index for Hamming radii zero through five.
+The native reader supports Hamming radii zero through five. The border reader also handles erasures when a print extends beyond the image.
 
 ## Current state
 
-The dictionary and index share one generated list of codewords. A C++17 constant expression builds a 232,302-byte read-only table in the video library. Each of the three 12-bit partitions lists exact matches first, followed by the buckets one bit away. A full 36-bit Hamming comparison verifies each candidate. [First-call measurements](../../docs/measurements/2026-12-05-apriltag-first-call/README.md)
+Both indexes and the dictionary share one generated list of codewords. A C++17 constant expression builds a 232,302-byte read-only table in the video library. Each of the three 12-bit partitions lists exact matches first, followed by the buckets one bit away. A full 36-bit Hamming comparison verifies each candidate. [First-call measurements](../../docs/measurements/2026-12-05-apriltag-first-call/README.md)
+
+The border reader shares a second read-only table (28,956 bytes) across all detector instances. Six 6-bit partitions list exact matches in dictionary order. The reader searches fully observed partitions when enough survive erasure, and scans the dictionary otherwise.
 
 ## Goals
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "border_search.hpp"
 #include "aruco3cuda/dictionary.hpp"
+#include "code_index.hpp"
 #include "component_candidates.hpp"
 #include "cpu_contour_scan.hpp"
 #include "cpu_grid_refine.hpp"
@@ -31,15 +32,7 @@ struct Check {
     int index = -1, errors = 100;
 };
 class Decode {
-    using Bucket = std::vector<std::uint16_t>;
-    std::array<std::array<Bucket, 64>, 6> words_;
-
 public:
-    Decode() {
-        for (int i = 0; i < kDictApriltag36h11Table.code_count_ * 4; ++i)
-            for (int g = 0; g < 6; ++g)
-                this->words_[g][chunk(kDictApriltag36h11Table.codes_[i], g)].push_back(i);
-    }
     Check operator()(const cv::Mat& gray, const Quad& quad, const BorderConfig& config,
                      int correction_limit) const {
         Projection p;
@@ -98,14 +91,19 @@ public:
             } else if (error == distance && index >= 0 && index != i)
                 ambiguous = true;
         };
+        constexpr int full_word = kBorderCodeIndexBucketCount - 1;
         int intact = 0;
-        for (int g = 0; g < 6; ++g)
-            intact += chunk(known, g) == 63;
+        for (int g = 0; g < kBorderCodeIndexGroupCount; ++g)
+            intact += border_code_index_word(known, g) == full_word;
         if (intact > budget) {
-            for (int g = 0; g < 6; ++g)
-                if (chunk(known, g) == 63)
-                    for (auto i : this->words_[g][chunk(code, g)])
-                        consider(i);
+            for (int g = 0; g < kBorderCodeIndexGroupCount; ++g) {
+                if (border_code_index_word(known, g) != full_word)
+                    continue;
+                const auto& group = kBorderCodeIndexGroups[g];
+                const int word = border_code_index_word(code, g);
+                for (auto at = group.offsets_[word]; at < group.offsets_[word + 1]; ++at)
+                    consider(group.indices_[at]);
+            }
         } else {
             for (int i = 0; i < kDictApriltag36h11Table.code_count_ * 4; ++i)
                 consider(i);
@@ -114,9 +112,6 @@ public:
             return {};
         return {index, distance};
     }
-
-private:
-    static int chunk(MarkerCode x, int g) { return (x >> (6 * g)) & 63; }
 };
 
 Point center(const Quad& q) {

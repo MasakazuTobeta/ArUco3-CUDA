@@ -41,6 +41,47 @@ bool check_spans(const MarkerCode* codes) {
     return true;
 }
 
+bool check_border_spans(const MarkerCode* codes) {
+    static_assert(kBorderCodeIndexWordBits == 6);
+    static_assert(kBorderCodeIndexBucketCount == 64);
+    static_assert(kBorderCodeIndexGroupCount == 6);
+    for (int group = 0; group < 6; ++group) {
+        std::array<std::vector<int>, 64> expected;
+        for (int index = 0; index < kTag36h11RotationCount; ++index) {
+            const int word = static_cast<int>((codes[index] >> (6 * group)) & 63U);
+            if (border_code_index_word(codes[index], group) != word)
+                return false;
+            expected[word].push_back(index);
+        }
+        const auto& found = kBorderCodeIndexGroups[group];
+        std::array<bool, kTag36h11RotationCount> visited{};
+        int next = 0;
+        for (int word = 0; word < 64; ++word) {
+            if (border_code_index_word(MarkerCode{static_cast<unsigned>(word)} << (6 * group),
+                                       group) != word ||
+                found.offsets_[word] != next)
+                return false;
+            const int end = found.offsets_[word + 1];
+            if (end < next || end > kTag36h11RotationCount ||
+                end - next != static_cast<int>(expected[word].size()))
+                return false;
+            for (int at = next; at < end; ++at) {
+                const int index = found.indices_[at];
+                if (index >= kTag36h11RotationCount || visited[index] ||
+                    index != expected[word][at - next] ||
+                    static_cast<int>((codes[index] >> (6 * group)) & 63U) != word)
+                    return false;
+                visited[index] = true;
+            }
+            next = end;
+        }
+        if (next != kTag36h11RotationCount ||
+            !std::all_of(visited.begin(), visited.end(), [](bool value) { return value; }))
+            return false;
+    }
+    return true;
+}
+
 std::pair<int, int> brute(MarkerCode word, int radius, const MarkerCode* codes) {
     for (int i = 0; i < kTag36h11RotationCount; ++i) {
         const auto distance = bit_count(word ^ codes[i]);
@@ -57,6 +98,10 @@ int main() {
     const auto* codes = dictionary.codes_;
     if (dictionary.code_count_ * 4 != kTag36h11RotationCount || !check_spans(codes)) {
         std::cerr << "Code-index span or traversal order mismatch\n";
+        return 1;
+    }
+    if (!check_border_spans(codes)) {
+        std::cerr << "Border-index span, coverage or traversal order mismatch\n";
         return 1;
     }
 

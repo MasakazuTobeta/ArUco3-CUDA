@@ -26,4 +26,23 @@ constexpr int code_index_word(std::uint64_t code, int group) {
     return (code >> (kCodeIndexWordBits * group)) & (kCodeIndexBucketCount - 1);
 }
 
+// Clipped tags probe exact chunks whose bits are all visible. Buckets contain
+// ascending dictionary indices so the decoder visits them in original order.
+constexpr int kBorderCodeIndexWordBits = 6;
+constexpr int kBorderCodeIndexBucketCount = 1 << kBorderCodeIndexWordBits;
+constexpr int kBorderCodeIndexGroupCount = 6;
+
+struct BorderCodeIndexGroup {
+    std::uint16_t offsets_[kBorderCodeIndexBucketCount + 1];
+    std::uint16_t indices_[kTag36h11RotationCount];
+};
+
+using BorderCodeIndexGroups = std::array<BorderCodeIndexGroup, kBorderCodeIndexGroupCount>;
+
+extern const BorderCodeIndexGroups kBorderCodeIndexGroups;
+
+constexpr int border_code_index_word(std::uint64_t code, int group) {
+    return (code >> (kBorderCodeIndexWordBits * group)) & (kBorderCodeIndexBucketCount - 1);
+}
+
 }  // namespace aruco3cuda::apriltag_small_cpu::detail
