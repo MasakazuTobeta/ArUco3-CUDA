@@ -91,11 +91,11 @@ Median call latency (p50, ms) on one CPU core, using the same 24 frames of a mov
 | Core i9-12900KS | 2.273 | 1.219 | 1.222 | 0.259 | 4.417 | 1.935 | 1.991 | 0.745 |
 | Core Ultra 7 265 | 2.166 | 1.138 | 1.148 | 0.238 | 4.154 | 1.806 | 1.856 | 0.684 |
 
-Across four scenes at 720p and 4K on seven hosts, ordered throughput exceeded the previous release in 56/56 conditions and single-image throughput in 56/56. At both resolutions, the detector found every rendered marker on its first visible frame. Across 6,912 labeled positions in two photographic audits, ordered ArUco recovered 6,839, including all 6,430 found by the release and all 3,176 found by OpenCV. [FPS across all four scenes and accuracy](docs/measurements/2026-12-04-aruco-accuracy/README.md#conventional-aruco-video) · [Earlier latency results](docs/measurements/2026-12-02-aruco-video-quality/README.md)
+Across four scenes, two resolutions and seven hosts, single-image and ordered throughput exceeded the previous release in all 56 conditions. Every rendered marker was detected on entry. On photographic backgrounds, ordered detection recovered 6,839/6,912 labeled positions, including every match from the previous release (6,430) and OpenCV (3,176). [Median FPS and accuracy](docs/measurements/2026-12-04-aruco-accuracy/README.md#conventional-aruco-video)
 
 #### Ordered tag36h11 video against NAPA
 
-The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more on each dataset than the previous release. On one CPU core, median throughput exceeded NAPA in 56/56 host/workload combinations and the previous release in 56/56. The camera-cut sequence contains 200 predecoded 720p frames.
+The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more on each dataset than the previous release. One-core median throughput exceeded both NAPA and the previous release in all 56 conditions. Camera-cut FPS uses 200 predecoded 720p frames.
 
 | CPU host | Camera cuts, project FPS | Camera cuts, NAPA FPS | Workloads faster than NAPA |
 | --- | ---: | ---: | ---: |
@@ -107,7 +107,7 @@ The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more
 | Core i9-12900KS | 5,454 | 5,199 | 8/8 |
 | Core Ultra 7 265 | 6,168 | 5,673 | 8/8 |
 
-On camera cuts the project was faster in 217/217 pairs and recovered 286/292 labels, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host. [Eight-workload timings, accuracy and previous-release comparison](docs/measurements/2026-12-04-aruco-accuracy/README.md) · [Earlier seven-workload benchmark](docs/measurements/2026-12-02-aruco-napa/seven-hosts-optimized.md)
+On camera cuts the project was faster in 217/217 pairs and recovered 286/292 labels, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host. [Eight-workload timings, accuracy and previous-release comparison](docs/measurements/2026-12-04-aruco-accuracy/README.md)
 
 ### AprilTag
 

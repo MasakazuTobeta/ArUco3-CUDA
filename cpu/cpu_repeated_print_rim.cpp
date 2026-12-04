@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_repeated_print_rim.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -10,13 +11,16 @@
 #elif defined(__SSSE3__)
 #include <tmmintrin.h>
 #endif
+
 namespace aruco3cuda::cpu::detail {
 namespace {
 using Point = cv::Point2f;
 using Quad = std::array<Point, 4>;
+
 struct Edge {
     int x, y, direction;
 };
+
 using Sample = cv::Point2f;
 struct Moments {
     double xx, xy, yy, x, y, w;
@@ -24,9 +28,11 @@ struct Moments {
         return {xx - b.xx, xy - b.xy, yy - b.yy, x - b.x, y - b.y, w - b.w};
     }
 };
+
 struct FittedLine {
     double x, y, normal_x, normal_y, squared_error;
 };
+
 inline FittedLine fit(const Moments& s) {
     const double x = s.x / s.w, y = s.y / s.w;
     const double xx = s.xx / s.w - x * x, xy = s.xy / s.w - x * y, yy = s.yy / s.w - y * y;
@@ -35,6 +41,7 @@ inline FittedLine fit(const Moments& s) {
     return {x, y, a, b, a * a * xx + 2 * a * b * xy + b * b * yy};
 }
 }  // namespace
+
 class RepeatedPrintRim::Impl {
 public:
     explicit Impl(const CpuRepeatedPrintOptions& settings) : options(settings) {}
@@ -57,6 +64,7 @@ public:
     // Vertical tile extrema with one replicated column of horizontal padding.
     std::vector<uchar> low_row_, high_row_;
 #endif
+
     void prepare(const cv::Mat& gray, cv::Rect bounds) {
         int x0 = std::max(0, ((bounds.x - 10) / 4) * 4),
             y0 = std::max(0, ((bounds.y - 10) / 4) * 4);
@@ -309,6 +317,7 @@ public:
         } while (x != start.x || y != start.y || direction != start.direction);
         return sample_count_ >= 24;
     }
+
     // Concave pixel steps occasionally reverse angular order, even on a straight
     // physical edge.
     void sort_by_angle() {
@@ -339,6 +348,7 @@ public:
             samples_[j] = p;
         }
     }
+
     // Each prefix can be subtracted to fit an arc in constant time.
     void accumulate_edge_moments(const cv::Mat& gray) {
         Moments s{};
@@ -362,6 +372,7 @@ public:
             moments_[i + 1] = s;
         }
     }
+
     bool align(const cv::Mat& gray, Quad& q, bool oblique) {
         if (width_ < 8 || height_ < 8)
             return false;
@@ -451,6 +462,9 @@ public:
         for (auto& o : alternatives)
             if (!o.size)
                 return false;
+
+        // Adjacent corner candidates delimit a contour arc. Fit each arc once
+        // so the four-corner search can compare sums of cached residuals.
         struct Side {
             FittedLine l;
             double cost;
@@ -473,6 +487,7 @@ public:
                     e.cost = e.l.squared_error * (dx + 1);
                 }
         }
+
         int best_indices[4]{};
         double best = 1e19;
         for (int a = 0; a < alternatives[0].size; a++)
@@ -491,6 +506,7 @@ public:
                     }
         if (best >= 1e19)
             return false;
+
         Quad fitted;
         for (int i = 0; i < 4; i++) {
             const auto a = sides[(i + 3) % 4][best_indices[(i + 3) % 4]][best_indices[i]].l;
@@ -511,13 +527,18 @@ public:
         return true;
     }
 };
+
 RepeatedPrintRim::RepeatedPrintRim(const CpuRepeatedPrintOptions& options)
     : impl_(std::make_unique<Impl>(options)) {}
+
 RepeatedPrintRim::~RepeatedPrintRim() = default;
+
 void RepeatedPrintRim::prepare(const cv::Mat& gray, cv::Rect bounds) {
     impl_->prepare(gray, bounds);
 }
+
 bool RepeatedPrintRim::align(const cv::Mat& gray, std::array<cv::Point2f, 4>& quad, bool oblique) {
     return impl_->align(gray, quad, oblique);
 }
+
 }  // namespace aruco3cuda::cpu::detail

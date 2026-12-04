@@ -22,20 +22,7 @@ corners, each within 12% of the rendered side.
 
 ## Current state
 
-Both sets contain 3,456 labeled positions each. On DGX Spark the ordered
-detector retained every position matched by the previous release, OpenCV
-4.14.0 or the project single-image detector. It produced zero unmatched
-detections over 13,824 frames.
-
-| Translation | OpenCV / single image | Previous ordered | Current ordered | Corner RMSE, OpenCV / single image → current ordered (px) |
-| --- | ---: | ---: | ---: | ---: |
-| Horizontal | 1,117 | 3,253 | **3,397** | 1.074 → 0.330 |
-| Diagonal | 2,059 | 3,177 | **3,442** | 1.156 → 0.122 |
-
-Corner RMSE uses the positions shared by both single-image routes and current
-ordered video. The single-image routes agreed on every observation, including
-four unmatched detections in the diagonal set. The photographs have no
-independent annotations for incidental markers. [Corpus provenance](../../cpu/experiments/real_background.md)
+Each set contains 3,456 labeled positions. The audit reports corner RMSE on positions shared by OpenCV, the single-image detector and ordered video. It counts detections outside the rendered label as unmatched. The photographs have no independent annotations for incidental markers. [Results on DGX Spark](../../docs/measurements/2026-12-04-aruco-accuracy/README.md#photographic-entry-accuracy) · [Corpus provenance](../../cpu/experiments/real_background.md)
 
 ```sh
 python3 cpu/experiments/fetch_real_background.py
@@ -49,8 +36,7 @@ build/photo-entry/cpu/aruco3cuda_cpu_photo_entry_audit \
 
 `--observations` adds one row per dictionary, zero-based photo, condition and
 frame. Each route reports its matched count, unmatched count and mean squared
-corner error in px², in OpenCV, single-image, ordered-video order. Summaries
-report RMSE on positions matched by all three routes.
+corner error in px², in OpenCV, single-image, ordered-video order. Pass `--diagonal` to run the second translation set.
 
 ## Goals
 
