@@ -398,6 +398,7 @@ bool fit_curved_edges(const cv::Mat& gray, const Grid& cells, Quad& corners) {
 
 namespace {
 constexpr int kRailSamples = 24;
+constexpr int kMaximumRailSamples = 64;
 constexpr int kMaximumSearchRadiusPx = 16;
 
 struct RailSample {
@@ -413,7 +414,7 @@ struct RailTangents {
 };
 
 bool measure_rail(const cv::Mat& gray, Point start, Point delta, Point normal, int radius_px,
-                  std::array<RailSample, kRailSamples>& samples, int& count, float& spread,
+                  std::array<RailSample, kMaximumRailSamples>& samples, int& count, float& spread,
                   int& spread_count) {
     constexpr float kSampleSpan = .92F;
     const int bins = 2 * radius_px + 3;
@@ -451,7 +452,58 @@ bool measure_rail(const cv::Mat& gray, Point start, Point delta, Point normal, i
     return count >= kRailSamples / 3;
 }
 
-bool fit_affine_offsets(const std::array<RailSample, kRailSamples>& samples, int count,
+// On a straight edge, each integer row or column gives an independent native
+// intensity profile. Project its measured crossing back onto the edge and normal.
+bool measure_scanline_rail(const cv::Mat& gray, Point start, Point delta, Point normal,
+                           int radius_px, int spacing_px,
+                           std::array<RailSample, kMaximumRailSamples>& samples, int& count) {
+    const bool horizontal = std::abs(delta.x) >= std::abs(delta.y);
+    const float major = horizontal ? start.x : start.y;
+    const float minor = horizontal ? start.y : start.x;
+    const float run = horizontal ? delta.x : delta.y;
+    const float rise = horizontal ? delta.y : delta.x;
+    const float normal_minor = horizontal ? normal.y : normal.x;
+    const int columns = horizontal ? gray.cols : gray.rows;
+    const int rows = horizontal ? gray.rows : gray.cols;
+    const auto pitch = static_cast<std::ptrdiff_t>(gray.step[0]);
+    const auto column_step = horizontal ? 1 : pitch;
+    const auto row_step = horizontal ? pitch : 1;
+    const int extent = cvCeil(radius_px / std::abs(normal_minor));
+    const int polarity = normal_minor > 0 ? 1 : -1;
+    const float along_edge = rise / delta.dot(delta);
+    const int probes = std::clamp(cvRound(std::abs(run) / spacing_px), 12, kMaximumRailSamples);
+    const float end_margin = std::clamp((extent + 1) * std::abs(along_edge), .025F, .25F);
+    count = 0;
+    for (int i = 0; i < probes; ++i) {
+        // Keep the transverse scan away from the two adjoining edges.
+        const float fraction = end_margin + (1.F - 2.F * end_margin) * (i + .5F) / probes;
+        const int x = cvRound(major + fraction * run);
+        if (x < 0 || x >= columns)
+            continue;
+        const float t = (x - major) / run;
+        const float expected = minor + t * rise;
+        const int center = cvRound(expected);
+        if (center < extent + 1 || center >= rows - extent - 1)
+            continue;
+        const auto* pixel = gray.data + x * column_step + (center - extent) * row_step;
+        float energy = 0, moment = 0;
+        int peak = 0;
+        for (int j = -extent; j <= extent; ++j, pixel += row_step) {
+            const int gradient = std::max(0, polarity * (pixel[row_step] - pixel[-row_step]));
+            const float weight = static_cast<float>(gradient * gradient);
+            peak = std::max(peak, gradient);
+            energy += weight;
+            moment += weight * j;
+        }
+        if (peak >= 9 && energy >= 50) {
+            const float shift = center - expected + moment / energy;
+            samples[count++] = {t + shift * along_edge, shift * normal_minor};
+        }
+    }
+    return count >= probes / 3;
+}
+
+bool fit_affine_offsets(const std::array<RailSample, kMaximumRailSamples>& samples, int count,
                         float& intercept, float& slope) {
     constexpr float kRobustResidualPx = 2.25F;
     intercept = slope = 0;
@@ -480,7 +532,7 @@ bool fit_affine_offsets(const std::array<RailSample, kRailSamples>& samples, int
     return true;
 }
 
-bool fit_quadratic_offsets(const std::array<RailSample, kRailSamples>& samples, int count,
+bool fit_quadratic_offsets(const std::array<RailSample, kMaximumRailSamples>& samples, int count,
                            float intercept, float slope, float maximum_quadratic_px,
                            std::array<float, 3>& coefficients) {
     float system[3][4]{};
@@ -532,7 +584,8 @@ bool fit_quadratic_offsets(const std::array<RailSample, kRailSamples>& samples, 
 }  // namespace
 
 bool fit_long_tag_edges(const cv::Mat& gray, const Quad& corners, Quad& fitted,
-                        const LargeTagRefinementConfig& config, bool straight_rails) {
+                        const LargeTagRefinementConfig& config, bool straight_rails,
+                        int scanline_spacing_px) {
     std::array<RailTangents, 4> rails;
     float spread = 0;
     int spread_count = 0;
@@ -543,10 +596,16 @@ bool fit_long_tag_edges(const cv::Mat& gray, const Quad& corners, Quad& fitted,
         if (!std::isfinite(length_px) || length_px < config.minimum_side_px_)
             return false;
         const Point normal(delta.y / length_px, -delta.x / length_px);
-        std::array<RailSample, kRailSamples> samples;
+        std::array<RailSample, kMaximumRailSamples> samples;
         int count;
-        if (!measure_rail(gray, start, delta, normal, config.search_radius_px_, samples, count,
-                          spread, spread_count))
+        const bool measured =
+                straight_rails && scanline_spacing_px > 0
+                        ? measure_scanline_rail(gray, start, delta, normal,
+                                                config.search_radius_px_, scanline_spacing_px,
+                                                samples, count)
+                        : measure_rail(gray, start, delta, normal, config.search_radius_px_,
+                                       samples, count, spread, spread_count);
+        if (!measured)
             return false;
         float intercept, slope;
         if (!fit_affine_offsets(samples, count, intercept, slope))
@@ -586,7 +645,8 @@ bool fit_long_tag_edges(const cv::Mat& gray, const Quad& corners, Quad& fitted,
     return true;
 }
 void refine_large_tags(const cv::Mat& gray, std::vector<Detection>& tags,
-                       const LargeTagRefinementConfig& config, bool straight_rails) {
+                       const LargeTagRefinementConfig& config, bool straight_rails,
+                       int scanline_spacing_px) {
     if (!config.enabled_ || tags.empty() || tags.size() > config.maximum_tags_ ||
         (!straight_rails && gray.total() < config.minimum_frame_pixels_))
         return;
@@ -603,7 +663,8 @@ void refine_large_tags(const cv::Mat& gray, std::vector<Detection>& tags,
             (!straight_rails && shortest_px < config.minimum_short_to_long_ratio_ * longest_px))
             continue;
         Quad refined;
-        if (!fit_long_tag_edges(gray, corners, refined, config, straight_rails))
+        if (!fit_long_tag_edges(gray, corners, refined, config, straight_rails,
+                                scanline_spacing_px))
             continue;
         if (verify_payload(gray, refined, tag.id_, config.minimum_ring_matches_,
                            config.minimum_decode_contrast_, tag.corrected_bits_))

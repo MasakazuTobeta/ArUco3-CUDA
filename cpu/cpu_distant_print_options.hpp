@@ -24,6 +24,25 @@ struct CpuDistantPayloadOptions {
     int large_transitions_ = 6;
 };
 
+/// Recover an isolated oblique print and refine its border under mixed camera illumination.
+/// Ownership: stores its settings by value. Synchronization: plain host values.
+/// Example input: a shadow with a 40-level ink threshold.
+/// Example output: a bounded search for a tag on the dark backing.
+struct CpuObliquePrintOptions {
+    int shadow_threshold_ = 40;
+    int maximum_shadow_luma_ = 128;
+    int minimum_shadow_edges_per_mille_ = 40;
+    double maximum_shadow_aspect_ = 3.;
+    int maximum_camera_dark_luma_ = 80;
+    int maximum_camera_bright_luma_ = 208;
+    int minimum_camera_span_ = 48;
+    int minimum_camera_edges_per_mille_ = 60;
+    int minimum_rim_side_px_ = 24;
+    int maximum_rim_side_px_ = 256;
+    float minimum_rim_shift_px_ = .35F;
+    float boundary_shift_ratio_ = .016F;
+};
+
 /// Source-pixel bounds for checking distant prints on textured camera frames.
 /// Ownership: stores its settings by value.
 /// Synchronization: plain host values.
@@ -54,6 +73,7 @@ struct CpuDistantPrintOptions {
     std::optional<CpuDistantPayloadOptions> payload_ = CpuDistantPayloadOptions{};
     CpuCameraTextureOptions search_texture_{110, 34, 40, 12};
     CpuCameraTextureOptions cut_texture_{40, 34, 40, 12};
+    std::optional<CpuObliquePrintOptions> oblique_ = CpuObliquePrintOptions{};
 };
 namespace detail {
 bool valid_distant_print_options(const CpuDistantPrintOptions& options) noexcept;

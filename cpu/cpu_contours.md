@@ -33,10 +33,15 @@ on little-endian Arm64 and SSE2. The row guard closes a run at the right edge.
 The Arm64 packed scan selects potential returns to foreground and potential
 hole starts using the current visited bytes. Tracing can only remove one of
 these starts, so a second check when taking a set bit keeps the same path
-order. The exact bounded polygon approximation handles full paths up to
-2,048 unit steps on Arm64. It records the earliest equal-distance point
-and stops when the pending arc count implies more than four final vertices.
-The larger-path fallback calls OpenCV with the same epsilon.
+order. On Arm64 the tracer retains the discovery point and each change of
+direction. The distance from a straight run to a trial approximation segment
+reaches its maximum at a run endpoint. Preserving the discovery point also
+preserves the first farthest point in a tie. The tracer counts unit steps as it follows
+each straight run. The detector uses this perimeter for eligibility and
+approximation, then expands only accepted quadrilaterals into full pixel paths.
+
+Arm64 and AVX2 use the bounded approximation for paths up to 2,048 unit steps.
+AVX2 supplies the full path. Larger paths use OpenCV with the same epsilon.
 
 Independent threshold windows can still run in parallel. This helper deliberately
 does not use the upstream contour finder's internal stripe scheduler: tracing

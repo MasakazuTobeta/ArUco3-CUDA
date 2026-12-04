@@ -161,8 +161,10 @@ of two consecutive source rows. At least two axial neighbors support interior ma
 Components spanning at least six sampled rows and columns are measured in this rectangular grid and verified against the original image.
 The ROI stride, the final partial tile and odd final rows are respected by all CPU backends.
 For 32-pixel tiles and widths divisible by 64, little-endian AArch64 and AVX2 builds
-pack two adjacent tiles into one output word. A pair below both contrast floors emits
-zero without rereading its rows. Other dimensions use the ordinary tile traversal.
+pack two adjacent tiles into one output word. AArch64 packs neighboring words together
+for complete 32-row tiles, then handles an unpaired word or a partial bottom tile one
+word at a time. A pair below both contrast floors emits zero without rereading its rows.
+Other dimensions use the ordinary tile traversal.
 For tag36h11 with one border cell, a rejected native candidate with both diagonals at
 most 45 pixels can retry once. The retry reads the 64 projective cell centers
 with bilinear interpolation, estimates dark and light means, checks the outer

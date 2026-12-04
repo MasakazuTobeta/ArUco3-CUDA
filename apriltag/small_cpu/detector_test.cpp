@@ -808,6 +808,37 @@ void check_component_candidates() {
         workspace.extract(mask, component, candidates);
         require(candidates.empty(), "Solid component accepted as a border");
     }
+    // Each bridge joins an already merged group to a new root. Later rows still
+    // contribute via all five provisional labels, including across a packed-word boundary.
+    cv::Mat bridges(24, 131, CV_8UC1, cv::Scalar(0));
+    const cv::Rect box(61, 2, 19, 19);
+    auto patch = bridges(box);
+    for (int x : {0, 5, 10, 15, 18})
+        patch.col(x).setTo(255);
+    patch.row(4).colRange(15, 19).setTo(255);
+    patch.row(7).colRange(10, 16).setTo(255);
+    patch.row(10).colRange(5, 11).setTo(255);
+    patch.row(13).colRange(0, 6).setTo(255);
+    patch.row(18).setTo(255);
+    const int area = cv::countNonZero(patch);
+    const int words = (bridges.cols + 63) / 64;
+    std::vector<std::uint64_t> bits(static_cast<std::size_t>(words) * bridges.rows);
+    for (int y = 0; y < bridges.rows; ++y)
+        for (int x = 0; x < bridges.cols; ++x)
+            if (bridges.at<std::uint8_t>(y, x))
+                bits[static_cast<std::size_t>(y) * words + x / 64] |= std::uint64_t{1} << (x % 64);
+    for (const double margin : {-.25, .25}) {
+        component.minimum_fill_ratio_ = (area + margin) / box.area();
+        workspace.extract(bridges, component, candidates);
+        if (margin < 0)
+            require(candidates.size() == 1 && cv::boundingRect(candidates.front()) == box,
+                    "Lost pixels after a chain of component merges");
+        else
+            require(candidates.empty(), "Counted merged component pixels twice");
+        const auto expected = candidates;
+        workspace.extract_packed(bridges.size(), bits, component, candidates, nullptr);
+        require(candidates == expected, "Packed component merges changed fill or corner ordering");
+    }
 }
 
 void check_native_component_runs() {
@@ -1011,9 +1042,10 @@ void check_large_tag_rails() {
     const Quad coarse{expected[0] + Point(2, 3), expected[1] + Point(-3, 2),
                       expected[2] + Point(-2, -2), expected[3] + Point(1, -3)};
     LargeTagRefinementConfig config;
-    for (bool straight : {false, true}) {
+    for (int spacing : {-1, 0, 6}) {
+        const bool straight = spacing >= 0;
         Quad refined;
-        require(fit_long_tag_edges(frame, coarse, refined, config, straight),
+        require(fit_long_tag_edges(frame, coarse, refined, config, straight, std::max(0, spacing)),
                 "A full blurred marker did not support its outer rails");
         for (std::size_t i = 0; i < expected.size(); ++i)
             require(length(refined[i] - expected[i]) < .35F, "Rail fit missed the physical corner");
@@ -1021,7 +1053,7 @@ void check_large_tag_rails() {
                                   config.minimum_decode_contrast_, 0);
         require(check.id == kTagId && check.rotation == 0, "Rail fit changed the oriented code");
         config.maximum_corner_motion_px_ = .1F;
-        require(!fit_long_tag_edges(frame, coarse, refined, config, straight),
+        require(!fit_long_tag_edges(frame, coarse, refined, config, straight, std::max(0, spacing)),
                 "Rail fit ignored its displacement limit");
         config.maximum_corner_motion_px_ = 11.F;
     }
@@ -1033,6 +1065,42 @@ void check_large_tag_rails() {
     invalid = {};
     invalid.large_tag_refinement_.minimum_side_px_ = std::numeric_limits<float>::quiet_NaN();
     require_invalid([&] { VideoDetector detector(invalid); });
+}
+
+// The intensity is a smooth function of signed distance to a rotated square.
+// Its physical boundary is independent of both the candidate fit and OpenCV.
+void check_scanline_rail_geometry() {
+    using namespace aruco3cuda::apriltag_small_cpu::detail;
+    const aruco3cuda::apriltag_small_cpu::LargeTagRefinementConfig settings;
+    cv::Mat storage(290, 325, CV_8U, cv::Scalar(2));
+    cv::Mat frame = storage(cv::Rect(8, 7, 291, 273));
+    for (const float angle : {-.82F, -.21F, .36F, 1.38F}) {
+        const Point u(std::cos(angle), std::sin(angle)), v(-u.y, u.x);
+        for (const float half : {34.5F, 65.25F, 89.F}) {
+            const Point center(144.3F + angle, 136.75F - angle);
+            for (int y = 0; y < frame.rows; ++y) {
+                auto* row = frame.ptr<uchar>(y);
+                for (int x = 0; x < frame.cols; ++x) {
+                    const Point offset = Point(x, y) - center;
+                    const float distance =
+                            std::max(std::abs(offset.dot(u)), std::abs(offset.dot(v))) - half;
+                    row[x] = cv::saturate_cast<uchar>(125.F + 85.F * std::erf(.55F * distance));
+                }
+            }
+            const Quad truth{{center - half * (u + v), center + half * (u - v),
+                              center + half * (u + v), center - half * (u - v)}};
+            Quad guess = truth, fit;
+            guess[0] += Point(2.F, -1.F);
+            guess[1] += Point(-1.5F, 2.F);
+            guess[2] += Point(-1.F, -1.5F);
+            guess[3] += Point(1.F, 2.F);
+            require(fit_long_tag_edges(frame, guess, fit, settings, true, 6),
+                    "Straight native scanlines did not fit a rotated square");
+            for (std::size_t i = 0; i < fit.size(); ++i)
+                require(length(fit[i] - truth[i]) < .15F,
+                        "Straight native scanlines missed a known rotated corner");
+        }
+    }
 }
 
 void check_adaptive_tile_mask() {
@@ -2937,6 +3005,7 @@ int main() {
     check_fused_mask();
     check_adaptive_tile_mask();
     check_large_tag_rails();
+    check_scanline_rail_geometry();
     check_small_tag_refinement();
     check_cropped_eroded_mask();
     check_bounded_adaptive_mask();

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_distant_print_options.hpp"
 #include "cpu_exposure_bracket_candidates.hpp"
+#include "cpu_repeated_print_search.hpp"
 
 #include "cpu_detector.hpp"
+#include "cpu_gray_bits.hpp"
 #include "geometry.hpp"
 #include "sampled_quad.hpp"
 #include "tag_decode.hpp"
@@ -55,7 +57,8 @@ bool valid_exposure_bracket(const CpuExposureBracketOptions& options) {
             return false;
     }
     const auto& t = options.thresholds_;
-    return options.prefit_stride_px_ >= 0 && options.prefit_stride_px_ <= 4 &&
+    return options.maximum_component_aspect_ >= 1. && options.maximum_component_aspect_ < 32768. &&
+           options.prefit_stride_px_ >= 0 && options.prefit_stride_px_ <= 4 &&
            options.mask_count_ >= 1 && options.mask_count_ <= 3 && t[0] >= 0 && t[0] < t[1] &&
            t[1] < t[2] && t[2] <= 255 &&
            std::all_of(options.sample_strides_px_.begin(), options.sample_strides_px_.end(),
@@ -193,19 +196,68 @@ bool exposure_quad(const std::vector<cv::Point>& path, int minimum_side,
     std::copy_n(polygon.begin(), 4, quad.corners_.begin());
     return true;
 }
-}  // namespace
 
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+// The two stride-four exposure passes share the sampled pixels. Their
+// thresholds and the order of their contour/component searches stay distinct.
+bool pack_exposure_pair(const cv::Mat& image, int low, int high, std::vector<std::uint64_t>& first,
+                        std::vector<std::uint64_t>& second) {
+    if (image.cols < 256)
+        return false;
+    const int width = (image.cols + 3) / 4;
+    const int height = (image.rows + 3) / 4;
+    const int words = (width + 63) / 64;
+    first.resize(static_cast<std::size_t>(words) * height);
+    second.resize(first.size());
+    const GrayComparisonBits pack;
+    const auto low_limit = vdupq_n_u8(static_cast<std::uint8_t>(low));
+    const auto high_limit = vdupq_n_u8(static_cast<std::uint8_t>(high));
+    for (int y = 0; y < height; ++y) {
+        const auto* row = image.ptr<std::uint8_t>(std::min(4 * y + 1, image.rows - 1));
+        auto* low_row = first.data() + static_cast<std::size_t>(y) * words;
+        auto* high_row = second.data() + static_cast<std::size_t>(y) * words;
+        int x = 0;
+        for (; image.cols - 4 * x >= 256; x += 64) {
+            const auto* p = row + 4 * x;
+            const auto a = vld4q_u8(p).val[1], b = vld4q_u8(p + 64).val[1];
+            const auto c = vld4q_u8(p + 128).val[1], d = vld4q_u8(p + 192).val[1];
+            const auto select = [&](uint8x16_t limit) {
+                return pack.pack(vcleq_u8(a, limit), vcleq_u8(b, limit), vcleq_u8(c, limit),
+                                 vcleq_u8(d, limit));
+            };
+            low_row[x / 64] = select(low_limit);
+            high_row[x / 64] = select(high_limit);
+        }
+        if (x < width) {
+            std::uint64_t lo = 0, hi = 0;
+            for (int i = x; i < width; ++i) {
+                const int value = row[std::min(4 * i + 1, image.cols - 1)];
+                lo |= std::uint64_t(value <= low) << (i - x);
+                hi |= std::uint64_t(value <= high) << (i - x);
+            }
+            low_row[x / 64] = lo;
+            high_row[x / 64] = hi;
+        }
+    }
+    return true;
+}
+#endif
+}  // namespace
 void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBracketOptions& options,
                                      int cells_across, int border_cells,
                                      std::vector<std::vector<cv::Point2f>>& candidates,
                                      std::vector<std::vector<cv::Point>>& contours,
                                      DistantPrintRegions* regions,
-                                     const std::vector<std::array<cv::Point2f, 4>>* known) {
+                                     RepeatedPrintProposals* repeated) {
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    std::vector<std::uint64_t> last_mask;
+#endif
     for (std::size_t pass = 0; pass < static_cast<std::size_t>(options.mask_count_); ++pass) {
         apriltag_small_cpu::ComponentConfig config;
         const auto& tiles = options.native_tiles_;
         const int stride = tiles ? 1 : options.sample_strides_px_[pass];
         const int row_stride = tiles ? 2 : stride;
+        config.maximum_aspect_ratio_ = options.maximum_component_aspect_;
         if (tiles) {
             config.minimum_quad_side_samples_ = tiles->minimum_component_side_;
             config.maximum_quad_side_samples_ = tiles->maximum_component_side_;
@@ -213,6 +265,14 @@ void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBrac
             config.minimum_fill_ratio_ = tiles->minimum_component_fill_;
             config.maximum_fill_ratio_ = tiles->maximum_component_fill_;
             config.minimum_quad_hull_ratio_ = tiles->minimum_quad_hull_ratio_;
+        }
+        if (tiles && repeated) {
+            // One mask row represents two native rows. A strongly foreshortened print
+            // can occupy only three samples on its short axis.
+            config.minimum_quad_side_samples_ = 3;
+            config.maximum_aspect_ratio_ =
+                    static_cast<double>(repeated->options_.oblique_maximum_aspect_);
+            config.hull_tolerance_ratio_ = repeated->options_.oblique_hull_tolerance_;
         }
         const int threshold = options.thresholds_[pass];
         config.sample_stride_px_ = stride;
@@ -237,10 +297,12 @@ void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBrac
             for (std::size_t i = 0; i < quad.size(); ++i)
                 if (photo::length(quad[i] - quad[(i + 1) % 4]) < 6.0F)
                     return;
-            if (known && std::any_of(known->begin(), known->end(), [&](const photo::Quad& seed) {
-                    const float radius = .10F * photo::length(seed[0] - seed[2]);
-                    return photo::close_quad(quad, seed, radius, radius, true);
-                }))
+            if (repeated &&
+                std::any_of(repeated->known_.begin(), repeated->known_.end(),
+                            [&](const photo::Quad& seed) {
+                                const float radius = .10F * photo::length(seed[0] - seed[2]);
+                                return photo::close_quad(quad, seed, radius, radius, true);
+                            }))
                 return;
             if (regions &&
                 !regions->supports_payload(image, quad,
@@ -280,8 +342,23 @@ void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBrac
                 }
                 cv::findContours(binary, paths_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
             }
-            for (const auto& path : paths_)
+            for (const auto& path : paths_) {
+                if (repeated && path.size() == 4) {
+                    const auto bounds = cv::boundingRect(path);
+                    const auto& limits = repeated->options_;
+                    if (bounds.width >= limits.oblique_minimum_aspect_ * bounds.height &&
+                        bounds.width >= limits.oblique_minimum_width_px_ &&
+                        bounds.width <= limits.oblique_maximum_width_px_) {
+                        photo::Quad quad;
+                        for (int i = 0; i < 4; i++)
+                            quad[i] = {float(path[i].x), float(path[i].y * row_stride)};
+                        if (photo::cross(quad[1] - quad[0], quad[2] - quad[1]) < 0)
+                            std::swap(quad[1], quad[3]);
+                        repeated->oblique_.push_back(quad);
+                    }
+                }
                 emit(path);
+            }
             return;
         }
         if (size.width >= 32768 || size.height >= 32768) {
@@ -292,7 +369,16 @@ void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBrac
                 emit(path);
         } else if (pass == 1) {
             const auto begin = candidates.size();
-            if (photo::ComponentCandidates::pack_trace_samples(image, threshold, stride, packed_))
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+            const bool paired = stride == 4 && options.mask_count_ == 3 &&
+                                options.sample_strides_px_[2] == stride &&
+                                pack_exposure_pair(image, threshold, options.thresholds_[2],
+                                                   packed_, last_mask);
+#else
+            constexpr bool paired = false;
+#endif
+            if (paired ||
+                photo::ComponentCandidates::pack_trace_samples(image, threshold, stride, packed_))
                 scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(size, packed_, emit);
             else
                 scanner_.for_each<cv::CHAIN_APPROX_SIMPLE, true>(
@@ -301,13 +387,20 @@ void ExposureBracketCandidates::find(const cv::Mat& image, const CpuExposureBrac
             std::reverse(candidates.begin() + static_cast<std::ptrdiff_t>(begin), candidates.end());
             std::reverse(contours.begin() + static_cast<std::ptrdiff_t>(begin), contours.end());
         } else {
-            if (stride == 2 && photo::ComponentCandidates::native_stride2_available(image.cols))
-                components_.extract_native_stride2(image, threshold, config, paths_);
-            else if (photo::ComponentCandidates::pack_trace_samples(image, threshold, stride,
-                                                                    packed_))
-                components_.extract_packed(size, packed_, config, paths_, nullptr);
-            else
-                components_.extract(mask_.build_components(image, config), config, paths_);
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+            if (!last_mask.empty()) {
+                components_.extract_packed(size, last_mask, config, paths_, nullptr);
+            } else
+#endif
+            {
+                if (stride == 2 && photo::ComponentCandidates::native_stride2_available(image.cols))
+                    components_.extract_native_stride2(image, threshold, config, paths_);
+                else if (photo::ComponentCandidates::pack_trace_samples(image, threshold, stride,
+                                                                        packed_))
+                    components_.extract_packed(size, packed_, config, paths_, nullptr);
+                else
+                    components_.extract(mask_.build_components(image, config), config, paths_);
+            }
             for (const auto& path : paths_)
                 emit(path);
         }

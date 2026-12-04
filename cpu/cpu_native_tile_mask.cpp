@@ -83,42 +83,51 @@ void pack_row(const std::uint8_t* top, const std::uint8_t* bottom, int width,
 }
 
 #if defined(__aarch64__) && defined(__AARCH64EL__)
-// Each output word spans two 32-pixel tiles. Keep both thresholds in registers
-// while packing their rows, then advance to the next pair of tiles.
-void pack_tile_pair(const cv::Mat& image, int x, int y, int rows,
-                    const CpuNativeTileOptions& options, std::uint64_t* output, int row_words) {
-    auto left_low = vdupq_n_u8(255), right_low = left_low;
-    auto left_high = vdupq_n_u8(0), right_high = left_high;
-    for (int j = 0; j < rows; j += 4) {
+// Each word spans two 32-pixel tiles. Process neighboring words on the same
+// source row to read a contiguous span before advancing to the next row.
+template <int kWords, bool kFullTile>
+void pack_tile_words(const cv::Mat& image, int x, int y, int rows,
+                     const CpuNativeTileOptions& options, std::uint64_t* output, int row_words) {
+    const int tile_rows = kFullTile ? 32 : rows;
+    constexpr int kTiles = 2 * kWords;
+    uint8x16_t lowest[kTiles], highest[kTiles];
+    for (int tile = 0; tile < kTiles; ++tile) {
+        lowest[tile] = vdupq_n_u8(255);
+        highest[tile] = vdupq_n_u8(0);
+    }
+    for (int j = 0; j < tile_rows; j += 4) {
         const auto* row = image.ptr<std::uint8_t>(y + j) + x;
-        const auto left = vld2q_u8(row).val[0], right = vld2q_u8(row + 32).val[0];
-        left_low = vminq_u8(left_low, left);
-        left_high = vmaxq_u8(left_high, left);
-        right_low = vminq_u8(right_low, right);
-        right_high = vmaxq_u8(right_high, right);
+        for (int tile = 0; tile < kTiles; ++tile) {
+            const auto even = vld2q_u8(row + 32 * tile).val[0];
+            lowest[tile] = vminq_u8(lowest[tile], even);
+            highest[tile] = vmaxq_u8(highest[tile], even);
+        }
     }
-    const auto exclusive_limit = [&](uint8x16_t low, uint8x16_t high) {
-        const int limit = threshold_for_range(vminvq_u8(low), vmaxvq_u8(high), options) + 1;
-        return static_cast<std::uint8_t>(limit);
-    };
-    const auto left = exclusive_limit(left_low, left_high);
-    const auto right = exclusive_limit(right_low, right_high);
-    if (left == 0 && right == 0) {
-        for (int j = 0; j < rows; j += 2)
-            output[static_cast<std::size_t>(j / 2) * row_words] = 0;
-        return;
+    std::uint8_t limits[kTiles];
+    uint8x16_t cutoffs[kTiles];
+    for (int tile = 0; tile < kTiles; ++tile) {
+        const int low = vminvq_u8(lowest[tile]), high = vmaxvq_u8(highest[tile]);
+        limits[tile] = static_cast<std::uint8_t>(threshold_for_range(low, high, options) + 1);
+        cutoffs[tile] = vdupq_n_u8(limits[tile]);
     }
-    const auto left_limit = vdupq_n_u8(left), right_limit = vdupq_n_u8(right);
     const GrayComparisonBits comparison;
-    for (int j = 0; j < rows; j += 2) {
+    for (int j = 0; j < tile_rows; j += 2) {
         const auto* top = image.ptr<std::uint8_t>(y + j) + x;
-        const auto* bottom = image.ptr<std::uint8_t>(std::min(y + j + 1, image.rows - 1)) + x;
-        const auto compare = [&](int offset, uint8x16_t limit) {
-            return vcltq_u8(vminq_u8(vld1q_u8(top + offset), vld1q_u8(bottom + offset)), limit);
-        };
-        output[static_cast<std::size_t>(j / 2) * row_words] =
-                comparison.pack(compare(0, left_limit), compare(16, left_limit),
-                                compare(32, right_limit), compare(48, right_limit));
+        const int next_row = kFullTile ? y + j + 1 : std::min(y + j + 1, image.rows - 1);
+        const auto* bottom = image.ptr<std::uint8_t>(next_row) + x;
+        auto* target = output + static_cast<std::size_t>(j / 2) * row_words;
+        for (int word = 0; word < kWords; ++word) {
+            if (limits[2 * word] == 0 && limits[2 * word + 1] == 0) {
+                target[word] = 0;
+                continue;
+            }
+            const auto compare = [&](int offset) {
+                const int column = 64 * word + offset;
+                const auto darker = vminq_u8(vld1q_u8(top + column), vld1q_u8(bottom + column));
+                return vcltq_u8(darker, cutoffs[2 * word + offset / 32]);
+            };
+            target[word] = comparison.pack(compare(0), compare(16), compare(32), compare(48));
+        }
     }
 }
 #endif
@@ -194,8 +203,20 @@ cv::Size NativeTileMask::build(const cv::Mat& image, const CpuNativeTileOptions&
 #if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__AVX2__)
         if (side == 32 && size.width % 64 == 0) {
             auto* first = unfiltered_.data() + static_cast<std::size_t>(y / 2) * words;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+            int word = 0;
+            if (rows == 32) {
+                for (; word + 1 < words; word += 2)
+                    pack_tile_words<2, true>(image, 64 * word, y, rows, options, first + word,
+                                             words);
+            }
+            // The partial bottom tile and the final unpaired word share the edge path.
+            for (; word < words; ++word)
+                pack_tile_words<1, false>(image, 64 * word, y, rows, options, first + word, words);
+#else
             for (int x = 0; x < size.width; x += 64)
                 pack_tile_pair(image, x, y, rows, options, first + x / 64, words);
+#endif
             continue;
         }
 #endif

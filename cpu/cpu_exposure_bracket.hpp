@@ -42,6 +42,7 @@ struct CpuExposureBracketOptions {
     float minimum_ring_contrast_ = 15.0F;
     /// Use local illumination and two-row pooling in place of the three global masks.
     std::optional<CpuNativeTileOptions> native_tiles_;
+    double maximum_component_aspect_ = 2.1;  ///< Applies to the global luminance masks.
 };
 
 /// Configure centered native-image payload sampling and exposure-bracket acquisition.

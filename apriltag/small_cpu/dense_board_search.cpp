@@ -762,6 +762,11 @@ Decode DenseBoardSearch::read_candidate(const cv::Mat& gray, Quad& quad, float s
     return best;
 }
 
+bool DenseBoardSearch::verify_refitted(const cv::Mat& gray, Quad quad, int id, int matches,
+                                       float contrast, int corrected) {
+    return fit_outer_border(gray, quad) &&
+           verify_payload(gray, quad, id, matches, contrast, corrected).has_value();
+}
 const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool verify_seeds,
                                                        int minimum_box_area_px2,
                                                        const std::vector<Quad>* known) {
@@ -814,7 +819,7 @@ const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool
         if (match.id < 0)
             continue;
         auto fitted = quad;
-        if (fit_outer_border(gray, fitted)) {
+        if (!config_.independent_rim_fit_ && fit_outer_border(gray, fitted)) {
             auto verified =
                     decode(gray, fitted, config_.minimum_ring_matches_,
                            config_.minimum_decode_contrast_, config_.maximum_corrected_bits_);
@@ -836,6 +841,8 @@ const std::vector<Detection>& DenseBoardSearch::detect(const cv::Mat& gray, bool
         detections_.push_back({match.id, canonical, match.distance});
     }
     // Planar refinement uses all independent observations, including current seed duplicates.
+    if (config_.independent_rim_fit_)
+        return detections_;
     if (skipped && detections_.size() + skipped >= config_.minimum_planar_tags_)
         return detect(gray, verify_seeds, minimum_box_area_px2);
     if (detections_.size() < config_.minimum_planar_tags_ ||

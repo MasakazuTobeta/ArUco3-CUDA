@@ -116,7 +116,9 @@ struct CpuResult {
 
 namespace detail {
 class CpuRepeatedPrintSearch;
+struct CpuRegionProposals;
 struct DistantPrintRegions;
+struct RepeatedPrintProposals;
 }  // namespace detail
 
 /// Experimental CPU detector with no CUDA execution or runtime dependency.
@@ -160,11 +162,14 @@ public:
     Status detect(const cv::Mat& image, CpuResult* out, std::string* out_message = nullptr);
 
 private:
+    friend class CpuVideoDetector;
     friend class CpuTag36h11VideoDetector;
     friend class detail::CpuRepeatedPrintSearch;
     Status detect_with_regions(const cv::Mat& image, CpuResult* out, std::string* out_message,
                                detail::DistantPrintRegions* regions,
-                               const std::vector<std::array<cv::Point2f, 4>>* known = nullptr);
+                               detail::RepeatedPrintProposals* repeated = nullptr,
+                               detail::CpuRegionProposals* prior = nullptr,
+                               float rim_fit_side_px = 0);
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

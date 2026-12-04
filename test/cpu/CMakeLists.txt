@@ -13,7 +13,7 @@ add_executable(aruco3cuda_cpu_tests
   test_cpu_detector.cpp test_cpu_exposure_bracket.cpp
   test_cpu_distant_print.cpp test_cpu_grid_refine.cpp test_cpu_threshold.cpp test_cpu_grouping.cpp
   test_cpu_accuracy_stress.cpp test_cpu_sparse_pyramid.cpp test_cpu_contours.cpp
-  test_cpu_video_detector.cpp test_cpu_local_component_mask.cpp test_cpu_tag36h11_video.cpp test_cpu_stationary_field.cpp)
+  test_cpu_video_detector.cpp test_cpu_local_component_mask.cpp test_cpu_tag36h11_video.cpp test_cpu_repeated_print_rim.cpp test_cpu_stationary_field.cpp)
 target_link_libraries(aruco3cuda_cpu_tests
   PRIVATE aruco3cuda::cpu aruco3cuda::corpusgen aruco3cuda::cpu_quality
     aruco3cuda::warnings aruco3cuda::coverage

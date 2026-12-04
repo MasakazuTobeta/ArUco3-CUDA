@@ -14,7 +14,7 @@ CpuPrintedBoardSearch::CpuPrintedBoardSearch(const CpuPrintedBoardOptions& optio
         options.maximum_dark_luma_ >= options.minimum_light_luma_ ||
         options.minimum_light_luma_ > 255 || options.minimum_midtones_per_mille_ < 0 ||
         options.minimum_midtones_per_mille_ > 1000 || options.maximum_edges_per_mille_ < 0 ||
-        options.maximum_edges_per_mille_ > 1000)
+        options.maximum_edges_per_mille_ > 1000 || options.rail_sample_spacing_px_ < 0)
         throw std::invalid_argument("invalid printed board field thresholds");
 }
 
@@ -46,7 +46,8 @@ bool CpuPrintedBoardSearch::detect(const cv::Mat& gray, CpuVideoResult& result) 
     if (tags.empty())
         return false;
     const bool pitched = board_.has_board_pitch();
-    apriltag_small_cpu::detail::refine_large_tags(gray, tags, {}, true);
+    apriltag_small_cpu::detail::refine_large_tags(gray, tags, {}, true,
+                                                  options_.rail_sample_spacing_px_);
     CpuResult acquired;
     for (auto& tag : tags) {
         if (!pitched && tag.corrected_bits_ != 0)

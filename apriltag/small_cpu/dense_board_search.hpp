@@ -18,6 +18,7 @@ void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
 #endif
 
 struct DenseBoardConfig {
+    bool independent_rim_fit_ = false;  // Caller fits all accepted quads on the native image.
     int minimum_island_contrast_ = 18;
     int minimum_tile_contrast_ = 24;
     std::size_t minimum_candidates_ = 7;
@@ -42,6 +43,10 @@ public:
     const std::vector<Detection>& detect(const cv::Mat& gray, bool verify_seeds = false,
                                          int minimum_box_area_px2 = 0,
                                          const std::vector<Quad>* known = nullptr);
+
+    // Retry source-rim fitting when the independent current-frame word needs confirmation.
+    static bool verify_refitted(const cv::Mat& gray, Quad quad, int id, int ring_matches,
+                                float contrast, int corrected_bits);
 
 private:
     void make_mask(const cv::Mat& gray);

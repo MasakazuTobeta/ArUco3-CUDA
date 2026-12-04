@@ -16,6 +16,8 @@ Before fitting edges on native or shadow candidates, a 4×4 grid checks variatio
 
 The verifier follows the exterior of a dark component near the center of each candidate window, fits a four-corner polygon, refines the corners in the current image, and decodes the tag36h11 border and payload. A spatial check suppresses duplicate positions while allowing repeated marker IDs at different locations. The options control the source-pixel search bounds, row stride, edge contrast, candidate votes and decode tolerance.
 
+During a dim camera acquisition, a single low-luminance mask checks for oblique prints on dark backing. A known marker restricts the retry to a horizontal band. On an isolated marker, a wide gradient fit that shifts a corner can trigger a fit to the shared ink–paper boundary. The detector accepts new corners only after verifying the original ID and orientation on the current image. Reset `CpuDistantPrintOptions::oblique_` to disable these checks.
+
 For an established native camera route, a fresh alignment check and current texture evidence send consecutive confirmed cuts or continued small-marker tracking straight to camera acquisition. The first cut after aligned tracking uses the regular full acquisition. The native shadow retry uses the configured sample stride. The optional camera reacquisition pass then receives the combined detections.
 
 ## Goals

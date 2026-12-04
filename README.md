@@ -79,46 +79,35 @@ host GPU p50 ranged from 1.31 to 4.23 ms across these machines.
 
 #### CPU video
 
-One-core median detector-call latency (p50, ms) for a moving marker over
-fixed texture. All routes process the same 24 rendered frames with ArUco3
-enabled. “Single image” uses the project's full-frame detector. “No history”
-resets the video detector before every frame. Ordered mode retains history
-within the sequence. All four routes were remeasured in the December 2
-six-host run with OpenCV 4.14.0.
+Median call latency (p50, ms) on one CPU core, using the same 24 frames of a moving `DICT_ARUCO_MIP_36h12` marker over fixed texture. Single image runs the full-frame detector. No history resets video state before each frame. Ordered retains it.
 
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DGX Spark | 2.338 | 1.314 | 1.322 | 0.285 | 4.220 | 2.134 | 2.302 | 0.695 |
-| Jetson AGX Orin | 5.108 | 3.140 | 3.236 | 0.788 | 10.599 | 5.578 | 5.964 | 2.283 |
-| Jetson AGX Thor | 3.916 | 2.182 | 2.220 | 0.499 | 7.901 | 3.755 | 3.921 | 1.319 |
-| Xeon w7-3565X | 2.654 | 1.900 | 1.925 | 0.406 | 5.363 | 2.967 | 3.129 | 1.035 |
-| Core i9-12900KS | 2.269 | 1.732 | 1.747 | 0.372 | 4.412 | 2.708 | 2.791 | 0.925 |
-| Core Ultra 7 265 | 2.165 | 1.677 | 1.693 | 0.346 | 4.218 | 2.603 | 2.696 | 0.869 |
+| DGX Spark | 2.307 | 0.678 | 0.701 | 0.160 | 4.128 | 1.152 | 1.240 | 0.485 |
+| Jetson Orin NX | 5.868 | 2.180 | 2.241 | 0.560 | 11.833 | 3.834 | 4.161 | 1.862 |
+| Jetson AGX Orin | 5.309 | 1.982 | 2.040 | 0.518 | 10.860 | 3.505 | 3.830 | 1.732 |
+| Jetson AGX Thor | 3.904 | 1.246 | 1.270 | 0.307 | 8.136 | 2.246 | 2.366 | 0.992 |
+| Xeon w7-3565X | 2.494 | 1.468 | 1.471 | 0.322 | 5.356 | 2.313 | 2.418 | 0.901 |
+| Core i9-12900KS | 2.273 | 1.219 | 1.222 | 0.259 | 4.417 | 1.935 | 1.991 | 0.745 |
+| Core Ultra 7 265 | 2.166 | 1.138 | 1.148 | 0.238 | 4.154 | 1.806 | 1.856 | 0.684 |
 
-Across the three textured sequences, ordered throughput was
-1.89–3.74× single-image throughput. All rendered tags in the four timing
-sequences were found on entry. In a separate low-contrast and small-marker audit,
-full and regional search sometimes resolved different marker sizes. A full
-search followed by a crop recheck can raise tail latency on camera cuts.
-[Paired FPS and tail latency](docs/measurements/2026-12-02-aruco-video-quality/README.md) · [Entry accuracy fixtures](tools/cpu_quality/video_entry_audit.md)
+Across four scenes, two resolutions and seven hosts, single-image and ordered throughput exceeded the previous release in all 56 conditions. Every rendered marker was detected on entry. On photographic backgrounds, ordered detection recovered 6,839/6,912 labeled positions, including every match from the previous release (6,430) and OpenCV (3,176). [Median FPS and accuracy](docs/measurements/2026-12-04-aruco-accuracy/README.md#conventional-aruco-video)
 
 #### Ordered tag36h11 video against NAPA
 
-With returning-view search enabled, the CPU detector passed NAPA 0.6.1’s quality checks in 49/49 host/workload combinations and had higher median throughput in 49/49. Each row gives one-core median FPS over 200 predecoded 720p frames with camera cuts.
+The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more on each dataset than the previous release. One-core median throughput exceeded both NAPA and the previous release in all 56 conditions. Camera-cut FPS uses 200 predecoded 720p frames.
 
 | CPU host | Camera cuts, project FPS | Camera cuts, NAPA FPS | Workloads faster than NAPA |
 | --- | ---: | ---: | ---: |
-| DGX Spark | 6,106 | 5,868 | 7/7 |
-| Jetson Orin NX | 1,814 | 1,750 | 7/7 |
-| Jetson AGX Orin | 1,954 | 1,864 | 7/7 |
-| Jetson AGX Thor | 3,200 | 3,123 | 7/7 |
-| Xeon w7-3565X | 4,512 | 4,293 | 7/7 |
-| Core i9-12900KS | 5,415 | 5,207 | 7/7 |
-| Core Ultra 7 265 | 6,108 | 5,683 | 7/7 |
+| DGX Spark | 6,158 | 5,797 | 8/8 |
+| Jetson Orin NX | 1,827 | 1,750 | 8/8 |
+| Jetson AGX Orin | 1,969 | 1,841 | 8/8 |
+| Jetson AGX Thor | 3,230 | 3,126 | 8/8 |
+| Xeon w7-3565X | 4,517 | 4,282 | 8/8 |
+| Core i9-12900KS | 5,454 | 5,199 | 8/8 |
+| Core Ultra 7 265 | 6,168 | 5,673 | 8/8 |
 
-The project was faster in all 109 camera-cut pairs and found 286/292 labeled positions, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host.
-
-The narrowest lead was 0.19% on Xeon weak gradients (3/5 pairs, Clang 18.1.3 targeting Sapphire Rapids). Across 96 workloads, both Spark and Xeon met all NAPA quality checks. Three positions found only on Spark were also absent from the earlier Xeon build. [Seven-host results, latency and Xeon GCC control](docs/measurements/2026-12-02-aruco-napa/seven-hosts-optimized.md) · [Original 96-workload Spark benchmark](docs/measurements/2026-12-02-aruco-napa/streamed-guide-hosts.md#all-96-spark-workloads)
+On camera cuts the project was faster in 217/217 pairs and recovered 286/292 labels, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host. [Eight-workload timings, accuracy and previous-release comparison](docs/measurements/2026-12-04-aruco-accuracy/README.md)
 
 ### AprilTag
 

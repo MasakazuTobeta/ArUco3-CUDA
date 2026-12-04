@@ -8,6 +8,7 @@
 #include "component_candidates.hpp"
 #include "cpu_compact_change_bounds.hpp"
 #include "cpu_exposure_bracket.hpp"
+#include "cpu_gray_bits.hpp"
 #include "cpu_returning_view_windows.hpp"
 #include "geometry.hpp"
 #include "grid_alignment.hpp"
@@ -17,7 +18,7 @@
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__SSE2__)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace aruco3cuda::cpu::detail {
@@ -322,7 +323,54 @@ struct CpuReturningViewSearch::Impl {
             const int ly = (last_y - y) / 8;
             const auto* top = current.ptr<uchar>(y + ly);
             const auto* bottom = current.ptr<uchar>(last_y - ly - 1);
-            for (int x = 0; x < current.cols; x += tile) {
+            int x = 0;
+#if defined(__AVX2__) || (defined(__aarch64__) && defined(__AARCH64EL__))
+            // Four adjacent tiles fill one packed word, including any tiles with a negative cutoff.
+            for (; current.cols - x >= 64; x += 64) {
+                std::array<int, 4> cutoffs;
+                std::uint64_t valid = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int offset = x + tile * k;
+                    cutoffs[k] = tile_cutoff(top, bottom, offset + 2, offset + 13,
+                                             this->options_.guide_shade_margin_);
+                    if (cutoffs[k] >= 0)
+                        valid |= std::uint64_t{0xffff} << (tile * k);
+                }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+                const GrayComparisonBits comparison;
+                uint8x16_t limits[4];
+                for (int k = 0; k < 4; ++k)
+                    limits[k] = vdupq_n_u8(static_cast<std::uint8_t>(cutoffs[k]));
+                for (int row = y; row < last_y; ++row) {
+                    const auto* input = current.ptr<uchar>(row) + x;
+                    const auto select = [&](int k) {
+                        return vcleq_u8(vld1q_u8(input + tile * k), limits[k]);
+                    };
+                    bits_[row * words + x / 64] =
+                            comparison.pack(select(0), select(1), select(2), select(3)) & valid;
+                }
+#else
+                const auto limits = [&](int k) {
+                    return _mm256_set_m128i(_mm_set1_epi8(static_cast<char>(cutoffs[k + 1])),
+                                            _mm_set1_epi8(static_cast<char>(cutoffs[k])));
+                };
+                const auto lo = limits(0);
+                const auto hi = limits(2);
+                for (int row = y; row < last_y; ++row) {
+                    const auto* input =
+                            reinterpret_cast<const __m256i*>(current.ptr<uchar>(row) + x);
+                    const auto mask = [](__m256i v, __m256i limit) {
+                        return static_cast<std::uint32_t>(_mm256_movemask_epi8(
+                                _mm256_cmpeq_epi8(_mm256_min_epu8(v, limit), v)));
+                    };
+                    const auto a = mask(_mm256_loadu_si256(input), lo);
+                    const auto b = mask(_mm256_loadu_si256(input + 1), hi);
+                    bits_[row * words + x / 64] = (a | (std::uint64_t{b} << 32)) & valid;
+                }
+#endif
+            }
+#endif
+            for (; x < current.cols; x += tile) {
                 const int last_x = std::min(x + tile, current.cols);
                 const int lx = (last_x - x) / 8;
                 const int left = x + lx;

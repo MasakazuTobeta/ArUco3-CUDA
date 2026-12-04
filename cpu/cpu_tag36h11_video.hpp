@@ -79,6 +79,8 @@ struct CpuPrintedBoardOptions {
     int minimum_light_luma_ = 200;
     int minimum_midtones_per_mille_ = 150;
     int maximum_edges_per_mille_ = 140;
+    /// Native row or column spacing for straight edge fits. Zero selects bilinear profiles.
+    int rail_sample_spacing_px_ = 6;
 };
 
 /// Admission and confirmation limits for fine-scale searches on smoothly illuminated boards.
@@ -317,6 +319,8 @@ private:
     std::unique_ptr<detail::CpuFineBoundarySearch> fine_boundary_;
     std::unique_ptr<detail::CpuTexturedBoundarySearch> textured_boundary_;
     std::unique_ptr<detail::CpuRepeatedPrintSearch> repeated_prints_;
+    cv::Size previous_repeated_size_;
+    std::size_t minimum_repeated_count_ = 0;
     std::optional<CpuSparseInkOptions> sparse_ink_;
     detail::CpuSparseInkRegionalSearch regional_ink_;
     std::unique_ptr<detail::CpuPhotoPrintSearch> photo_prints_;
