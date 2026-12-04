@@ -439,18 +439,18 @@ public:
                                   return tag.id_ == tags.front().id_;
                               });
         for (auto& tag : tags) {
-            const bool near_boundary = std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(),
-                                                   [&](cv::Point2f p) {
-                                                       return p.x < 3 || p.y < 3 ||
-                                                              p.x > gray.cols - 4 || p.y > gray.rows - 4;
-                                                   });
+            const bool near_boundary =
+                    std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
+                        return p.x < 3 || p.y < 3 || p.x > gray.cols - 4 || p.y > gray.rows - 4;
+                    });
             if (!repeated && !near_boundary)
                 continue;
             Detection fitted = tag;
             if (!detail::try_align_sharp_grid(gray, fitted))
                 continue;
-            if (const auto errors = detail::verify_payload<true>(
-                        gray, fitted.corners_px_, fitted.id_, 20, 6, std::max(2, tag.corrected_bits_))) {
+            if (const auto errors =
+                        detail::verify_payload<true>(gray, fitted.corners_px_, fitted.id_, 20, 6,
+                                                     std::max(2, tag.corrected_bits_))) {
                 fitted.corrected_bits_ = *errors;
                 tag = fitted;
             }
@@ -1066,8 +1066,8 @@ private:
         const bool localized =
                 motion_.update(gray, frame_ == 0, translation, regions, &reliable_overlap);
         localized_last_ = localized && reliable_overlap;
-        const bool compact = localized_last_ && this->compact_prints_ &&
-                             this->compact_prints_->eligible(gray);
+        const bool compact =
+                localized_last_ && this->compact_prints_ && this->compact_prints_->eligible(gray);
         std::vector<Detection> tags;
         if (localized) {
             const bool one_change = regions.size() == 1;

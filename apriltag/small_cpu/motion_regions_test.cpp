@@ -78,7 +78,8 @@ void translated_regions() {
                         shift == expected && changes.empty(),
                 "translation caused a spurious crop");
         cv::Mat continued;
-        cv::warpAffine(next, continued, affine, next.size(), cv::INTER_NEAREST, cv::BORDER_REPLICATE);
+        cv::warpAffine(next, continued, affine, next.size(), cv::INTER_NEAREST,
+                       cv::BORDER_REPLICATE);
         require(regions.follows_registered_view(continued),
                 "established translation did not predict the current view");
         continued(cv::Rect(0, 0, continued.cols / 2, continued.rows / 2)).setTo(0);
