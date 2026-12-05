@@ -26,6 +26,12 @@ target_include_directories(aruco3_apriltag_small_cpu
   PRIVATE "${repository_root}/include" "${repository_root}/cpu")
 target_link_libraries(aruco3_apriltag_small_cpu PUBLIC opencv_core PRIVATE opencv_imgproc)
 
+option(ARUCO3APRILTAG_PACKED_EDGE_SAMPLES
+  "Use SIMD for interior robust edge refinement on supported CPUs" ON)
+if(ARUCO3APRILTAG_PACKED_EDGE_SAMPLES)
+  target_compile_definitions(aruco3_apriltag_small_cpu
+    PRIVATE ARUCO3APRILTAG_PACKED_EDGE_SAMPLES=1)
+endif()
 option(ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES
   "Use Advanced SIMD for interior AprilTag narrow edge samples on little-endian AArch64" ON)
 if(ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES)

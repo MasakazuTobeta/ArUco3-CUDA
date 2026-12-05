@@ -4,9 +4,10 @@
 #include <algorithm>
 #include <limits>
 
-#if (defined(ARUCO3CPU_NEON_EDGE_SAMPLES) && defined(__aarch64__) && defined(__AARCH64EL__) && \
-     defined(__ARM_NEON)) ||                                                                   \
-        (defined(ARUCO3CPU_X86_EDGE_SAMPLES) && (defined(__SSE2__) || defined(_M_X64)))
+#if ((defined(ARUCO3CPU_NEON_EDGE_SAMPLES) || defined(ARUCO3APRILTAG_PACKED_EDGE_SAMPLES)) &&    \
+     defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON)) ||                   \
+        ((defined(ARUCO3CPU_X86_EDGE_SAMPLES) || defined(ARUCO3APRILTAG_PACKED_EDGE_SAMPLES)) && \
+         (defined(__SSE2__) || defined(_M_X64)))
 #define ARUCO3_HAS_PACKED_EDGE_SAMPLES
 #endif
 
