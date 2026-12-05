@@ -22,6 +22,9 @@ Consumers can use `add_subdirectory` and link
 [Detector API](include/aruco3cuda/apriltag/small_cpu/detector.hpp) ·
 [Video API](include/aruco3cuda/apriltag/small_cpu/video_detector.hpp)
 
+Single-threaded native thresholding on little-endian AArch64 uses packed contours
+for every nonempty image or region of interest.
+
 ### Single-image exposure bracket
 
 `ExposureBracketDetector` searches independent Gray8 images at three thresholds.

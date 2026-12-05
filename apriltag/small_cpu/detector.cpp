@@ -382,7 +382,7 @@ public:
         }
         const bool trimmed = roi.size() != full.size();
         const int luminance = threshold ? *threshold : select_threshold(gray, this->config_);
-        if (roi.width >= 256 && cv::getNumThreads() == 1 &&
+        if (cv::getNumThreads() == 1 &&
             detail::ComponentCandidates::pack_trace_samples(gray(roi), luminance, 1,
                                                             this->contour_bits_)) {
             this->quads_.clear();

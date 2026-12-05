@@ -1496,6 +1496,42 @@ void check_exposure_bracket() {
     require_invalid([&] { ExposureBracketDetector rejected(invalid); });
 }
 
+void check_small_native_packed_detection() {
+    Config config;
+    config.trim_uniform_surround_ = false;
+    Detector serial(config);
+    Detector fallback(config);
+    const int previous_threads = cv::getNumThreads();
+    constexpr int kWidths[] = {1,  15, 16, 17,  31,  32,  33,  63,  64,
+                               65, 127, 128, 129, 255, 256, 257, 65,  1};
+    for (const int width : kWidths) {
+        const int height = width == 1 ? 1 : 43;
+        cv::Mat storage(height + 4, width + 11, CV_8UC1, cv::Scalar(13));
+        cv::Mat gray = storage(cv::Rect(5, 2, width, height));
+        gray.setTo(211);
+        if (width >= 33)
+            put_tag(gray, {4, 8}, 3, 1, 0, 31, 211);
+        if (width >= 63)
+            put_tag(gray, {width - 28, 12}, 3, 3, 0, 31, 211);
+        const cv::Mat copy = gray.clone();
+        cv::setNumThreads(2);
+        const auto expected = fallback.detect(copy);
+        const std::size_t count = width >= 63 ? 2 : width >= 33 ? 1 : 0;
+        require(expected.size() == count, "Invalid native contour test fixture");
+        cv::setNumThreads(1);
+        const auto actual = serial.detect(gray);
+        require(actual.size() == expected.size(), "Packed native detection changed tag count");
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            require(actual[i].id_ == expected[i].id_ &&
+                            actual[i].corrected_bits_ == expected[i].corrected_bits_ &&
+                            actual[i].corners_px_ == expected[i].corners_px_,
+                    "Packed native detection changed tag identity, corners or order");
+        }
+        require(cv::norm(gray, copy, cv::NORM_INF) == 0, "Packed native detection modified input");
+    }
+    cv::setNumThreads(previous_threads);
+}
+
 void check_packed_sample_grid() {
     using aruco3cuda::apriltag_small_cpu::detail::ComponentCandidates;
     cv::Mat storage(19, 529, CV_8UC1);
@@ -3456,6 +3492,7 @@ int main() {
     check_sampled_contours();
     check_exposure_bracket();
     check_packed_sample_grid();
+    check_small_native_packed_detection();
     check_alternating_contours();
     check_video_recovery();
     check_uniform_raster();
