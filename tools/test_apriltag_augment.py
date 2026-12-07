@@ -55,6 +55,17 @@ class AugmentationTest(unittest.TestCase):
             aug.derive(self.manifest, self.root / 'derived')
         self.assertFalse((self.root / 'derived').exists())
 
+    def test_configurable_pixel_limit(self):
+        for limit in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                aug.derive(self.manifest, self.root / 'invalid', max_pixels=limit)
+        with self.assertRaisesRegex(ValueError, 'dimensions outside limits'):
+            aug.derive(self.manifest, self.root / 'small', max_pixels=3)
+        self.assertFalse((self.root / 'small').exists())
+        limited = aug.derive(self.manifest, self.root / 'limited', max_pixels=4)
+        default = aug.derive(self.manifest, self.root / 'default')
+        self.assertEqual(limited, default)
+
     def test_identity_and_seed_change(self):
         pixels = bytes(range(256))
         self.assertEqual(aug.augment_pixels(pixels, 0, 0, 0, 0), pixels)

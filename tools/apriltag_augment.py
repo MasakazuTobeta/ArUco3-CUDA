@@ -14,14 +14,14 @@ import tempfile
 from pathlib import Path
 
 MAX_PIXELS = 64 * 1024 * 1024
-MAX_FILE_BYTES = MAX_PIXELS + 65536
+MAX_HEADER_BYTES = 65536
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_gray8(data):
+def read_gray8(data, max_pixels=MAX_PIXELS):
     """Read bounded binary PGM, preserving raster whitespace as pixel data."""
     position = 0
     tokens = []
@@ -42,14 +42,14 @@ def read_gray8(data):
                 end += 1
             tokens.append(data[position:end])
             position = end
-    return parse_raster(data, tokens, position)
+    return parse_raster(data, tokens, position, max_pixels)
 
 
-def parse_raster(data, tokens, position):
+def parse_raster(data, tokens, position, max_pixels=MAX_PIXELS):
     if tokens[0] != b'P5' or tokens[3] != b'255':
         raise ValueError('expected binary Gray8 PGM (P5, maxval 255)')
     width, height = int(tokens[1]), int(tokens[2])
-    if min(width, height) < 1 or width * height > MAX_PIXELS:
+    if min(width, height) < 1 or width * height > max_pixels:
         raise ValueError('PGM dimensions outside limits')
     if position >= len(data) or data[position] not in b' \t\r\n\v\f':
         raise ValueError('missing PGM raster separator')
@@ -118,14 +118,14 @@ def validate_marker(marker):
         raise ValueError('corner coordinates must be finite numbers')
 
 
-def checked_frame(root, scene):
+def checked_frame(root, scene, max_pixels=MAX_PIXELS):
     path = root / scene['path']
-    if path.stat().st_size > MAX_FILE_BYTES:
+    if path.stat().st_size > max_pixels + MAX_HEADER_BYTES:
         raise ValueError('input file exceeds byte limit')
     data = path.read_bytes()
     if digest(data) != scene['sha256']:
         raise ValueError(f'input checksum mismatch: {path}')
-    width, height, pixels = read_gray8(data)
+    width, height, pixels = read_gray8(data, max_pixels)
     if 'gray_sha256' in scene and digest(pixels) != scene['gray_sha256']:
         raise ValueError(f'input Gray8 checksum mismatch: {path}')
     if 'width' in scene and scene['width'] != width:
@@ -144,17 +144,19 @@ def augment_pixels(pixels, seed, ordinal, exposure, noise):
                  for value in exposed)
 
 
-def derive(manifest_path, output, seed=42, exposure=20, noise=3):
+def derive(manifest_path, output, seed=42, exposure=20, noise=3, max_pixels=MAX_PIXELS):
     if type(seed) is not int or not 0 <= seed < 2 ** 64:
         raise ValueError('seed must be an unsigned 64-bit integer')
     if any(type(value) is not int or not 0 <= value <= 255 for value in (exposure, noise)):
         raise ValueError('exposure and noise must be integers in [0, 255]')
+    if type(max_pixels) is not int or max_pixels < 1:
+        raise ValueError('max_pixels must be a positive integer')
     source = manifest_path.read_bytes()
     manifest = json.loads(source)
     scenes = validate_manifest(manifest)
     # Validate every source before creating output; originals are never written.
     for scene in scenes:
-        checked_frame(manifest_path.parent, scene)
+        checked_frame(manifest_path.parent, scene, max_pixels)
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -162,17 +164,17 @@ def derive(manifest_path, output, seed=42, exposure=20, noise=3):
         staging = Path(temporary) / 'complete'
         staging.mkdir()
         result = write_derived(manifest_path.parent, staging, manifest, source,
-                               seed, exposure, noise)
+                               seed, exposure, noise, max_pixels)
         # Publish only a complete manifest and all frames on the same filesystem.
         staging.rename(output)
     return result
 
 
-def write_derived(root, output, manifest, source, seed, exposure, noise):
+def write_derived(root, output, manifest, source, seed, exposure, noise, max_pixels=MAX_PIXELS):
     result = copy.deepcopy(manifest)
     scenes = manifest['scenes']
     for ordinal, scene in enumerate(result['scenes']):
-        width, height, pixels = checked_frame(root, scenes[ordinal])
+        width, height, pixels = checked_frame(root, scenes[ordinal], max_pixels)
         pixels = augment_pixels(pixels, seed, ordinal, exposure, noise)
         data = f'P5\n{width} {height}\n255\n'.encode('ascii') + pixels
         name = f'frame-{ordinal:08d}.pgm'
@@ -196,8 +198,9 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--exposure', type=int, default=20)
     parser.add_argument('--noise', type=int, default=3)
+    parser.add_argument('--max-pixels', type=int, default=MAX_PIXELS)
     args = parser.parse_args()
-    derive(args.manifest, args.output, args.seed, args.exposure, args.noise)
+    derive(args.manifest, args.output, args.seed, args.exposure, args.noise, args.max_pixels)
 
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@ ordered `scenes` array. Each scene requires a distinct `name`, image `path`, and
 `sha256`. Optional `markers` use integer `id` and eight finite `corners_px`
 coordinates. An optional `gray_sha256` is validated against the decoded Gray8 pixels and
 updated after augmentation. Other metadata is copied. Gray8 binary PGM images are required;
-images are limited to 64 Mi pixels. Relative image paths resolve against the
+images default to a 64 Mi pixel limit, configurable with --max-pixels. Relative image paths resolve against the
 source manifest directory; absolute paths are accepted.
 
 ## Current state
