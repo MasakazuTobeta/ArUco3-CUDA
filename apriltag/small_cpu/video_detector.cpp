@@ -257,8 +257,8 @@ bool small_print(const detail::Quad& corners, float limit_px) {
 // payload transitions without changing the geometry retained by the tracker.
 void refine_output_grid(const cv::Mat& gray, Detection& tag, bool ordinary, bool repeated,
                         float limit_px) {
-    const bool near_boundary = std::any_of(
-            tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
+    const bool near_boundary =
+            std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
                 return std::min({p.x, p.y, gray.cols - 1 - p.x, gray.rows - 1 - p.y}) < 3;
             });
     const bool clipped_small = near_boundary && small_print(tag.corners_px_, limit_px);
@@ -271,8 +271,8 @@ void refine_output_grid(const cv::Mat& gray, Detection& tag, bool ordinary, bool
         return;
     }
     const int budget = clipped_small ? tag.corrected_bits_ : std::max(2, tag.corrected_bits_);
-    if (const auto errors = detail::verify_payload<true>(gray, fitted.corners_px_, tag.id_, 20, 6,
-                                                         budget)) {
+    if (const auto errors =
+                detail::verify_payload<true>(gray, fitted.corners_px_, tag.id_, 20, 6, budget)) {
         fitted.corrected_bits_ = *errors;
         tag = fitted;
     }
