@@ -133,8 +133,14 @@ improved from 18.7798 to 0.0614 px corner RMSE, with the actual correction count
 changing from one to two. Detection counts and all other output rows were
 unchanged. Eight standalone tests pass. Unit fixtures cover configuration and
 correction limits, while this recovery branch is exercised by the disclosed
-outlier evaluation. Independent recovery fixtures and target verification
-remain open.
+outlier evaluation. The same single-site precision change was reproduced on all seven hosts with
+no other output changes in the 672-image rosters. The later 25b28d6 audit led
+NAPA in 23 of 35 median throughput comparisons, including 11 of 14 print-roster
+comparisons. Independent recovery fixtures remain open.
+
+The [new-pose validation](../2026-12-07-apriltag-new-poses/README.md) exposes
+larger recognition and localization gaps. The development results alone do not
+establish the stated accuracy goal.
 
 The augmentation tool now validates and refreshes optional decoded Gray8 hashes.
 Historical derived manifests retained their source Gray8 hash. The QA audit
