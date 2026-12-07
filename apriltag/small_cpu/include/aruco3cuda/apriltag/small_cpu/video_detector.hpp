@@ -348,6 +348,8 @@ struct VideoConfig {
     std::optional<RepeatedFieldConfig> repeated_field_ = RepeatedFieldConfig{};
     /// Fit and verify the visible grid on repeated words and prints near the image boundary.
     bool refine_repeated_or_boundary_ = true;
+    /// Longest side eligible for clipped-grid recovery. Zero keeps only the sharp fit.
+    unsigned int clipped_grid_maximum_side_px_ = 128;
 };
 
 /// Detects tags in a Gray8 video on one calling thread. Each result is decoded

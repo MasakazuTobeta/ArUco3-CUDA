@@ -244,6 +244,40 @@ cv::Rect track_region(const Detection& tag, cv::Point translation, const cv::Rec
     return (box + translation - cv::Point(pad, pad) + cv::Size(2 * pad, 2 * pad)) & bounds;
 }
 
+bool small_print(const detail::Quad& corners, float limit_px) {
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        const auto edge = corners[(i + 1) % corners.size()] - corners[i];
+        if (edge.dot(edge) > limit_px * limit_px)
+            return false;
+    }
+    return true;
+}
+
+// An image edge can truncate the contour. Recover its position from the visible
+// payload transitions without changing the geometry retained by the tracker.
+void refine_output_grid(const cv::Mat& gray, Detection& tag, bool ordinary, bool repeated,
+                        float limit_px) {
+    const bool near_boundary = std::any_of(
+            tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
+                return std::min({p.x, p.y, gray.cols - 1 - p.x, gray.rows - 1 - p.y}) < 3;
+            });
+    const bool clipped_small = near_boundary && small_print(tag.corners_px_, limit_px);
+    Detection fitted = tag;
+    if (clipped_small) {
+        if (!detail::propose_visible_grid(gray, tag, fitted.corners_px_))
+            return;
+    } else if (!ordinary || !(repeated || near_boundary) ||
+               !detail::try_align_sharp_grid(gray, fitted)) {
+        return;
+    }
+    const int budget = clipped_small ? tag.corrected_bits_ : std::max(2, tag.corrected_bits_);
+    if (const auto errors = detail::verify_payload<true>(gray, fitted.corners_px_, tag.id_, 20, 6,
+                                                         budget)) {
+        fitted.corrected_bits_ = *errors;
+        tag = fitted;
+    }
+}
+
 }  // namespace
 
 class VideoDetector::Impl {
@@ -431,30 +465,16 @@ public:
 
     void refine_published_corners(const cv::Mat& gray, std::vector<Detection>& tags) const {
         detail::refine_small_tag_corners(gray, tags, this->settings_.small_tag_refinement_);
-        if (!this->settings_.refine_repeated_or_boundary_ || this->ordinary_history_skipped_ ||
-            this->camera_active_ || tags.empty())
+        if (!this->settings_.refine_repeated_or_boundary_ || tags.empty())
             return;
-        const bool repeated = tags.size() > 1 &&
+        const bool ordinary = !this->ordinary_history_skipped_ && !this->camera_active_;
+        const bool repeated = ordinary && tags.size() > 1 &&
                               std::all_of(tags.begin() + 1, tags.end(), [&](const Detection& tag) {
                                   return tag.id_ == tags.front().id_;
                               });
-        for (auto& tag : tags) {
-            const bool near_boundary =
-                    std::any_of(tag.corners_px_.begin(), tag.corners_px_.end(), [&](cv::Point2f p) {
-                        return p.x < 3 || p.y < 3 || p.x > gray.cols - 4 || p.y > gray.rows - 4;
-                    });
-            if (!repeated && !near_boundary)
-                continue;
-            Detection fitted = tag;
-            if (!detail::try_align_sharp_grid(gray, fitted))
-                continue;
-            if (const auto errors =
-                        detail::verify_payload<true>(gray, fitted.corners_px_, fitted.id_, 20, 6,
-                                                     std::max(2, tag.corrected_bits_))) {
-                fitted.corrected_bits_ = *errors;
-                tag = fitted;
-            }
-        }
+        for (auto& tag : tags)
+            refine_output_grid(gray, tag, ordinary, repeated,
+                               this->settings_.clipped_grid_maximum_side_px_);
     }
 
     void reset() noexcept {

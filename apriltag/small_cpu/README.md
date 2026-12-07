@@ -25,6 +25,15 @@ Consumers can use `add_subdirectory` and link
 Single-threaded native thresholding on little-endian AArch64 uses packed contours
 for every nonempty image or region of interest.
 
+If native detection finds no tags, the default single-image detector retries with
+a 3 × 3 local midpoint threshold on a stride-2 grid. This improves acquisition under
+uneven lighting at the cost of a second search on misses. Set
+`Config::native_local_window_samples_` to zero to disable the retry. The local
+offset defaults to five gray levels. The detector also fits visible grid transitions
+and checks the oriented payload again before replacing the corners. Set
+`refine_native_grid_` to false to skip this step. Explicit search, border and
+recovery modes retain their own policies.
+
 ### Single-image exposure bracket
 
 `ExposureBracketDetector` searches independent Gray8 images at three thresholds.
@@ -36,6 +45,12 @@ in the NAPA comparison. [API](include/aruco3cuda/apriltag/small_cpu/exposure_bra
 [FRC image measurements](../../docs/measurements/2026-12-02-apriltag-exposure-bracket/README.md)
 
 ### Ordered video search
+
+Near the image boundary, small prints can use visible payload transitions to
+recover clipped corners. The output fit must pass current-frame verification
+without increasing the corrected bit count. The tracker retains its original
+geometry. Set `clipped_grid_maximum_side_px_` to adjust the 128-pixel side limit
+or to zero to keep only the sharp fit.
 
 Recurring camera views can use a shared guide and native payload decoder. [Returning camera views](returning_views.md)
 

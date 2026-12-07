@@ -98,7 +98,15 @@ void validate_component_config(const ComponentConfig& config) {
         throw std::invalid_argument("Invalid AprilTag component candidate parameters");
 }
 
+void validate_adaptive_config(const Config& config) {
+    const int window = config.native_local_window_samples_;
+    if ((window != 0 && (window < 3 || window > 31 || window % 2 == 0)) ||
+        config.native_local_offset_ < 0 || config.native_local_offset_ > 127)
+        throw std::invalid_argument("Invalid native adaptive contour configuration");
+}
+
 void validate_config(const Config& config) {
+    validate_adaptive_config(config);
     if (config.dark_threshold_ < 0 || config.bright_threshold_ < config.dark_threshold_ ||
         config.bright_threshold_ > 255 || config.bright_sample_floor_ < config.bright_threshold_ ||
         config.bright_sample_floor_ > 255 || config.bright_sample_percentage_ < 0 ||
@@ -324,7 +332,7 @@ public:
                                  coarse.sample_stride_px_, coarse.minimum_quad_side_samples_,
                                  false);
         }
-        return this->detect_native(gray, std::nullopt);
+        return this->detect_native_with_fallback(gray);
     }
 
     std::vector<Detection> detect_components(const cv::Mat& gray, const ComponentConfig& config,
@@ -372,6 +380,34 @@ public:
         const auto& config = *this->config_.components_;
         return this->decode_candidates(gray, {}, config.sample_stride_px_,
                                        config.minimum_quad_side_samples_, false, contours);
+    }
+
+    void refine_native_grid(const cv::Mat& gray, Detection& tag) const {
+        Quad fitted;
+        if (!detail::propose_visible_grid(gray, tag, fitted))
+            return;
+        const auto errors = detail::verify_payload(gray, fitted, tag.id_, this->minimum_ring_matches_,
+                                                   this->minimum_contrast_, tag.corrected_bits_);
+        if (errors)
+            tag = Detection{tag.id_, fitted, *errors};
+    }
+
+    std::vector<Detection> detect_native_with_fallback(const cv::Mat& gray) {
+        auto result = this->detect_native(gray, std::nullopt);
+        if (this->config_.recovery_ || this->config_.border_)
+            return result;
+        if (result.empty() && this->config_.native_local_window_samples_ != 0) {
+            ComponentConfig local;
+            local.sampled_contours_ = true;
+            local.local_midrange_side_samples_ = this->config_.native_local_window_samples_;
+            local.local_midrange_offset_ = this->config_.native_local_offset_;
+            result = this->detect_components(gray, local, true);
+        }
+        if (this->config_.refine_native_grid_) {
+            for (auto& tag : result)
+                this->refine_native_grid(gray, tag);
+        }
+        return result;
     }
 
     std::vector<Detection> detect_native(const cv::Mat& gray, std::optional<int> threshold) {

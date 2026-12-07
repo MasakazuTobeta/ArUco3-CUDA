@@ -266,6 +266,8 @@ LumaSummary summarize(const cv::Mat& gray, DenseHint* hint = nullptr, int minimu
 Config child_config(const Config& config, AutomaticRoute route) {
     Config child = config;
     child.automatic_.reset();
+    child.native_local_window_samples_ = 0;
+    child.refine_native_grid_ = false;
     child.border_.reset();
     child.recovery_.reset();
     switch (route) {

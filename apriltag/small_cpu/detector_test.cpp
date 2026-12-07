@@ -2003,6 +2003,40 @@ void check_border_detector() {
     require_invalid([&] { Detector invalid(config); });
 }
 
+void check_native_local_fallback() {
+    Config fixed;
+    fixed.native_local_window_samples_ = 0;
+    cv::Mat padded(160, 192, CV_8UC1, cv::Scalar(220));
+    cv::Mat frame = padded(cv::Rect(7, 5, 160, 144));
+    put_tag(frame, {48, 40}, 6, 0, 0, 155, 220);
+    require(Detector(fixed).detect(frame).empty(), "Fixed mask unexpectedly read a midtone tag");
+    const auto tags = Detector().detect(frame);
+    require(tags.size() == 1 && tags.front().id_ == kTagId,
+            "Local fallback did not acquire a strided midtone tag");
+    require_corners(tags.front().corners_px_, {48, 40}, 48, 0);
+    frame.setTo(220);
+    require(Detector().detect(frame).empty(), "Local fallback accepted a uniform frame");
+}
+
+void check_native_local_validation() {
+    for (const int window : {-1, 1, 2, 4, 32}) {
+        Config config;
+        config.native_local_window_samples_ = window;
+        require_invalid([&] { Detector invalid(config); });
+    }
+    for (const int offset : {-1, 128}) {
+        Config config;
+        config.native_local_offset_ = offset;
+        require_invalid([&] { Detector invalid(config); });
+    }
+    for (const int window : {0, 3, 31}) {
+        Config config;
+        config.native_local_window_samples_ = window;
+        config.native_local_offset_ = window == 31 ? 127 : 0;
+        Detector valid(config);
+    }
+}
+
 void check_validation(Detector& detector) {
     Config config;
     config.maximum_corrected_bits_ = 4;
@@ -2258,6 +2292,7 @@ void check_video_detector() {
     const auto before_entry = sequence.detect(clipped_only);
     require(before_entry.size() == 1 && before_entry[0].id_ == 42,
             "Expected only the current clipped print before the entry");
+    require_corners(before_entry[0].corners_px_, {-8, 60}, 64, 1);
     put_tag(clipped_only, {312, 89}, 2, 0, 0, 15, 93, 63);
     const auto after_entry = sequence.detect(clipped_only);
     require(after_entry.size() == 2 && std::any_of(after_entry.begin(), after_entry.end(),
@@ -3464,6 +3499,8 @@ int main() {
     check_component_fit_under_uneven_light();
     check_two_border_prints();
     check_two_border_video_history();
+    check_native_local_fallback();
+    check_native_local_validation();
     check_validation(detector);
     check_border_detector();
     check_luma_distribution();

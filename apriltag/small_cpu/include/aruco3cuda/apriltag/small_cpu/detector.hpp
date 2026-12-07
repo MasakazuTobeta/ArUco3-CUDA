@@ -161,6 +161,12 @@ struct Config {
     std::optional<BorderConfig> border_;
     /// Set for ordered video frames. Call reset before starting a new sequence.
     std::optional<RecoveryConfig> recovery_;
+    /// Odd local-midrange contour window on the stride-2 grid, 3 to 31. Zero disables retry.
+    int native_local_window_samples_ = 3;
+    /// Gray levels subtracted from the local midpoint, from 0 to 127.
+    int native_local_offset_ = 5;
+    /// Refit native detections against visible transitions and verify the oriented payload.
+    bool refine_native_grid_ = true;
 };
 
 /// Synchronous host result, with clockwise corners in OpenCV's canonical order.
