@@ -764,8 +764,6 @@ std::vector<Detection> IsolatedInk::find_faint(const cv::Mat& gray, const VideoC
         if (direct_average) {
             guide_.create(target, CV_8U);
             sample_area4(gray, guide_);
-        } else if (gray.cols == 3 * target.width && gray.rows == 3 * target.height) {
-            resize_nearest_guide(gray, guide_, 3, cv::INTER_NEAREST_EXACT);
         } else if (scale == .25 && full_quarter_blocks) {
             resize_nearest_guide(gray, guide_, 4, cv::INTER_NEAREST_EXACT);
 #if CV_SIMD128 && defined(__aarch64__) && defined(__AARCH64EL__) && defined(__linux__)
