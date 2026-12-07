@@ -25,14 +25,17 @@ Consumers can use `add_subdirectory` and link
 Single-threaded native thresholding on little-endian AArch64 uses packed contours
 for every nonempty image or region of interest.
 
-If native detection finds no tags, the default single-image detector retries with
-a 3 × 3 local midpoint threshold on a stride-2 grid. This improves acquisition under
-uneven lighting at the cost of a second search on misses. Set
-`Config::native_local_window_samples_` to zero to disable the retry. The local
-offset defaults to five gray levels. The detector also fits visible grid transitions
-and checks the oriented payload again before replacing the corners. Set
-`refine_native_grid_` to false to skip this step. Explicit search, border and
-recovery modes retain their own policies.
+The single-image detector samples brightness before searching. When dark pixels
+and midtones each exceed 10% of the samples, it goes directly to local contours.
+Dark pixels are at or below `dark_threshold_`. Midtones lie between that
+threshold and `bright_sample_floor_`. In other scenes the detector tries native
+thresholding first and retries locally on an empty result. Set `native_maximum_mixed_percent_` to 100 to keep native
+search first, or `native_local_window_samples_` to zero to disable local search.
+
+Local contours use a 3 × 3 midpoint threshold on a stride-2 grid with a five-level
+offset. Source pixels determine the final edges and payload. Set
+`refine_native_grid_` to false to skip the final verified grid fit. Explicit
+search, border and recovery modes retain their own policies.
 
 ### Single-image exposure bracket
 

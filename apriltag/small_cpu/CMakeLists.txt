@@ -48,6 +48,12 @@ if(BUILD_TESTING)
     add_test(NAME aruco3_apriltag_augment
       COMMAND "${Python3_EXECUTABLE}" -B "${repository_root}/tools/test_apriltag_augment.py")
   endif()
+  add_executable(aruco3_apriltag_local_midrange_test local_midrange_test.cpp)
+  target_include_directories(aruco3_apriltag_local_midrange_test PRIVATE
+    "${repository_root}/include" "${repository_root}/cpu")
+  target_link_libraries(aruco3_apriltag_local_midrange_test PRIVATE
+    aruco3_apriltag_small_cpu opencv_imgproc)
+  add_test(NAME aruco3_apriltag_local_midrange COMMAND aruco3_apriltag_local_midrange_test)
   add_executable(aruco3_apriltag_code_index_test code_index_test.cpp)
   target_include_directories(aruco3_apriltag_code_index_test PRIVATE "${repository_root}/include")
   target_link_libraries(aruco3_apriltag_code_index_test PRIVATE aruco3_apriltag_small_cpu)

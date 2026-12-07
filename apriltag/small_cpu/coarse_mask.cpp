@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -17,6 +18,73 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
 
 using Byte = std::uint8_t;
+
+struct LocalRows {
+    const Byte* above_;
+    const Byte* row_;
+    const Byte* below_;
+};
+
+Byte threshold_local_pixel(const LocalRows& rows, int width, int x, int offset) {
+    const int left = std::max(0, x - 1), right = std::min(width - 1, x + 1);
+    int low = 255, high = 0;
+    for (const Byte* line : {rows.above_, rows.row_, rows.below_})
+        for (int column = left; column <= right; ++column) {
+            low = std::min(low, int(line[column]));
+            high = std::max(high, int(line[column]));
+        }
+    const int floor = (low + high) / 2;
+    // addWeighted rounds the midpoint after subtracting the integer offset. For an
+    // odd sum, ties-to-even therefore depends on the parity of floor minus offset.
+    const int round_up = (low ^ high) & (floor ^ offset) & 1;
+    return rows.row_[x] < floor + round_up - offset ? 255 : 0;
+}
+
+#if CV_SIMD128
+cv::v_uint8x16 local_column_low(const LocalRows& rows, int x) {
+    return cv::v_min(cv::v_load(rows.above_ + x),
+                     cv::v_min(cv::v_load(rows.row_ + x), cv::v_load(rows.below_ + x)));
+}
+
+cv::v_uint8x16 local_column_high(const LocalRows& rows, int x) {
+    return cv::v_max(cv::v_load(rows.above_ + x),
+                     cv::v_max(cv::v_load(rows.row_ + x), cv::v_load(rows.below_ + x)));
+}
+
+void threshold_local_block(const LocalRows& rows, int x, int offset, Byte* output) {
+    const auto low = cv::v_min(local_column_low(rows, x - 1),
+                               cv::v_min(local_column_low(rows, x), local_column_low(rows, x + 1)));
+    const auto high =
+            cv::v_max(local_column_high(rows, x - 1),
+                      cv::v_max(local_column_high(rows, x), local_column_high(rows, x + 1)));
+    const auto difference = cv::v_xor(low, high);
+    const auto floor = cv::v_add_wrap(cv::v_and(low, high), cv::v_shr<1>(difference));
+    const auto bias = cv::v_setall_u8(static_cast<Byte>(offset));
+    const auto round_up =
+            cv::v_and(cv::v_and(difference, cv::v_xor(floor, bias)), cv::v_setall_u8(1));
+    // Saturating subtraction matches the byte output of addWeighted before CMP_LT.
+    const auto threshold = cv::v_sub(cv::v_add_wrap(floor, round_up), bias);
+    cv::v_store(output + x, cv::v_lt(cv::v_load(rows.row_ + x), threshold));
+}
+#endif
+
+void threshold_local_three(const cv::Mat& sampled, int offset, cv::Mat& binary) {
+    binary.create(sampled.size(), CV_8U);
+    for (int y = 0; y < sampled.rows; ++y) {
+        // Morphology's neutral border is equivalent to a clamped window for extrema.
+        const LocalRows rows{sampled.ptr<Byte>(std::max(0, y - 1)), sampled.ptr<Byte>(y),
+                             sampled.ptr<Byte>(std::min(y + 1, sampled.rows - 1))};
+        Byte* output = binary.ptr<Byte>(y);
+        output[0] = threshold_local_pixel(rows, sampled.cols, 0, offset);
+        int x = 1;
+#if CV_SIMD128
+        for (; x + 16 < sampled.cols; x += 16)
+            threshold_local_block(rows, x, offset, output);
+#endif
+        for (; x < sampled.cols; ++x)
+            output[x] = threshold_local_pixel(rows, sampled.cols, x, offset);
+    }
+}
 
 struct SampleGrid {
     explicit SampleGrid(const cv::Mat& source, int stride)
@@ -538,6 +606,10 @@ const cv::Mat& CoarseMask::build_components(const cv::Mat& gray, const Component
     const int side = config.local_midrange_side_samples_;
     if (side != 0) {
         sample_gray(grid, this->sampled_);
+        if (side == 3 && std::fegetround() == FE_TONEAREST) {
+            threshold_local_three(this->sampled_, config.local_midrange_offset_, this->binary_);
+            return this->binary_;
+        }
         if (this->local_kernel_.cols != side)
             this->local_kernel_ = cv::getStructuringElement(cv::MORPH_RECT, {side, side});
         cv::erode(this->sampled_, this->local_low_, this->local_kernel_);

@@ -167,6 +167,8 @@ struct Config {
     int native_local_offset_ = 5;
     /// Refit native detections against visible transitions and verify the oriented payload.
     bool refine_native_grid_ = true;
+    /// Use local contours when dark and midtone samples both exceed this percentage.
+    int native_maximum_mixed_percent_ = 10;
 };
 
 /// Synchronous host result, with clockwise corners in OpenCV's canonical order.

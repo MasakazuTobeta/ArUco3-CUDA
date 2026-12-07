@@ -1502,8 +1502,8 @@ void check_small_native_packed_detection() {
     Detector serial(config);
     Detector fallback(config);
     const int previous_threads = cv::getNumThreads();
-    constexpr int kWidths[] = {1,  15, 16, 17,  31,  32,  33,  63,  64,
-                               65, 127, 128, 129, 255, 256, 257, 65,  1};
+    constexpr int kWidths[] = {1,  15,  16,  17,  31,  32,  33,  63, 64,
+                               65, 127, 128, 129, 255, 256, 257, 65, 1};
     for (const int width : kWidths) {
         const int height = width == 1 ? 1 : 43;
         cv::Mat storage(height + 4, width + 11, CV_8UC1, cv::Scalar(13));
@@ -2016,6 +2016,28 @@ void check_native_local_fallback() {
     require_corners(tags.front().corners_px_, {48, 40}, 48, 0);
     frame.setTo(220);
     require(Detector().detect(frame).empty(), "Local fallback accepted a uniform frame");
+}
+
+void check_native_dark_dispatch() {
+    for (int percent : {-1, 101}) {
+        Config config;
+        config.native_maximum_mixed_percent_ = percent;
+        require_invalid([&] { Detector invalid(config); });
+    }
+    cv::Mat image(160, 192, CV_8U, cv::Scalar(200));
+    put_tag(image, {48, 40}, 8, 0, 0, 36, 200);
+    Config config;
+    // Suppress the local mask so the selected search is observable.
+    config.native_local_offset_ = 127;
+    config.native_maximum_mixed_percent_ = 0;
+    require(Detector(config).detect(image).size() == 1, "High contrast must keep native search");
+    image.colRange(0, 32).setTo(110);
+    require(Detector(config).detect(image).empty(), "Expected local contours on mixed exposure");
+    config.native_maximum_mixed_percent_ = 100;
+    require(Detector(config).detect(image).size() == 1, "Native search must remain available");
+    config.native_maximum_mixed_percent_ = 0;
+    config.native_local_window_samples_ = 0;
+    require(Detector(config).detect(image).size() == 1, "Disabled local search skipped native");
 }
 
 void check_native_local_validation() {
@@ -3501,6 +3523,7 @@ int main() {
     check_two_border_video_history();
     check_native_local_fallback();
     check_native_local_validation();
+    check_native_dark_dispatch();
     check_validation(detector);
     check_border_detector();
     check_luma_distribution();

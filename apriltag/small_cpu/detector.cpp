@@ -99,6 +99,8 @@ void validate_component_config(const ComponentConfig& config) {
 }
 
 void validate_adaptive_config(const Config& config) {
+    if (config.native_maximum_mixed_percent_ < 0 || config.native_maximum_mixed_percent_ > 100)
+        throw std::invalid_argument("Invalid native mixed exposure percentage");
     const int window = config.native_local_window_samples_;
     if ((window != 0 && (window < 3 || window > 31 || window % 2 == 0)) ||
         config.native_local_offset_ < 0 || config.native_local_offset_ > 127)
@@ -156,16 +158,21 @@ void validate_config(const Config& config) {
     }
 }
 
-int select_threshold(const cv::Mat& gray, const Config& config) {
+std::optional<int> select_threshold(const cv::Mat& gray, const Config& config, bool local) {
     int samples = 0;
-    int bright = 0;
+    int bright = 0, dark = 0;
     for (int y = 5; y < gray.rows; y += 13) {
         const auto* row = gray.ptr<std::uint8_t>(y);
         for (int x = 5; x < gray.cols; x += 17) {
             ++samples;
+            dark += row[x] <= config.dark_threshold_;
             bright += row[x] >= config.bright_sample_floor_;
         }
     }
+    // A dark foreground is still selective when the two intensity bands are well separated.
+    const int midtones = samples - bright - dark;
+    if (local && std::min(dark, midtones) * 100 > samples * config.native_maximum_mixed_percent_)
+        return std::nullopt;
     return bright * 100 > samples * config.bright_sample_percentage_ ? config.bright_threshold_
                                                                      : config.dark_threshold_;
 }
@@ -386,23 +393,36 @@ public:
         Quad fitted;
         if (!detail::propose_visible_grid(gray, tag, fitted))
             return;
-        const auto errors = detail::verify_payload(gray, fitted, tag.id_, this->minimum_ring_matches_,
-                                                   this->minimum_contrast_, tag.corrected_bits_);
+        const auto errors =
+                detail::verify_payload(gray, fitted, tag.id_, this->minimum_ring_matches_,
+                                       this->minimum_contrast_, tag.corrected_bits_);
         if (errors)
             tag = Detection{tag.id_, fitted, *errors};
     }
 
+    std::vector<Detection> detect_local_contours(const cv::Mat& gray) {
+        ComponentConfig local;
+        local.local_midrange_side_samples_ = this->config_.native_local_window_samples_;
+        local.local_midrange_offset_ = this->config_.native_local_offset_;
+        local.sharp_edge_refinement_ = true;
+        const auto& mask = this->coarse_mask_.build_components(gray, local);
+        cv::findContours(mask, this->contours_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+        return this->decode_candidates(gray, {}, local.sample_stride_px_,
+                                       local.minimum_quad_side_samples_, false, this->contours_,
+                                       true, &local);
+    }
+
     std::vector<Detection> detect_native_with_fallback(const cv::Mat& gray) {
-        auto result = this->detect_native(gray, std::nullopt);
-        if (this->config_.recovery_ || this->config_.border_)
+        const bool standalone = !this->config_.recovery_ && !this->config_.border_;
+        const bool local = standalone && this->config_.native_local_window_samples_ != 0;
+        const auto threshold = select_threshold(gray, this->config_, local);
+        std::vector<Detection> result;
+        if (threshold)
+            result = this->detect_native(gray, *threshold);
+        if (!standalone)
             return result;
-        if (result.empty() && this->config_.native_local_window_samples_ != 0) {
-            ComponentConfig local;
-            local.sampled_contours_ = true;
-            local.local_midrange_side_samples_ = this->config_.native_local_window_samples_;
-            local.local_midrange_offset_ = this->config_.native_local_offset_;
-            result = this->detect_components(gray, local, true);
-        }
+        if (local && result.empty())
+            result = this->detect_local_contours(gray);
         if (this->config_.refine_native_grid_) {
             for (auto& tag : result)
                 this->refine_native_grid(gray, tag);
@@ -410,17 +430,15 @@ public:
         return result;
     }
 
-    std::vector<Detection> detect_native(const cv::Mat& gray, std::optional<int> threshold) {
+    std::vector<Detection> detect_native(const cv::Mat& gray, int luminance) {
         const cv::Rect full(0, 0, gray.cols, gray.rows);
         const cv::Rect roi = this->config_.trim_uniform_surround_ ? flat_surround_crop(gray) : full;
         if (roi.empty()) {
             return {};
         }
         const bool trimmed = roi.size() != full.size();
-        const int luminance = threshold ? *threshold : select_threshold(gray, this->config_);
-        if (cv::getNumThreads() == 1 &&
-            detail::ComponentCandidates::pack_trace_samples(gray(roi), luminance, 1,
-                                                            this->contour_bits_)) {
+        if (cv::getNumThreads() == 1 && detail::ComponentCandidates::pack_trace_samples(
+                                                gray(roi), luminance, 1, this->contour_bits_)) {
             this->quads_.clear();
             this->contour_scanner_.for_each_packed<cv::CHAIN_APPROX_SIMPLE, true>(
                     roi.size(), this->contour_bits_,
@@ -486,121 +504,169 @@ private:
     std::vector<Detection> decode_candidates(const cv::Mat& gray, cv::Point origin, int stride,
                                              int minimum_side, bool trimmed,
                                              const std::vector<std::vector<cv::Point>>& contours,
-                                             bool native_samples = true) {
+                                             bool native_samples = true,
+                                             const ComponentConfig* local = nullptr) {
         this->quads_.clear();
         for (const auto& contour : contours)
             this->accept_shape(contour, minimum_side);
-        return this->decode_quads(gray, origin, stride, trimmed, native_samples);
+        return this->decode_quads(gray, origin, stride, trimmed, native_samples, local);
+    }
+
+    struct QuadSearch {
+        const ComponentConfig* components;
+        const CoarseConfig* coarse;
+        int stride;
+        bool trimmed;
+        bool native_samples;
+        bool local;
+        int grid_radius;
+    };
+
+    static Quad source_corners(const cv::Mat& gray, const CandidateQuad& candidate,
+                               cv::Point origin, int stride) {
+        const int sample_center = (stride - 1) / 2;
+        Quad corners;
+        for (int k = 0; k < 4; ++k) {
+            const cv::Point point = candidate.corners_[k];
+            const int x = origin.x + stride * point.x + sample_center;
+            const int y = origin.y + stride * point.y + sample_center;
+            corners[k] = {static_cast<float>(std::min(x, gray.cols - 1)),
+                          static_cast<float>(std::min(y, gray.rows - 1))};
+        }
+        return corners;
+    }
+
+    bool fit_coarse_grid(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
+                         Decode& tag, Quad& corners) {
+        const auto* coarse = search.coarse;
+        if (!coarse || coarse->grid_radius_px_ <= 0 ||
+            shortest_edge < 4 * kBorderSide * search.stride)
+            return false;
+        Quad expanded;
+        if (!undo_erosion(corners, search.stride, expanded))
+            return false;
+        Decode candidate = tag.id >= 0 ? tag : this->read_cells(gray, expanded);
+        if (candidate.id < 0 || !this->polish(gray, candidate, coarse->grid_radius_px_, expanded) ||
+            !outer_aligned(gray, expanded, this->minimum_contrast_))
+            return false;
+        tag = candidate;
+        corners = expanded;
+        return true;
+    }
+
+    bool should_refine(const QuadSearch& search, const Decode& tag, int shorter_side) const {
+        // A sampled contour may miss the ring until its edges are measured at source resolution.
+        if (search.local)
+            return true;
+        const bool near_decode = tag.distance <= this->config_.maximum_corrected_bits_ + 2;
+        if (tag.supported && (!search.trimmed || near_decode))
+            return true;
+        return search.coarse && search.coarse->minimum_retry_side_px_ > 0 &&
+               shorter_side * search.stride >= search.coarse->minimum_retry_side_px_;
+    }
+
+    bool local_fit_matches(const cv::Mat& gray, const LocalPayloadFitConfig& fit,
+                           float shortest_edge, const Decode& tag, const Quad& corners,
+                           const Quad& refined) const {
+        if (fit.maximum_displacement_cells_ <= 0 || shortest_edge < fit.minimum_side_px_)
+            return false;
+        float movement = 0;
+        for (int i = 0; i < 4; ++i)
+            movement = std::max(movement, length(refined[i] - corners[i]));
+        const auto word = generated::kDictApriltag36h11Table.codes_[4 * tag.id + tag.rotation];
+        return movement > fit.minimum_displacement_px_ &&
+               movement <= fit.maximum_displacement_cells_ * shortest_edge / kBorderSide &&
+               detail::matches_local_payload(gray, refined, word, this->minimum_contrast_);
+    }
+
+    static bool same_word_worse_fit(const Decode& tag, const Decode& checked) {
+        return tag.id >= 0 && tag.distance > 0 && checked.id == tag.id &&
+               checked.rotation == tag.rotation && checked.distance > tag.distance;
+    }
+
+    static Quad fit_edges(const cv::Mat& gray, const QuadSearch& search, Quad refined) {
+        if (search.components && search.components->sharp_edge_refinement_ &&
+            detail::try_fit_sharp_border(gray, refined))
+            return refined;
+        const int radius = search.coarse && search.coarse->grid_radius_px_ > 0 ? search.stride : 0;
+        detail::refine_quad(gray, refined, search.trimmed, radius);
+        return refined;
+    }
+
+    void refine_candidate(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
+                          Decode& tag, Quad& corners) const {
+        const Quad refined = fit_edges(gray, search, corners);
+        Decode checked = this->read_cells(gray, refined);
+        const auto* components = search.components;
+        if (search.native_samples && components && components->local_payload_fit_ &&
+            same_word_worse_fit(tag, checked) &&
+            this->local_fit_matches(gray, *components->local_payload_fit_, shortest_edge, tag,
+                                    corners, refined))
+            checked.distance = 0;
+        if (checked.id >= 0 && checked.distance <= tag.distance) {
+            tag = checked;
+            corners = refined;
+        }
+    }
+
+    static void retain_detection(std::vector<Detection>& results, const Quad& corners,
+                                 const Decode& tag) {
+        Quad ordered;
+        for (int k = 0; k < 4; ++k) {
+            ordered[k] = corners[(k + 4 - tag.rotation) % 4];
+        }
+        const auto near = [&](const Detection& other) {
+            const float radius =
+                    0.25F * std::min(length(ordered[1] - ordered[0]),
+                                     length(other.corners_px_[1] - other.corners_px_[0]));
+            return length(center(ordered) - center(other.corners_px_)) <= radius;
+        };
+        const auto existing = std::find_if(results.begin(), results.end(), near);
+        const Detection detection{tag.id, ordered, tag.distance};
+        if (existing == results.end()) {
+            results.push_back(detection);
+        } else if (tag.distance < existing->corrected_bits_) {
+            *existing = detection;
+        }
+    }
+
+    void decode_candidate(const cv::Mat& gray, const QuadSearch& search, cv::Rect bounds,
+                          Quad corners, std::vector<Detection>& results) {
+        const float shortest_edge =
+                std::min({length(corners[1] - corners[0]), length(corners[2] - corners[1]),
+                          length(corners[3] - corners[2]), length(corners[0] - corners[3])});
+        if (shortest_edge < 6)
+            return;
+        Decode tag = this->read_cells(gray, corners);
+        const auto* components = search.components;
+        if (components && tag.id < 0 &&
+            std::max(bounds.width, bounds.height) * search.stride <=
+                    components->maximum_expansion_side_px_)
+            this->retry_expansion(gray, search.stride, tag, corners);
+        const bool fitted = this->fit_coarse_grid(gray, search, shortest_edge, tag, corners);
+        if (!fitted && this->should_refine(search, tag, std::min(bounds.width, bounds.height)))
+            this->refine_candidate(gray, search, shortest_edge, tag, corners);
+        if (tag.id < 0)
+            return;
+        if (!fitted && search.grid_radius > 0)
+            this->polish(gray, tag, search.grid_radius, corners);
+        retain_detection(results, corners, tag);
     }
 
     std::vector<Detection> decode_quads(const cv::Mat& gray, cv::Point origin, int stride,
-                                        bool trimmed, bool native_samples) {
-        const auto* components = this->config_.components_ ? &*this->config_.components_ : nullptr;
+                                        bool trimmed, bool native_samples,
+                                        const ComponentConfig* local = nullptr) {
+        const auto* components = this->config_.components_ ? &*this->config_.components_ : local;
         const auto* coarse = this->config_.coarse_ ? &*this->config_.coarse_ : nullptr;
-        const int sample_center = (stride - 1) / 2;
+        const int radius = coarse       ? coarse->grid_radius_px_
+                           : components ? components->grid_radius_px_
+                                        : 0;
+        const QuadSearch search{components,     coarse,           stride, trimmed,
+                                native_samples, local != nullptr, radius};
         std::vector<Detection> results;
-        for (const auto& candidate : this->quads_) {
-            const cv::Rect bounds = candidate.bounds_;
-            const int shorter_side = std::min(bounds.width, bounds.height);
-            Quad corners;
-            for (int k = 0; k < 4; ++k) {
-                const cv::Point point = candidate.corners_[k];
-                const int x = origin.x + stride * point.x + sample_center;
-                const int y = origin.y + stride * point.y + sample_center;
-                corners[k] = {static_cast<float>(std::min(x, gray.cols - 1)),
-                              static_cast<float>(std::min(y, gray.rows - 1))};
-            }
-            const float shortest_edge =
-                    std::min({length(corners[1] - corners[0]), length(corners[2] - corners[1]),
-                              length(corners[3] - corners[2]), length(corners[0] - corners[3])});
-            if (shortest_edge < 6) {
-                continue;
-            }
-            Decode tag = this->read_cells(gray, corners);
-            if (components && tag.id < 0 &&
-                std::max(bounds.width, bounds.height) * stride <=
-                        components->maximum_expansion_side_px_)
-                this->retry_expansion(gray, stride, tag, corners);
-            const bool near_decode = tag.distance <= this->config_.maximum_corrected_bits_ + 2;
-            const bool retry = coarse && coarse->minimum_retry_side_px_ > 0 &&
-                               shorter_side * stride >= coarse->minimum_retry_side_px_;
-            // The midpoint fit can resolve a coarse contour directly when each
-            // cell spans several samples. Small prints retain the full outer-edge fit.
-            const bool large_coarse = coarse && coarse->grid_radius_px_ > 0 &&
-                                      shortest_edge >= 4 * kBorderSide * stride;
-            bool grid_measured = false;
-            if (large_coarse) {
-                Quad expanded;
-                if (undo_erosion(corners, stride, expanded)) {
-                    Decode candidate = tag.id >= 0 ? tag : this->read_cells(gray, expanded);
-                    if (candidate.id >= 0 &&
-                        this->polish(gray, candidate, coarse->grid_radius_px_, expanded) &&
-                        outer_aligned(gray, expanded, this->minimum_contrast_)) {
-                        tag = candidate;
-                        corners = expanded;
-                        grid_measured = true;
-                    }
-                }
-            }
-            if (!grid_measured && ((tag.supported && (!trimmed || near_decode)) || retry)) {
-                Quad refined = corners;
-                if (!components || !components->sharp_edge_refinement_ ||
-                    !detail::try_fit_sharp_border(gray, refined))
-                    detail::refine_quad(gray, refined, trimmed,
-                                        coarse && coarse->grid_radius_px_ > 0 ? stride : 0);
-                Decode checked = this->read_cells(gray, refined);
-                // The configured native reader must still corroborate the ID, rotation,
-                // ring contrast and Hamming limit. Only its worse bit count is reconsidered.
-                if (native_samples && components && components->local_payload_fit_ && tag.id >= 0 &&
-                    tag.distance > 0 && checked.id == tag.id && checked.rotation == tag.rotation &&
-                    checked.distance > tag.distance) {
-                    const auto& fit = *components->local_payload_fit_;
-                    if (fit.maximum_displacement_cells_ > 0 &&
-                        shortest_edge >= fit.minimum_side_px_) {
-                        float movement = 0;
-                        for (int i = 0; i < 4; ++i)
-                            movement = std::max(movement, length(refined[i] - corners[i]));
-                        const auto word = generated::kDictApriltag36h11Table
-                                                  .codes_[4 * tag.id + tag.rotation];
-                        if (movement > fit.minimum_displacement_px_ &&
-                            movement <=
-                                    fit.maximum_displacement_cells_ * shortest_edge / kBorderSide &&
-                            detail::matches_local_payload(gray, refined, word,
-                                                          this->minimum_contrast_))
-                            checked.distance = 0;
-                    }
-                }
-                if (checked.id >= 0 && checked.distance <= tag.distance) {
-                    tag = checked;
-                    corners = refined;
-                }
-            }
-            if (tag.id < 0) {
-                continue;
-            }
-            const int grid_radius = coarse       ? coarse->grid_radius_px_
-                                    : components ? components->grid_radius_px_
-                                                 : 0;
-            if (!grid_measured && grid_radius > 0)
-                this->polish(gray, tag, grid_radius, corners);
-            Quad ordered;
-            for (int k = 0; k < 4; ++k) {
-                ordered[k] = corners[(k + 4 - tag.rotation) % 4];
-            }
-            const auto near = [&](const Detection& other) {
-                const float radius =
-                        0.25F * std::min(length(ordered[1] - ordered[0]),
-                                         length(other.corners_px_[1] - other.corners_px_[0]));
-                return length(center(ordered) - center(other.corners_px_)) <= radius;
-            };
-            const auto existing = std::find_if(results.begin(), results.end(), near);
-            const Detection detection{tag.id, ordered, tag.distance};
-            if (existing == results.end()) {
-                results.push_back(detection);
-            } else if (tag.distance < existing->corrected_bits_) {
-                *existing = detection;
-            }
-        }
+        for (const auto& candidate : this->quads_)
+            this->decode_candidate(gray, search, candidate.bounds_,
+                                   source_corners(gray, candidate, origin, stride), results);
         return results;
     }
 
