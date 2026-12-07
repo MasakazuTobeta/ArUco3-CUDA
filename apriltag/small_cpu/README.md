@@ -33,7 +33,11 @@ thresholding first and retries locally on an empty result. Set `native_maximum_m
 search first, or `native_local_window_samples_` to zero to disable local search.
 
 Local contours use a 3 × 3 midpoint threshold on a stride-2 grid with a five-level
-offset. Source pixels determine the final edges and payload. Set
+offset. Failed proposals with at most two samples per cell can retry a
+source-resolution edge fit from three nearby scales. Configure
+`native_edge_retry_radius_samples_` and
+`native_edge_retry_maximum_cell_samples_`, or set either to zero to disable
+this retry. Source pixels determine the final edges and payload. Set
 `refine_native_grid_` to false to skip the final verified grid fit. Explicit
 search, border and recovery modes retain their own policies.
 

@@ -165,6 +165,11 @@ struct Config {
     int native_local_window_samples_ = 3;
     /// Gray levels subtracted from the local midpoint, from 0 to 127.
     int native_local_offset_ = 5;
+    /// Source-edge seed expansion/contraction radius on the stride-2 sample grid, 0 to 4.
+    /// Zero disables failed-local-proposal edge retries.
+    int native_edge_retry_radius_samples_ = 2;
+    /// Largest cell pitch in proposal samples eligible for the retry, 0 to 8.
+    int native_edge_retry_maximum_cell_samples_ = 2;
     /// Refit native detections against visible transitions and verify the oriented payload.
     bool refine_native_grid_ = true;
     /// Use local contours when dark and midtone samples both exceed this percentage.

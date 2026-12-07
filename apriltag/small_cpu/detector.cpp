@@ -107,7 +107,16 @@ void validate_adaptive_config(const Config& config) {
         throw std::invalid_argument("Invalid native adaptive contour configuration");
 }
 
+void validate_edge_retry_config(const Config& config) {
+    if (config.native_edge_retry_radius_samples_ < 0 ||
+        config.native_edge_retry_radius_samples_ > 4 ||
+        config.native_edge_retry_maximum_cell_samples_ < 0 ||
+        config.native_edge_retry_maximum_cell_samples_ > 8)
+        throw std::invalid_argument("Invalid native edge retry radius");
+}
+
 void validate_config(const Config& config) {
+    validate_edge_retry_config(config);
     validate_adaptive_config(config);
     if (config.dark_threshold_ < 0 || config.bright_threshold_ < config.dark_threshold_ ||
         config.bright_threshold_ > 255 || config.bright_sample_floor_ < config.bright_threshold_ ||
@@ -593,8 +602,36 @@ private:
         return refined;
     }
 
+    void retry_source_edges(const cv::Mat& gray, const QuadSearch& search, const Quad& initial,
+                            float shortest_edge, Decode& tag, Quad& corners) const {
+        if (tag.id >= 0 || !search.local || this->config_.native_edge_retry_radius_samples_ == 0 ||
+            shortest_edge > this->config_.native_edge_retry_maximum_cell_samples_ * kBorderSide *
+                                    search.stride)
+            return;
+        const float radius = static_cast<float>(this->config_.native_edge_retry_radius_samples_);
+        const Point centroid = center(initial);
+        const float side = std::max(1.F, length(initial[1] - initial[0]));
+        for (const float shift : {0.F, radius, -radius}) {
+            const float scale = 1 + shift * search.stride / side;
+            if (scale <= 0)
+                continue;
+            Quad refined;
+            for (std::size_t i = 0; i < refined.size(); ++i)
+                refined[i] = centroid + scale * (initial[i] - centroid);
+            if (!detail::refine_quad(gray, refined, false))
+                continue;
+            const Decode checked = this->read_cells(gray, refined);
+            if (checked.id >= 0) {
+                tag = checked;
+                corners = refined;
+                return;
+            }
+        }
+    }
+
     void refine_candidate(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
                           Decode& tag, Quad& corners) const {
+        const Quad initial = corners;
         const Quad refined = fit_edges(gray, search, corners);
         Decode checked = this->read_cells(gray, refined);
         const auto* components = search.components;
@@ -607,6 +644,7 @@ private:
             tag = checked;
             corners = refined;
         }
+        this->retry_source_edges(gray, search, initial, shortest_edge, tag, corners);
     }
 
     static void retain_detection(std::vector<Detection>& results, const Quad& corners,

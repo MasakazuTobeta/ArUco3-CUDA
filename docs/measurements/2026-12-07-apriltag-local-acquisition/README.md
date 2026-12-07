@@ -72,6 +72,30 @@ linkage records, raw timing rows and cleanup receipts. The source archives are
 frozen at `192caac`. The same harness and inputs as the `bed0342` evaluation
 were used.
 
+### Bounded edge retry
+
+A later native acquisition change retries a failed local contour from its
+original proposal and two nearby scales. Only under-sampled cells qualify.
+The radius defaults to two proposal samples and the maximum cell pitch to two
+samples. Either control can disable the retry. Positive scaling, source edges,
+ring contrast and the ordinary three-bit payload limit remain required.
+
+On Spark CPU 5, six alternating fresh processes over the complete 192-image
+print rosters measured 4,558 / 4,259 FPS project / NAPA on A and
+4,428 / 4,279 FPS on B. The retry changed B from 93 to 95 matches, with NAPA
+at 94. A stayed at 93 versus 94. The shutter roster increased from 65 to 66
+of 90 labels, versus 75 for NAPA. Counterfactual matches increased from 187 to
+189. No extra or incorrectly oriented outputs were introduced in the eight
+development rosters. Three fixed-seed derived rosters retained all detection
+rows and geometry.
+
+The retry incurs additional work on rejected proposals. Against the same
+implementation with retry disabled, the six-process medians decreased from
+9,436 to 8,505 FPS on foil negatives and from 4,371 to 4,112 FPS on the
+counterfactual roster. This acquisition tradeoff is exposed in configuration.
+All eight Spark standalone tests pass. The new retry is not yet verified on
+the remote targets. Evidence is in `build/accuracy-next/`.
+
 ## Goals
 
 Exceed NAPA throughput across the target hosts and match or exceed the accuracy
