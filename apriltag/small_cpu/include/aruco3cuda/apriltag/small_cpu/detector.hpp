@@ -165,16 +165,16 @@ struct Config {
     int native_local_window_samples_ = 3;
     /// Gray levels subtracted from the local midpoint, from 0 to 127.
     int native_local_offset_ = 5;
+    /// Refit native detections against visible transitions and verify the oriented payload.
+    bool refine_native_grid_ = true;
+    /// Use local contours when dark and midtone samples both exceed this percentage.
+    int native_maximum_mixed_percent_ = 10;
     /// Source-edge seed expansion/contraction radius on the stride-2 sample grid, 0 to 4.
     /// Seed scaling radius in proposal samples, relative to the first edge.
     /// Zero disables retries. The edge fitter retains its own displacement limits.
     int native_edge_retry_radius_samples_ = 2;
     /// Retry when the shortest edge spans at most this many samples per cell, 0 to 8.
     int native_edge_retry_maximum_cell_samples_ = 2;
-    /// Refit native detections against visible transitions and verify the oriented payload.
-    bool refine_native_grid_ = true;
-    /// Use local contours when dark and midtone samples both exceed this percentage.
-    int native_maximum_mixed_percent_ = 10;
 };
 
 /// Synchronous host result, with clockwise corners in OpenCV's canonical order.
