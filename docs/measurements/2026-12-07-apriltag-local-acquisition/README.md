@@ -23,7 +23,7 @@ including every byte-extrema pair and offsets 0 through 127. Other rounding mode
 use the OpenCV path. Source-resolution edge and oriented-payload verification
 decide which detections to publish.
 
-Every remote host passed the local mask test. Spark passed all seven standalone
+Every remote host passed the local mask test. Spark and Jetson AGX Orin passed all seven standalone
 tests. The six remote containers and staging directories were removed after
 measurement. The ARM compiler is GCC, with the Thor compatibility target recorded
 by the harness. The Xeon uses Clang 18. The other x86 builds use GCC.
