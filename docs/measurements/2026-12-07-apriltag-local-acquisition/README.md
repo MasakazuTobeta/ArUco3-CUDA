@@ -93,8 +93,12 @@ The retry incurs additional work on rejected proposals. Against the same
 implementation with retry disabled, the six-process medians decreased from
 9,436 to 8,505 FPS on foil negatives and from 4,371 to 4,112 FPS on the
 counterfactual roster. This acquisition tradeoff is exposed in configuration.
-All eight Spark standalone tests pass. The new retry is not yet verified on
-the remote targets. Evidence is in `build/accuracy-next/`.
+All eight standalone tests pass on Spark and Jetson AGX Orin. Independent
+review reproduced the frozen pilot's outputs and confirmed the gains against
+`192caac`. The new retry's target throughput remains unmeasured. Evidence is in
+`build/accuracy-next/`, `build/qa/EDGE-REVIEW.md`, and
+`native-joint-4181591-tests-arm`. The latter retains the target test log and
+successful container/staging cleanup receipts.
 
 ## Goals
 
