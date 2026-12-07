@@ -1,0 +1,84 @@
+# AprilTag local acquisition
+
+## Purpose
+
+Improve native tag36h11 acquisition under uneven exposure and retain reproducible
+development measurements.
+
+## Scope
+
+Revision `192caac`, compared with `4e426a4` and NAPA 0.6.1. OpenCV 4.14.0.
+Single-core Release builds. Six alternating fresh processes per clip.
+Detection timing includes the first call and excludes construction and image I/O.
+The development inputs were disclosed in earlier experiments. Derived images
+use [fixed-seed augmentation](../../../tools/apriltag_augment.md). All variants
+stay with their source recording. Independent reserve data remain unopened.
+
+## Current state
+
+The native detector chooses local contours when dark and midtone samples each
+exceed the configured percentage. The default local window is 3 × 3 at stride 2.
+The fused mask matches OpenCV morphology and midpoint rounding byte for byte,
+including every byte-extrema pair and offsets 0 through 127. Other rounding modes
+use the OpenCV path. Source-resolution edge and oriented-payload verification
+decide which detections to publish.
+
+Every remote host passed the local mask test. Spark passed all seven standalone
+tests. The six remote containers and staging directories were removed after
+measurement. The ARM compiler is GCC, with the Thor compatibility target recorded
+by the harness. The Xeon uses Clang 18. The other x86 builds use GCC.
+
+| Host | Capture project / NAPA FPS | Wins | Parallax project / NAPA FPS | Wins |
+|---|---:|---:|---:|---:|
+| spark | 3,095 / 2,193 | 6/6 | 2,997 / 1,426 | 6/6 |
+| i9 | 2,708 / 1,821 | 6/6 | 2,399 / 1,152 | 6/6 |
+| ultra | 2,942 / 2,067 | 6/6 | 2,588 / 1,282 | 6/6 |
+| xeon | 2,655 / 1,629 | 6/6 | 2,217 / 1,058 | 6/6 |
+| thor | 1,020 / 1,078 | 3/6 | 870 / 798 | 3/6 |
+| agx-orin | 881 / 703 | 6/6 | 816 / 534 | 6/6 |
+| orin-nx | 720 / 652 | 5/6 | 554 / 490 | 4/6 |
+
+Every host matched 114 of 114 positioned capture labels and 262 of 288 parallax
+labels. NAPA matched 92 and 261. Capture annotations are partial. The 13 additional
+project outputs and ten NAPA outputs cannot be classified as false positives from
+these annotations.
+
+Fresh `Detector` calls on Spark produced the following results.
+
+| Input | Labels | Previous matches | Current matches | NAPA matches | Current / NAPA FPS |
+|---|---:|---:|---:|---:|---:|
+| Geometry A, 96 images | 92 | 79 | 80 | 70 | 9,455 / 8,283 |
+| Geometry B, 96 images | 92 | 79 | 79 | 75 | 10,436 / 8,327 |
+| Print degradation A, 192 images | 96 | 81 | 93 | 94 | 4,771 / 4,263 |
+| Print degradation B, 192 images | 96 | 74 | 93 | 94 | 4,666 / 4,278 |
+| Geometry A exposure and noise, seed 42 | 92 | 74 | 76 | 71 | 8,794 / 6,255 |
+| Geometry B exposure and noise, seed 17 | 92 | 77 | 77 | 75 | 8,887 / 6,194 |
+
+The seed-17 replication found 79 matches with OpenCV subpixel refinement.
+Its corner RMSE was 0.391 px versus 0.180 px for the project over their respective
+matches. Different matched sets prevent interpreting these aggregate errors as
+a paired accuracy comparison.
+
+The shutter development roster remains weaker than NAPA, at 65 versus 75 of 90
+labels. One prior detection was lost and two were gained. The foil roster returned
+zero outputs in 96 images for both methods. Edited near-codeword patterns are
+reported separately from blank-frame false alarms.
+
+Local evidence is retained under
+`build/exposure/` and the study directories
+`native-joint-192caac-arm`, `native-joint-192caac-x86`, and
+`native-joint-192caac-seven`. Each contains source/input hashes, compiler and
+linkage records, raw timing rows and cleanup receipts. The source archives are
+frozen at `192caac`. The same harness and inputs as the `bed0342` evaluation
+were used.
+
+## Goals
+
+Exceed NAPA throughput across the target hosts and match or exceed the accuracy
+of the comparison libraries on independent input.
+
+## Open questions
+
+Thor capture throughput remains below NAPA. Small-print, shutter and augmented
+recall gaps remain. Independent reserve accuracy, full target sanitizer coverage,
+and GPU behavior are unverified for this change.
