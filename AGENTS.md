@@ -123,3 +123,7 @@ When a failure that could recur or an environment-specific caveat comes to light
 - Some historical manifests contain absolute paths or images symlinked into another worktree. Keep the manifest unchanged, make its resolved targets readable inside the benchmark container, and verify the ordered image digests there.
 - Stage `apriltag/evaluation/score.py` with the NAPA worker. The harness imports it before dispatching worker mode.
 - Check free space before building on a shared host. Both the Core i9 root filesystem and its per-user runtime directory have filled during past runs. Preserve evidence on durable storage before releasing temporary space.
+
+### Portable byte shifts in OpenCV SIMD
+
+- OpenCV 4.14 exposes a byte-lane `v_shr<1>` on NEON but not on SSE. For the local midpoint mask, shift 16-bit lanes and mask each byte with `0x7f` on other SIMD backends. Run `aruco3_apriltag_local_midrange` on both architectures to check rounding and cross-byte isolation.

@@ -58,7 +58,14 @@ void threshold_local_block(const LocalRows& rows, int x, int offset, Byte* outpu
             cv::v_max(local_column_high(rows, x - 1),
                       cv::v_max(local_column_high(rows, x), local_column_high(rows, x + 1)));
     const auto difference = cv::v_xor(low, high);
-    const auto floor = cv::v_add_wrap(cv::v_and(low, high), cv::v_shr<1>(difference));
+#if CV_NEON
+    const auto half = cv::v_shr<1>(difference);
+#else
+    // SSE has no byte shift. Clear the bits that could cross byte boundaries.
+    const auto shifted = cv::v_shr<1>(cv::v_reinterpret_as_u16(difference));
+    const auto half = cv::v_and(cv::v_reinterpret_as_u8(shifted), cv::v_setall_u8(0x7f));
+#endif
+    const auto floor = cv::v_add_wrap(cv::v_and(low, high), half);
     const auto bias = cv::v_setall_u8(static_cast<Byte>(offset));
     const auto round_up =
             cv::v_and(cv::v_and(difference, cv::v_xor(floor, bias)), cv::v_setall_u8(1));
