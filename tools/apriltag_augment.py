@@ -126,6 +126,8 @@ def checked_frame(root, scene):
     if digest(data) != scene['sha256']:
         raise ValueError(f'input checksum mismatch: {path}')
     width, height, pixels = read_gray8(data)
+    if 'gray_sha256' in scene and digest(pixels) != scene['gray_sha256']:
+        raise ValueError(f'input Gray8 checksum mismatch: {path}')
     if 'width' in scene and scene['width'] != width:
         raise ValueError('scene width mismatch')
     if 'height' in scene and scene['height'] != height:
@@ -176,6 +178,8 @@ def write_derived(root, output, manifest, source, seed, exposure, noise):
         name = f'frame-{ordinal:08d}.pgm'
         (output / name).write_bytes(data)
         scene.update(path=name, sha256=digest(data))
+        if 'gray_sha256' in scene:
+            scene['gray_sha256'] = digest(pixels)
     result['augmentation'] = {'algorithm': 'apriltag-photometric-v1', 'seed': seed,
                               'exposure': exposure, 'noise': noise,
                               'source_manifest_sha256': digest(source),

@@ -10,7 +10,8 @@ changing marker IDs, corner coordinates, tracks, or frame order.
 The standard benchmark manifest uses `dictionary: DICT_APRILTAG_36h11` and an
 ordered `scenes` array. Each scene requires a distinct `name`, image `path`, and
 `sha256`. Optional `markers` use integer `id` and eight finite `corners_px`
-coordinates. All other metadata is copied. Gray8 binary PGM images are required;
+coordinates. An optional `gray_sha256` is validated against the decoded Gray8 pixels and
+updated after augmentation. Other metadata is copied. Gray8 binary PGM images are required;
 images are limited to 64 Mi pixels. Relative image paths resolve against the
 source manifest directory; absolute paths are accepted.
 

@@ -39,6 +39,22 @@ class AugmentationTest(unittest.TestCase):
             self.assertEqual(aug.digest(data), scene['sha256'])
         self.assertEqual((self.root / 'source.pgm').read_bytes(), self.original)
 
+    def test_gray_hash_tracks_derived_pixels(self):
+        scene = {**self.scene, 'gray_sha256': aug.digest(aug.read_gray8(self.original)[2])}
+        self.write_manifest([scene])
+        result = aug.derive(self.manifest, self.root / 'derived')
+        derived = result['scenes'][0]
+        pixels = aug.read_gray8((self.root / 'derived' / derived['path']).read_bytes())[2]
+        self.assertEqual(derived['gray_sha256'], aug.digest(pixels))
+        self.assertNotEqual(derived['gray_sha256'], scene['gray_sha256'])
+        aug.checked_frame(self.root / 'derived', derived)
+
+    def test_rejects_stale_source_gray_hash(self):
+        self.write_manifest([{**self.scene, 'gray_sha256': '0' * 64}])
+        with self.assertRaisesRegex(ValueError, 'Gray8 checksum mismatch'):
+            aug.derive(self.manifest, self.root / 'derived')
+        self.assertFalse((self.root / 'derived').exists())
+
     def test_identity_and_seed_change(self):
         pixels = bytes(range(256))
         self.assertEqual(aug.augment_pixels(pixels, 0, 0, 0, 0), pixels)
