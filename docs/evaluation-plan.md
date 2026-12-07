@@ -23,6 +23,11 @@ Use the report for the implementation and workload being reproduced. Each identi
 
 The [AprilTag CPU video benchmark](../Benchmark.md) records the current single-core evaluation conditions and scores for ordered tag36h11 sequences.
 
+Use [fixed-seed augmentation](../tools/apriltag_augment.md) only on disclosed
+development frames. Keep each recording and all its variants in the same split.
+Report original and augmented results separately. Freeze settings before opening
+independent evaluation recordings.
+
 ### Routes and timing boundaries
 
 | Route in the benchmark | Input | End of measured interval |
