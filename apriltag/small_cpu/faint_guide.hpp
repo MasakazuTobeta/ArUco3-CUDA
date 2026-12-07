@@ -300,35 +300,63 @@ inline cv::v_uint8x16 load_nearest4(const std::uint8_t* row) {
 }
 
 template <int phase>
-inline void reduce_nearest4(const cv::Mat& gray, cv::Mat& guide) {
-    guide.create(gray.rows / 4, gray.cols / 4, CV_8U);
+inline cv::v_uint8x16 load_nearest3(const std::uint8_t* row) {
+    static_assert(phase == 0 || phase == 1);
+    cv::v_uint8x16 first, second, third;
+    cv::v_load_deinterleave(row, first, second, third);
+    if constexpr (phase == 1)
+        return second;
+    return first;
+}
+
+template <int step, int phase>
+inline void reduce_nearest(const cv::Mat& gray, cv::Mat& guide) {
+    guide.create(gray.rows / step, gray.cols / step, CV_8U);
     for (int y = 0; y < guide.rows; ++y) {
-        const auto* row = gray.ptr<std::uint8_t>(4 * y + phase);
+        const auto* row = gray.ptr<std::uint8_t>(step * y + phase);
         auto* samples = guide.ptr<std::uint8_t>(y);
         int x = 0;
-        for (; x + 16 <= guide.cols; x += 16)
-            cv::v_store(samples + x, load_nearest4<phase>(row + 4 * x));
+        for (; x + 16 <= guide.cols; x += 16) {
+            if constexpr (step == 3)
+                cv::v_store(samples + x, load_nearest3<phase>(row + step * x));
+            else
+                cv::v_store(samples + x, load_nearest4<phase>(row + step * x));
+        }
         for (; x < guide.cols; ++x)
-            samples[x] = row[4 * x + phase];
+            samples[x] = row[step * x + phase];
     }
+}
+
+template <int phase>
+inline void reduce_nearest4(const cv::Mat& gray, cv::Mat& guide) {
+    reduce_nearest<4, phase>(gray, guide);
+}
+#endif
+
+#if CV_SIMD128
+template <int step, int midpoint>
+inline bool try_reduce_nearest(const cv::Mat& gray, cv::Mat& guide, cv::InterpolationFlags mode) {
+    if (gray.cols % step != 0 || gray.rows % step != 0 || cv::getNumThreads() > 1)
+        return false;
+    if (mode == cv::INTER_NEAREST_EXACT) {
+        reduce_nearest<step, midpoint>(gray, guide);
+        return true;
+    }
+    if (mode == cv::INTER_NEAREST) {
+        reduce_nearest<step, 0>(gray, guide);
+        return true;
+    }
+    return false;
 }
 #endif
 
 inline void resize_nearest_guide(const cv::Mat& gray, cv::Mat& guide, int step,
                                  cv::InterpolationFlags mode) {
 #if CV_SIMD128
-    if (step == 4 && gray.cols % 4 == 0 && gray.rows % 4 == 0 && cv::getNumThreads() <= 1) {
-        // Exact quarter sizes use a fixed phase in OpenCV. Floor sampling uses
-        // the first pixel and nearest-exact uses the pixel at the block midpoint.
-        if (mode == cv::INTER_NEAREST_EXACT) {
-            reduce_nearest4<2>(gray, guide);
-            return;
-        }
-        if (mode == cv::INTER_NEAREST) {
-            reduce_nearest4<0>(gray, guide);
-            return;
-        }
-    }
+    if (step == 3 && try_reduce_nearest<3, 1>(gray, guide, mode))
+        return;
+    if (step == 4 && try_reduce_nearest<4, 2>(gray, guide, mode))
+        return;
 #endif
     cv::resize(gray, guide, {(gray.cols + step - 1) / step, (gray.rows + step - 1) / step}, 0, 0,
                mode);

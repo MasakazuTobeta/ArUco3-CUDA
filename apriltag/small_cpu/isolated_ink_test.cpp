@@ -337,13 +337,13 @@ void test_ordered_guide_hull() {
 void check_nearest_guide() {
     cv::RNG rng(26371);
     cv::Mat actual, expected;
-    for (int width : {4, 15, 32, 60, 64, 68, 121, 124, 1920, 3840}) {
-        for (int height : {4, 13, 16, 28}) {
+    for (int width : {3, 4, 15, 32, 48, 51, 60, 64, 68, 121, 124, 960, 1920, 3840}) {
+        for (int height : {3, 4, 12, 13, 16, 27, 28}) {
             cv::Mat storage(height + 8, width + 17, CV_8UC1);
             rng.fill(storage, cv::RNG::UNIFORM, 0, 256);
             const cv::Mat input = storage(cv::Rect(3, 4, width, height));
             const cv::Mat snapshot = storage.clone();
-            for (int step : {2, 4, 5}) {
+            for (int step : {2, 3, 4, 5}) {
                 for (const auto mode : {cv::INTER_NEAREST, cv::INTER_NEAREST_EXACT}) {
                     cv::resize(input, expected,
                                {(width + step - 1) / step, (height + step - 1) / step}, 0, 0, mode);
