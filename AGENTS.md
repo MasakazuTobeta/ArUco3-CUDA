@@ -112,7 +112,9 @@ When a failure that could recur or an environment-specific caveat comes to light
 
 ### AprilTag benchmark builds on Jetson AGX Thor
 
-- GCC 13.3 with `-mcpu=native` can reject the `std::vector` allocator in `summarize_sve` in `apriltag/small_cpu/automatic_search.cpp`. The helper's explicit `arch=armv8.2-a+sve` target differs from the native translation-unit target, and GCC reports an `always_inline` target-option mismatch. Configure the standalone benchmark with `-DCMAKE_CXX_FLAGS=-march=armv8.2-a` on this toolchain, keep the failure log, and report the actual build target with the results.
+- GCC 13.3 can reject a `std::vector` allocation inside an explicit `arch=armv8.2-a+sve` helper when the translation unit uses `-mcpu=native`. Allocate the samples in the caller's target context and pass their storage to the SVE helper. Thor GCC 13.3 native builds passed all eight standalone tests with this structure.
+- Older revisions require `-DCMAKE_CXX_FLAGS=-march=armv8.2-a`. Keep the failure log and report the actual build target. The native-build correction alone did not establish a throughput improvement.
+
 
 ### Native-resolution OpenCV AprilTag timing on the 4K checkerboard
 

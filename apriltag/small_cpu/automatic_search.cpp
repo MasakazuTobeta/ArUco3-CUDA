@@ -185,11 +185,11 @@ LumaSummary summarize_lanes(HistogramLanes& lanes, int rough, int flat) {
 #if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
 __attribute__((target("arch=armv8.2-a+sve"))) LumaSummary summarize_sve(const cv::Mat& gray,
                                                                         DenseHint* hint,
-                                                                        int minimum_contrast) {
+                                                                        int minimum_contrast,
+                                                                        uchar* samples) {
     constexpr int kOffset = 4, kProbeDistance = 3, kRoughDifference = 16, kFlatDifference = 2;
     HistogramLanes histogram{};
     const int w = (gray.cols - 8) / kColumnStep + 1;
-    std::vector<uchar> samples(w);
     const auto ix = svindex_u32(0, kColumnStep);
     auto rough = svdup_u32(0), flat = svdup_u32(0);
     for (int y = kOffset; y + kProbeDistance < gray.rows; y += kRowStep) {
@@ -204,7 +204,7 @@ __attribute__((target("arch=armv8.2-a+sve"))) LumaSummary summarize_sve(const cv
             auto diff = svmax_u32_x(pg, svabd_u32_x(pg, z, u), svabd_u32_x(pg, z, v));
             rough = svadd_n_u32_m(svcmpge_n_u32(pg, diff, kRoughDifference), rough, 1);
             flat = svadd_n_u32_m(svcmple_n_u32(pg, diff, kFlatDifference), flat, 1);
-            svst1b_u32(pg, samples.data() + i, z);
+            svst1b_u32(pg, samples + i, z);
         }
         int i = 0;
         for (; i + 3 < w; i += 4) {
@@ -232,8 +232,12 @@ LumaSummary summarize(const cv::Mat& gray, DenseHint* hint = nullptr, int minimu
 
 #if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
     static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
-    if (gray.cols >= 1200 && gray.rows >= 600 && sve)
-        return summarize_sve(gray, hint, minimum_contrast);
+    if (gray.cols >= 1200 && gray.rows >= 600 && sve) {
+        // Keep allocation in the translation unit's target context. GCC 13 can
+        // reject native allocator inlining inside the explicit SVE target.
+        std::vector<uchar> samples((gray.cols - 8) / kColumnStep + 1);
+        return summarize_sve(gray, hint, minimum_contrast, samples.data());
+    }
 #endif
     for (int y = kOffset; y + kProbeDistance < gray.rows; y += kRowStep) {
         const auto* row = gray.ptr<std::uint8_t>(y);
