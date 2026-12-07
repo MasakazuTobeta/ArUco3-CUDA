@@ -36,6 +36,7 @@
 #include "cpu_grid_refine.hpp"
 #include "cpu_grouping.hpp"
 #include "cpu_local_component_mask.hpp"
+#include "cpu_prepared_threshold.hpp"
 #include "cpu_sparse_pyramid.hpp"
 #include "cpu_threshold.hpp"
 
@@ -315,6 +316,11 @@ class CpuDetector::Impl {
 public:
     Status initialize(const std::string& dictionary_name, const DetectorConfig& config,
                       std::string* out_message, const CpuOptions& options);
+    void invalidate_prepared_masks() noexcept { this->threshold_workspace_.invalidate(); }
+    Status detect_guarded(const cv::Mat& image, CpuResult* out, std::string* out_message,
+                          detail::DistantPrintRegions* native_regions,
+                          detail::RepeatedPrintProposals* repeated,
+                          detail::CpuRegionProposals* prior, float rim_fit_side_px);
     Status detect(const cv::Mat& image, CpuResult* out, std::string* out_message,
                   detail::DistantPrintRegions* native_regions,
                   detail::RepeatedPrintProposals* repeated, detail::CpuRegionProposals* prior,
@@ -356,7 +362,7 @@ private:
     cv::Mat segmentation_;
     cv::Mat padded_segmentation_;
     std::vector<cv::Mat> binary_;
-    std::vector<detail::ContourWorkspace> contour_workspaces_;
+    detail::PreparedContourWorkspaces contour_workspaces_;
     std::vector<int> windows_;
     std::array<cv::Point2f, 4> destination_{};
     DecodeWorkspace serial_workspace_;
@@ -367,7 +373,8 @@ private:
     cv::Mat component_centroids_;
     cv::Mat filtered_binary_;
     std::vector<std::uint8_t> component_values_;
-    detail::ThresholdWorkspace threshold_workspace_;
+    detail::PreparedThresholdWorkspace threshold_workspace_{
+            &this->contour_workspaces_, &this->options_, &this->config_, &this->binary_};
     detail::ComponentCandidates component_candidates_;
     apriltag_small_cpu::detail::ComponentCandidates local_components_;
     detail::CoarseComponentSearch coarse_components_;
@@ -908,6 +915,15 @@ bool CpuDetector::Impl::identify_one(const std::vector<cv::Point2f>& corners, co
     return this->dictionary_.identify(ratio(cv::Rect(border, border, size, size)), *id, *rotation,
                                       this->config_.error_correction_rate_,
                                       this->parameters_.validBitIdThreshold);
+}
+
+Status CpuDetector::Impl::detect_guarded(const cv::Mat& image, CpuResult* out,
+                                         std::string* out_message,
+                                         detail::DistantPrintRegions* native_regions,
+                                         detail::RepeatedPrintProposals* repeated,
+                                         detail::CpuRegionProposals* prior, float rim_fit_side_px) {
+    detail::PreparedMaskFrameGuard frame(this->threshold_workspace_);
+    return this->detect(image, out, out_message, native_regions, repeated, prior, rim_fit_side_px);
 }
 
 Status CpuDetector::Impl::detect(const cv::Mat& image, CpuResult* out, std::string* out_message,
@@ -1609,6 +1625,7 @@ Status CpuDetector::initialize(const std::string& name, const DetectorConfig& co
     if (!this->impl_) {
         this->impl_ = std::make_unique<Impl>();
     }
+    this->impl_->invalidate_prepared_masks();
     return this->impl_->initialize(name, config, out_message, options);
 }
 Status CpuDetector::detect(const cv::Mat& image, CpuResult* out, std::string* out_message) {
@@ -1624,7 +1641,7 @@ Status CpuDetector::detect_with_regions(const cv::Mat& image, CpuResult* out,
                 out == nullptr ? "result must not be null" : "initialize() has not been called");
         return out == nullptr ? Status::kInvalidArgument : Status::kNotInitialized;
     }
-    return this->impl_->detect(image, out, out_message, native_regions, repeated, prior,
-                               rim_fit_side_px);
+    return this->impl_->detect_guarded(image, out, out_message, native_regions, repeated, prior,
+                                       rim_fit_side_px);
 }
 }  // namespace aruco3cuda::cpu

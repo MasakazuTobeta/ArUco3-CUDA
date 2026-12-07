@@ -112,31 +112,79 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
         contours.push_back(trace);
 }
 
+namespace {
+void validate_contour_image(const cv::Mat& binary) {
+    CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
+              binary.cols <= 65536 && binary.rows <= 65536 &&
+              binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
+}
+std::size_t minimum_perimeter(const DetectorConfig& config, int longest) {
+    std::size_t minimum = static_cast<std::size_t>(config.min_marker_perimeter_rate_ * longest);
+    if (config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0)
+        minimum = static_cast<std::size_t>(4 * config.min_side_length_canonical_img_px_);
+    return minimum;
+}
+template <bool packed, bool skip_holes, int minimum_columns, class Consumer>
+void dispatch_scan(BasicContourScanner<true>& scanner, const cv::Mat& binary,
+                   const PreparedMaskToken* token, bool skip_isolated, Consumer& accept) {
+    if (token)
+        scanner.for_each_prepared<kPathMode, packed, skip_holes, minimum_columns>(
+                binary, *token, skip_isolated, accept);
+    else
+        scanner.for_each<kPathMode, packed, skip_holes, minimum_columns>(binary, skip_isolated,
+                                                                         accept);
+}
+template <class Consumer>
+void scan_paths(BasicContourScanner<true>& scanner, const cv::Mat& binary,
+                const PreparedMaskToken* token, std::size_t minimum, double fraction,
+                Consumer& accept) {
+    if (minimum > 4U && has_short_runs(binary, fraction))
+        dispatch_scan<true, true, 0>(scanner, binary, token, true, accept);
+    else
+        dispatch_scan<false, false, 640>(scanner, binary, token, minimum > 1U, accept);
+}
+class PreparedScanExit {
+public:
+    explicit PreparedScanExit(BasicContourScanner<true>& scanner) : scanner_(scanner) {}
+    ~PreparedScanExit() { this->scanner_.invalidate_prepared(); }
+
+private:
+    BasicContourScanner<true>& scanner_;
+};
+}  // namespace
+
 void ContourWorkspace::append(const cv::Mat& binary, const DetectorConfig& config,
                               std::vector<std::vector<cv::Point2f>>& candidates,
                               std::vector<std::vector<cv::Point>>& contours,
                               double packed_transition_fraction) {
-    CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
-              binary.cols <= 65536 && binary.rows <= 65536 &&
-              binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    this->scanner_.invalidate_prepared();
+    this->append_impl(binary, nullptr, config, candidates, contours, packed_transition_fraction);
+}
+void ContourWorkspace::append_prepared(const cv::Mat& binary, const PreparedMaskToken& token,
+                                       const DetectorConfig& config,
+                                       std::vector<std::vector<cv::Point2f>>& candidates,
+                                       std::vector<std::vector<cv::Point>>& contours,
+                                       double packed_transition_fraction) {
+    PreparedScanExit cleanup(this->scanner_);
+    this->scanner_.require_prepared(binary, token);
+    this->append_impl(binary, &token, config, candidates, contours, packed_transition_fraction);
+}
+void ContourWorkspace::append_impl(const cv::Mat& binary, const PreparedMaskToken* token,
+                                   const DetectorConfig& config,
+                                   std::vector<std::vector<cv::Point2f>>& candidates,
+                                   std::vector<std::vector<cv::Point>>& contours,
+                                   double packed_transition_fraction) {
+    validate_contour_image(binary);
     const int longest = std::max(binary.cols, binary.rows);
-    std::size_t minimum = static_cast<std::size_t>(config.min_marker_perimeter_rate_ * longest);
+    const std::size_t minimum = minimum_perimeter(config, longest);
     const std::size_t maximum =
             static_cast<std::size_t>(config.max_marker_perimeter_rate_ * longest);
-    if (config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0) {
-        minimum = static_cast<std::size_t>(4 * config.min_side_length_canonical_img_px_);
-    }
     const std::size_t start_candidates = candidates.size();
     const std::size_t start_contours = contours.size();
     const auto accept = [&](std::vector<cv::Point>& trace) {
         this->append_quad(trace, config, longest, minimum, maximum, candidates, contours);
     };
-    if (minimum > 4U && has_short_runs(binary, packed_transition_fraction))
-        this->scanner_.for_each<kPathMode, true, true, 0>(binary, true, accept);
-    else
-        this->scanner_.for_each<kPathMode>(binary, minimum > 1U, accept);
-    // The original finder returns reverse discovery order. Filter first and
-    // reverse only this call's appended range to preserve both ordering and ownership.
+    scan_paths(this->scanner_, binary, token, minimum, packed_transition_fraction, accept);
     std::reverse(candidates.begin() + static_cast<std::ptrdiff_t>(start_candidates),
                  candidates.end());
     std::reverse(contours.begin() + static_cast<std::ptrdiff_t>(start_contours), contours.end());
