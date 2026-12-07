@@ -121,57 +121,70 @@ void validate_native_grid_retry_config(const Config& config) {
         throw std::invalid_argument("Invalid native grid retry radius");
 }
 
+void validate_native_luma_config(const Config& config) {
+    if (config.dark_threshold_ < 0 || config.bright_threshold_ < config.dark_threshold_ ||
+        config.bright_threshold_ > 255 || config.bright_sample_floor_ < config.bright_threshold_ ||
+        config.bright_sample_floor_ > 255 || config.bright_sample_percentage_ < 0 ||
+        config.bright_sample_percentage_ > 100)
+        throw std::invalid_argument("Invalid small AprilTag detector parameters");
+}
+
+void validate_native_decode_config(const Config& config) {
+    if (config.minimum_ring_matches_ < 1 || config.minimum_ring_matches_ > kRingSamples ||
+        !(config.minimum_contrast_ > 0 && config.minimum_contrast_ <= 255) ||
+        !(config.polygon_tolerance_ratio_ > 0 && config.polygon_tolerance_ratio_ <= 0.5F) ||
+        config.maximum_corrected_bits_ < 0 || config.maximum_corrected_bits_ > 3)
+        throw std::invalid_argument("Invalid small AprilTag detector parameters");
+}
+
+void validate_native_recovery_config(const RecoveryConfig& config) {
+    if (config.maximum_tracks_ == 0 || config.maximum_tracks_ > 256 ||
+        config.maximum_translation_px_ < 0 || config.maximum_translation_px_ > 32 ||
+        config.minimum_ring_matches_ < 16 || config.minimum_ring_matches_ > kRingSamples ||
+        !(config.minimum_contrast_ > 0 && config.minimum_contrast_ <= 255))
+        throw std::invalid_argument("Invalid AprilTag video recovery parameters");
+}
+
+void validate_alternate_contours(const Config& config) {
+    const auto& components = *config.components_;
+    validate_component_config(components);
+    const auto threshold = components.alternate_contour_threshold_;
+    if (threshold &&
+        (*threshold < 0 || *threshold > 255 || !config.recovery_ ||
+         components.sample_stride_px_ != 2 || components.sampled_contours_ || components.exposure_))
+        throw std::invalid_argument(
+                "Alternate contours require explicit fixed-threshold stride-2 components "
+                "and video recovery, with an alternate threshold from 0 to 255");
+}
+
+void validate_native_automatic_config(const AutomaticConfig& config) {
+    if (config.components_.alternate_contour_threshold_)
+        throw std::invalid_argument("Alternate contours require explicit components");
+    detail::validate_automatic_config(config);
+    validate_coarse_config(config.coarse_);
+    validate_component_config(config.components_);
+}
+
 void validate_config(const Config& config) {
     validate_native_grid_retry_config(config);
     validate_edge_retry_config(config);
     validate_adaptive_config(config);
-    if (config.dark_threshold_ < 0 || config.bright_threshold_ < config.dark_threshold_ ||
-        config.bright_threshold_ > 255 || config.bright_sample_floor_ < config.bright_threshold_ ||
-        config.bright_sample_floor_ > 255 || config.bright_sample_percentage_ < 0 ||
-        config.bright_sample_percentage_ > 100 || config.minimum_ring_matches_ < 1 ||
-        config.minimum_ring_matches_ > kRingSamples ||
-        !(config.minimum_contrast_ > 0 && config.minimum_contrast_ <= 255) ||
-        !(config.polygon_tolerance_ratio_ > 0 && config.polygon_tolerance_ratio_ <= 0.5F) ||
-        config.maximum_corrected_bits_ < 0 || config.maximum_corrected_bits_ > 3) {
-        throw std::invalid_argument("Invalid small AprilTag detector parameters");
-    }
-    if (config.border_) {
+    validate_native_luma_config(config);
+    validate_native_decode_config(config);
+    if (config.border_)
         detail::validate_border_config(*config.border_);
-    }
-    if (config.recovery_) {
-        const auto& recovery = *config.recovery_;
-        if (recovery.maximum_tracks_ == 0 || recovery.maximum_tracks_ > 256 ||
-            recovery.maximum_translation_px_ < 0 || recovery.maximum_translation_px_ > 32 ||
-            recovery.minimum_ring_matches_ < 16 || recovery.minimum_ring_matches_ > kRingSamples ||
-            !(recovery.minimum_contrast_ > 0 && recovery.minimum_contrast_ <= 255)) {
-            throw std::invalid_argument("Invalid AprilTag video recovery parameters");
-        }
-    }
+    if (config.recovery_)
+        validate_native_recovery_config(*config.recovery_);
     const int search_count = config.coarse_.has_value() + config.components_.has_value() +
                              config.automatic_.has_value();
     if (search_count > 1)
         throw std::invalid_argument("AprilTag candidate searches are mutually exclusive");
     if (config.coarse_)
         validate_coarse_config(*config.coarse_);
-    if (config.components_) {
-        const auto& components = *config.components_;
-        validate_component_config(components);
-        const auto threshold = components.alternate_contour_threshold_;
-        if (threshold && (*threshold < 0 || *threshold > 255 || !config.recovery_ ||
-                          components.sample_stride_px_ != 2 || components.sampled_contours_ ||
-                          components.exposure_)) {
-            throw std::invalid_argument(
-                    "Alternate contours require explicit fixed-threshold stride-2 components "
-                    "and video recovery, with an alternate threshold from 0 to 255");
-        }
-    }
-    if (config.automatic_) {
-        if (config.automatic_->components_.alternate_contour_threshold_)
-            throw std::invalid_argument("Alternate contours require explicit components");
-        detail::validate_automatic_config(*config.automatic_);
-        validate_coarse_config(config.automatic_->coarse_);
-        validate_component_config(config.automatic_->components_);
-    }
+    if (config.components_)
+        validate_alternate_contours(config);
+    if (config.automatic_)
+        validate_native_automatic_config(*config.automatic_);
 }
 
 std::optional<int> select_threshold(const cv::Mat& gray, const Config& config, bool local) {
