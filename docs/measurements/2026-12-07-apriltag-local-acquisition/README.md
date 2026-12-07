@@ -100,6 +100,48 @@ review reproduced the frozen pilot's outputs and confirmed the gains against
 `native-joint-4181591-tests-arm`. The latter retains the target test log and
 successful container/staging cleanup receipts.
 
+### Seven-host single-image verification
+
+The frozen `4181591` retry was compared with `192caac` and NAPA on all
+seven hosts. Each host processed the same 672 images in six counterbalanced
+traversals. Each arm used its own frozen source and configuration headers.
+
+| CPU host | Ink A project / NAPA FPS | Ink B project / NAPA FPS | Geometry A/B speed ratio | Foil speed ratio |
+|---|---:|---:|---:|---:|
+| DGX Spark | 4,560 / 4,241 | 4,418 / 4,256 | 1.083 / 1.185 | 0.799 |
+| Core i9 | 3,803 / 3,416 | 3,670 / 3,375 | 1.124 / 1.241 | 0.960 |
+| Core Ultra | 4,078 / 3,790 | 3,947 / 3,775 | 1.111 / 1.203 | 0.962 |
+| Xeon | 3,609 / 2,784 | 3,492 / 2,774 | 1.345 / 1.480 | 1.079 |
+| Jetson AGX Thor | 2,287 / 2,214 | 2,206 / 2,208 | 0.708 / 0.774 | 0.419 |
+| Jetson AGX Orin | 1,457 / 1,418 | 1,417 / 1,407 | 1.056 / 1.163 | 0.725 |
+| Jetson Orin NX | 1,344 / 1,311 | 1,300 / 1,310 | 0.962 / 1.044 | 0.596 |
+
+The project led in 24 of 35 host/roster medians. Every host gained the same
+two ink-B sites with no lost matches. Full results, compiler flags and cleanup
+receipts are retained in `native-retry-hosts-4181591`.
+
+### Failed-grid precision recovery
+
+After ordinary grid fitting fails on a corrected word, eight one-corner seeds
+can recover a fit with stronger current-image transition support. Each seed
+must verify the same canonical ID within the configured correction budget.
+Zero `native_grid_retry_radius_cells_` disables this recovery.
+
+Independent Spark QA over 11 disclosed cohorts, 1,686 frames per traversal,
+six paired processes changed exactly one output row. Ink B frame 182, ID 226,
+improved from 18.7798 to 0.0614 px corner RMSE, with the actual correction count
+changing from one to two. Detection counts and all other output rows were
+unchanged. Eight standalone tests pass. Unit fixtures cover configuration and
+correction limits, while this recovery branch is exercised by the disclosed
+outlier evaluation. Independent recovery fixtures and target verification
+remain open.
+
+The augmentation tool now validates and refreshes optional decoded Gray8 hashes.
+Historical derived manifests retained their source Gray8 hash. The QA audit
+verified their encoded-file hashes and recorded actual decoded hashes without
+modifying those inputs. Regenerating 96 development images with the repaired
+tool preserved every image byte and corrected the metadata.
+
 ## Goals
 
 Exceed NAPA throughput across the target hosts and match or exceed the accuracy

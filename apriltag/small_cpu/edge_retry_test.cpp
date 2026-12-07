@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <array>
 #include <cmath>
+#include <limits>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
@@ -108,6 +109,53 @@ void check_valid_config() {
                 throw std::runtime_error("Uniform image accepted");
         }
 }
+void check_grid_retry_invalid_config() {
+    const std::array<float, 4> invalid{{-1.F, 2.1F, std::numeric_limits<float>::quiet_NaN(),
+                                        std::numeric_limits<float>::infinity()}};
+    for (float radius : invalid) {
+        Config config;
+        config.native_grid_retry_radius_cells_ = radius;
+        bool rejected = false;
+        try {
+            Detector detector(config);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("Invalid grid retry radius accepted");
+    }
+}
+
+void check_grid_retry_valid_config() {
+    for (float radius : {0.F, 2.F}) {
+        Config config;
+        config.native_grid_retry_radius_cells_ = radius;
+        Detector detector(config);
+        if (!detector.detect(cv::Mat(31, 37, CV_8U, cv::Scalar(200))).empty())
+            throw std::runtime_error("Grid retry accepted a uniform image");
+        const auto tags = detector.detect(fixture(42, 3));
+        if (!has(tags, 42) || tags.front().corrected_bits_ != 2)
+            throw std::runtime_error("Grid retry boundary changed a readable damaged print");
+        check_orientation(tags.front(), 3);
+    }
+}
+
+void check_grid_retry_correction_budget() {
+    for (int budget : {0, 1}) {
+        Config config;
+        config.maximum_corrected_bits_ = budget;
+        config.native_grid_retry_radius_cells_ = 2.F;
+        if (!Detector(config).detect(fixture(73, 2)).empty())
+            throw std::runtime_error("Retry exceeded the configured correction budget");
+    }
+    Config config;
+    config.maximum_corrected_bits_ = 2;
+    const auto tags = Detector(config).detect(fixture(73, 2));
+    if (!has(tags, 73) || tags.front().corrected_bits_ != config.maximum_corrected_bits_)
+        throw std::runtime_error("Retry failed at the configured correction budget");
+    check_orientation(tags.front(), 2);
+}
+
 }  // namespace
 
 int main() {
@@ -115,4 +163,7 @@ int main() {
     check_rescue();
     check_invalid_config();
     check_valid_config();
+    check_grid_retry_invalid_config();
+    check_grid_retry_valid_config();
+    check_grid_retry_correction_budget();
 }

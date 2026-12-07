@@ -175,6 +175,9 @@ struct Config {
     int native_edge_retry_radius_samples_ = 2;
     /// Retry when the shortest edge spans at most this many samples per cell, 0 to 8.
     int native_edge_retry_maximum_cell_samples_ = 2;
+    /// Corner-seed displacement in cells after an ordinary grid fit fails, from 0 to 2.
+    /// Zero disables retry. Each corrected tag tests at most eight current-image seeds.
+    float native_grid_retry_radius_cells_ = 1.F;
 };
 
 /// Synchronous host result, with clockwise corners in OpenCV's canonical order.

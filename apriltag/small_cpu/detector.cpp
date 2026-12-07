@@ -115,7 +115,14 @@ void validate_edge_retry_config(const Config& config) {
         throw std::invalid_argument("Invalid native edge retry radius");
 }
 
+void validate_native_grid_retry_config(const Config& config) {
+    if (!(config.native_grid_retry_radius_cells_ >= 0 &&
+          config.native_grid_retry_radius_cells_ <= 2))
+        throw std::invalid_argument("Invalid native grid retry radius");
+}
+
 void validate_config(const Config& config) {
+    validate_native_grid_retry_config(config);
     validate_edge_retry_config(config);
     validate_adaptive_config(config);
     if (config.dark_threshold_ < 0 || config.bright_threshold_ < config.dark_threshold_ ||
@@ -398,10 +405,54 @@ public:
                                        config.minimum_quad_side_samples_, false, contours);
     }
 
+    bool fit_native_grid_seed(const cv::Mat& gray, const Detection& incumbent,
+                              Detection& candidate) const {
+        candidate.corrected_bits_ = this->config_.maximum_corrected_bits_;
+        if (!detail::align_decoded_grid(gray, candidate))
+            return false;
+        const auto errors = detail::verify_payload(
+                gray, candidate.corners_px_, candidate.id_, this->minimum_ring_matches_,
+                this->minimum_contrast_, this->config_.maximum_corrected_bits_);
+        if (!errors || !detail::prefers_grid_transition_fit(gray, candidate, incumbent))
+            return false;
+        candidate.corrected_bits_ = *errors;
+        return true;
+    }
+
+    // A misplaced contour corner can hide a real damaged cell while still reading a
+    // corrected word. Retry only after ordinary grid fitting failed; each seed must
+    // reread the same oriented ID and improve current-image transition support.
+    void retry_native_grid(const cv::Mat& gray, Detection& tag) const {
+        if (this->config_.native_grid_retry_radius_cells_ == 0 || tag.corrected_bits_ == 0)
+            return;
+        const Detection initial = tag;
+        const auto& corners = initial.corners_px_;
+        const auto centroid = .25F * (corners[0] + corners[1] + corners[2] + corners[3]);
+        const float cell =
+                std::min(length(corners[1] - corners[0]), length(corners[2] - corners[1])) /
+                kBorderSide;
+        for (int corner = 0; corner < 4; ++corner) {
+            const auto direction = centroid - corners[corner];
+            const float distance = length(direction);
+            if (distance == 0)
+                continue;
+            for (const float sign : {-1.F, 1.F}) {
+                Detection candidate = initial;
+                candidate.corners_px_[corner] += sign *
+                                                 this->config_.native_grid_retry_radius_cells_ *
+                                                 cell / distance * direction;
+                if (this->fit_native_grid_seed(gray, tag, candidate))
+                    tag = candidate;
+            }
+        }
+    }
+
     void refine_native_grid(const cv::Mat& gray, Detection& tag) const {
         Quad fitted;
-        if (!detail::propose_visible_grid(gray, tag, fitted))
+        if (!detail::propose_visible_grid(gray, tag, fitted)) {
+            this->retry_native_grid(gray, tag);
             return;
+        }
         const auto errors =
                 detail::verify_payload(gray, fitted, tag.id_, this->minimum_ring_matches_,
                                        this->minimum_contrast_, tag.corrected_bits_);

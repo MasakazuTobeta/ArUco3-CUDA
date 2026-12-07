@@ -41,6 +41,12 @@ this retry. Source pixels determine the final edges and payload. Set
 `refine_native_grid_` to false to skip the final verified grid fit. Explicit
 search, border and recovery modes retain their own policies.
 
+If ordinary grid fitting fails on a corrected word, the detector can try
+eight nearby corner seeds and retain a fit with stronger source transition
+support. The fitted word must still satisfy the configured correction limit.
+`native_grid_retry_radius_cells_` sets the one-cell seed displacement.
+Set it to zero to disable this recovery.
+
 ### Single-image exposure bracket
 
 `ExposureBracketDetector` searches independent Gray8 images at three thresholds.
