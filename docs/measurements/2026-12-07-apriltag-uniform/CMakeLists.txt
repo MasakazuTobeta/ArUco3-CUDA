@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.24)
+project(apriltag_uniform_benchmark LANGUAGES CXX)
+if(NOT DEFINED ARUCO3_SOURCE_DIR)
+  get_filename_component(ARUCO3_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+endif()
+find_package(OpenCV 4.14.0 EXACT CONFIG REQUIRED COMPONENTS core imgproc imgcodecs)
+add_subdirectory("${ARUCO3_SOURCE_DIR}/apriltag/small_cpu" detector EXCLUDE_FROM_ALL)
+add_executable(apriltag_uniform_bench bench.cpp)
+target_compile_features(apriltag_uniform_bench PRIVATE cxx_std_17)
+target_link_libraries(apriltag_uniform_bench PRIVATE aruco3cuda::apriltag_small_cpu opencv_imgcodecs)

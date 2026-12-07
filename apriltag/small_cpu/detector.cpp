@@ -490,8 +490,12 @@ public:
         const bool local = standalone && this->config_.native_local_window_samples_ != 0;
         const auto threshold = select_threshold(gray, this->config_, local);
         std::vector<Detection> result;
-        if (threshold)
-            result = this->detect_native(gray, *threshold);
+        if (threshold) {
+            const cv::Rect roi = this->native_region(gray);
+            if (roi.empty())
+                return {};
+            result = this->detect_native_in_region(gray, *threshold, roi);
+        }
         if (!standalone)
             return result;
         if (local && result.empty())
@@ -503,9 +507,18 @@ public:
         return result;
     }
 
+    cv::Rect native_region(const cv::Mat& gray) const {
+        return this->config_.trim_uniform_surround_ ? flat_surround_crop(gray)
+                                                    : cv::Rect(0, 0, gray.cols, gray.rows);
+    }
+
     std::vector<Detection> detect_native(const cv::Mat& gray, int luminance) {
+        return this->detect_native_in_region(gray, luminance, this->native_region(gray));
+    }
+
+    std::vector<Detection> detect_native_in_region(const cv::Mat& gray, int luminance,
+                                                   cv::Rect roi) {
         const cv::Rect full(0, 0, gray.cols, gray.rows);
-        const cv::Rect roi = this->config_.trim_uniform_surround_ ? flat_surround_crop(gray) : full;
         if (roi.empty()) {
             return {};
         }

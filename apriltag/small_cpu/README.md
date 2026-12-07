@@ -22,8 +22,7 @@ Consumers can use `add_subdirectory` and link
 [Detector API](include/aruco3cuda/apriltag/small_cpu/detector.hpp) ·
 [Video API](include/aruco3cuda/apriltag/small_cpu/video_detector.hpp)
 
-Single-threaded native thresholding on little-endian AArch64 uses packed contours
-for every nonempty image or region of interest.
+Single-threaded native thresholding on little-endian AArch64 uses packed contours.
 
 The single-image detector samples brightness before searching. When dark pixels
 and midtones each exceed 10% of the samples, it goes directly to local contours.
@@ -31,6 +30,8 @@ Dark pixels are at or below `dark_threshold_`. Midtones lie between that
 threshold and `bright_sample_floor_`. In other scenes the detector tries native
 thresholding first and retries locally on an empty result. Set `native_maximum_mixed_percent_` to 100 to keep native
 search first, or `native_local_window_samples_` to zero to disable local search.
+With `trim_uniform_surround_` enabled, a proved uniform image skips the local
+retry because its midpoint mask contains no foreground.
 
 Local contours use a 3 × 3 midpoint threshold on a stride-2 grid with a five-level
 offset. Failed proposals with at most two samples per cell can retry a

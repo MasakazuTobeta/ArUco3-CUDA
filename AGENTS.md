@@ -120,6 +120,10 @@ When a failure that could recur or an environment-specific caveat comes to light
 
 - The `mixed-4k` sequence includes a marker-free checkerboard that can take tens of seconds per call in one-core OpenCV `CORNER_REFINE_APRILTAG` detection at decimation 1. A slow process that is still making progress is not a hang. Retain the timed frame and label any reduction in independent process count. Report aggregate FPS and per-call percentiles separately so the checkerboard's time is not hidden by the median.
 
+### Allocation history in fresh-detector benchmarks
+
+- Creating a fresh detector per image does not reset process allocation history. The uniform shortcut changes later nonuniform-control latency with identical input bytes and detections. Retain chronological, control-first and isolated measurements rather than explaining away a regression from a favorable order. A fixed child allocator diagnostic supports history sensitivity, but does not prove the precise cause or justify changing production allocator settings. See the [uniform-frame measurement](docs/measurements/2026-12-07-apriltag-uniform/README.md).
+
 ### Replaying frozen NAPA inputs on another host
 
 - Some historical manifests contain absolute paths or images symlinked into another worktree. Keep the manifest unchanged, make its resolved targets readable inside the benchmark container, and verify the ordered image digests there.
