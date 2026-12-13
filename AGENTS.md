@@ -32,6 +32,7 @@ When rules conflict, apply them in this order.
 
 - Specification, design, and evaluation documents must have at least `Purpose`, `Scope`, `Current state`, `Goals`, and `Open questions`.
 - When behavior, configuration, the public API, or evaluation conditions change, update the related documents in the same change.
+- Keep maintained documentation focused on current information. Replace superseded descriptions and benchmark results when updating a document. Use Git history to retrieve earlier versions and release tags for benchmark milestones that need a stable reference.
 - Place a sidecar `*.md` next to a module whose design decisions are not conveyed by Doxygen alone. See Documentation in `CONTRIBUTING.md` for where each area's records belong.
 - Prefer Mermaid for overview diagrams, since diffs are easier to review.
 
