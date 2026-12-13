@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_video_detector.hpp"
+#include "square_tag_geometry.hpp"
 
 #include "cpu_boundary_search.hpp"
+#include "cpu_gray8_input.hpp"
 #include "cpu_region_proposals.hpp"
 #include "cpu_video_sampling.hpp"
 #include "small_tag_refinement.hpp"
@@ -24,23 +26,6 @@ Status failure(Status status, const char* message, std::string* out_message) {
     if (out_message != nullptr)
         *out_message = message;
     return status;
-}
-
-bool valid_image(const cv::Mat& image) {
-    if (image.empty() || image.type() != CV_8UC1 || image.dims != 2 || image.cols > 65536 ||
-        image.rows > 65536 ||
-        image.total() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        return false;
-    const auto start = reinterpret_cast<std::uintptr_t>(image.data);
-    const auto end = reinterpret_cast<std::uintptr_t>(image.dataend);
-    const auto width = static_cast<std::size_t>(image.cols);
-    const auto last_row = static_cast<std::size_t>(image.rows - 1);
-    return image.step[1] == 1U && image.step[0] >= width && end >= start && end - start >= width &&
-           (last_row == 0U || image.step[0] <= (end - start - width) / last_row);
-}
-
-cv::Rect expand(const cv::Rect& rectangle, int padding, const cv::Rect& frame) {
-    return (rectangle + cv::Size(2 * padding, 2 * padding) - cv::Point(padding, padding)) & frame;
 }
 
 struct SearchRegion {
@@ -311,8 +296,8 @@ bool changed_regions(const cv::Mat& current, const cv::Mat& previous, const cv::
                                  cell_begin(y_end, frame.height, current.rows));
             const cv::Rect tile(first, last);
             motion = true;
-            return add_region(regions, expand(tile, options.padding_px_, frame), options,
-                              area_limit, weak ? tile : cv::Rect{});
+            return add_region(regions, square_tag::padded_region(tile, options.padding_px_, frame),
+                              options, area_limit, weak ? tile : cv::Rect{});
         };
         // A marker cell can fill a tile. If its boundary falls between tiles, only
         // the wider neighborhood contains both a directional change and quiet pixels.
@@ -570,10 +555,9 @@ Status CpuVideoDetector::detect_region(const cv::Mat& crop, CpuResult* out,
         status = this->small_.detect(this->enlarged_, out);
     }
     if (status == Status::kOk) {
-        const cv::Point2f half_pixel(.5F, .5F);
         for (auto& quad : out->corners_)
             for (auto& point : quad)
-                point = (point + half_pixel) / static_cast<float>(scale) - half_pixel;
+                point = square_tag::source_pixel(point, scale);
     }
     return status;
 }
@@ -592,7 +576,7 @@ void CpuVideoDetector::recheck_prior_regions(const cv::Mat& image, CpuResult* fu
         const auto& prior = this->previous_corners_[i];
         if (contains_track(*full, this->previous_ids_[i], prior))
             continue;
-        const auto bounds = expand(cv::boundingRect(prior), padding, frame);
+        const auto bounds = square_tag::padded_region(cv::boundingRect(prior), padding, frame);
         if (!add_region(&regions, bounds, this->options_, area_limit))
             return;
     }
@@ -711,7 +695,8 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
                                 std::string* out_message) {
     if (!this->initialized_)
         return failure(Status::kNotInitialized, "video detector is not initialized", out_message);
-    if (out == nullptr || !valid_image(image)) {
+    if (out == nullptr || !detail::has_gray8_rows(image) ||
+        !detail::has_complete_gray8_storage(image)) {
         this->reset();
         return out == nullptr
                        ? failure(Status::kInvalidArgument, "result must not be null", out_message)
@@ -751,7 +736,8 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
                 const int padding = this->options_.padding_px_ - (adjusted ? 1 : 0);
                 if (!add_region(
                             &regions,
-                            expand(cv::boundingRect(this->previous_corners_[i]), padding, frame),
+                            square_tag::padded_region(cv::boundingRect(this->previous_corners_[i]),
+                                                      padding, frame),
                             this->options_, area_limit)) {
                     full = true;
                     break;
@@ -786,8 +772,9 @@ Status CpuVideoDetector::detect(const cv::Mat& image, CpuVideoResult* out,
                     // coverage and contrast at the unpadded weak tile locations.
                     const bool covered = std::any_of(
                             local.corners_.begin(), local.corners_.end(), [&](const auto& corners) {
-                                const auto bounds = expand(cv::boundingRect(corners) + region.tl(),
-                                                           this->options_.tile_side_px_, frame);
+                                const auto bounds = square_tag::padded_region(
+                                        cv::boundingRect(corners) + region.tl(),
+                                        this->options_.tile_side_px_, frame);
                                 return (bounds & proposal.weak_tiles_) == proposal.weak_tiles_;
                             });
                     if (!covered) {

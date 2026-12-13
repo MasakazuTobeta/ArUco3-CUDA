@@ -4,6 +4,7 @@
 #include "geometry.hpp"
 #include "guide_average.hpp"
 #include "noisy_ink.hpp"
+#include "square_tag_contour.hpp"
 #include "tag_codebook.hpp"
 
 #include <array>
@@ -221,13 +222,9 @@ inline std::optional<family::Detection> read_contour(const cv::Mat& crop, const 
     if (box.width < minimum_side || box.height < minimum_side)
         return {};
     std::vector<cv::Point> hull, polygon;
-    cv::convexHull(contour, hull);
-    cv::approxPolyDP(hull, polygon, .035 * cv::arcLength(hull, true), true);
-    if (polygon.size() != 4 ||
-        std::abs(cv::contourArea(polygon)) < .625 * minimum_side * minimum_side)
+    const double minimum_area = .625 * minimum_side * minimum_side;
+    if (!square_tag::fit_hull_quad(contour, .035, minimum_area, hull, polygon))
         return {};
-    if (cv::contourArea(polygon, true) < 0)
-        std::reverse(polygon.begin(), polygon.end());
     family::detail::Quad seed;
     std::copy(polygon.begin(), polygon.end(), seed.begin());
     const auto center = .25F * (seed[0] + seed[1] + seed[2] + seed[3]);
@@ -241,11 +238,9 @@ inline std::optional<family::Detection> read_contour(const cv::Mat& crop, const 
                 family::detail::decode(filtered, corners, 26, noise.minimum_contrast_, 2);
         if (decoded.id < 0)
             continue;
-        std::rotate(corners.begin(), corners.begin() + (4 - decoded.rotation) % 4, corners.end());
+        square_tag::orient_decoded_corners(corners, decoded.rotation);
         family::Detection tag{decoded.id, corners, decoded.distance};
-        if (!family::detail::fit_noisy_grid(filtered, noise, tag) ||
-            !family::detail::verify_payload(filtered, tag.corners_px_, tag.id_, 26,
-                                            noise.minimum_contrast_, 1))
+        if (!family::detail::fit_noisy_grid(filtered, noise, tag))
             continue;
         // Check the fitted word again on a smaller footprint in the current native image.
         if (fine.empty())

@@ -15,7 +15,8 @@ bool verify_faint_source(const cv::Mat& gray, const std::array<cv::Point2f, 4>& 
                          Detection& tag, int contrast, int radius, int expected_id = -1,
                          int preliminary_samples = 0);
 
-// Refine a decoded tag from printed transitions in its current, locally averaged source crop.
+// Refine the current filtered crop and commit only a verified word (26 ring matches,
+// at most one corrected bit and no more corrections than the input detection).
 bool fit_noisy_grid(const cv::Mat& filtered, const ReadNoiseConfig& noise, Detection& tag);
 
 class NoisyInk {
@@ -52,10 +53,21 @@ public:
                              const cpu::CpuCurrentGuideWordOptions* current_word = nullptr);
 
 private:
+    const cv::Mat& prepare_guide(const cv::Mat& gray, double reduction, cv::Mat* area4);
+    void trace_guide(const cv::Mat& current, const VideoConfig& settings,
+                     const ReadNoiseConfig& noise, std::vector<std::vector<cv::Point>>& contours);
+    Proposals read_guide_contours(const cv::Mat& gray, const cv::Mat& current,
+                                  const std::vector<std::vector<cv::Point>>& contours,
+                                  const VideoConfig& settings, const ReadNoiseConfig& noise,
+                                  float guide_step, int source_samples,
+                                  const cpu::CpuCurrentGuideWordOptions* current_word,
+                                  std::vector<UnreadRim>* unread,
+                                  float maximum_native_edge_shift_px);
+
     aruco3cuda::cpu::detail::ContourScanner guide_contours_;
-    std::vector<std::uint64_t> packed_ink_, packed_median_;
     cv::Mat guide_, mask_, median_, local_mean_, filtered_;
     NoisyCropFilter crop_filter_;
+    std::vector<std::uint64_t> mask_words_, median_words_;
 };
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

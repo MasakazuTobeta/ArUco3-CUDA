@@ -33,9 +33,6 @@ struct LargeBoardConfig {
     int small_threshold_ = 112;
     int small_dark_threshold_ = 64;
     int small_bright_threshold_ = 176;
-    int secondary_hysteresis_ = 10;
-    int secondary_padding_px_ = 24;
-    int small_roi_padding_px_ = 12;
     std::array<float, 3> expansion_samples_{{2.6F, 0.0F, -1.0F}};
 };
 
@@ -62,18 +59,25 @@ private:
         float pitch = 0;
     };
 
-    void append_small(const cv::Mat& gray);
-    void search_tiles(const cv::Mat& gray, int bit, Detector& detector);
+    void estimate_seed_pitch(Seed& a);
+    bool occupied_regular_seed(Point mid, float seed_side) const;
+    std::array<float, 4> estimate_oblique_pitches(const Seed& seed) const;
+    std::optional<std::pair<Quad, Point>> oblique_location(const cv::Mat& gray, const Seed& seed,
+                                                           const std::array<float, 4>& pitches,
+                                                           int side) const;
+    bool occupied_oblique_seed(const Seed& seed, Point local_center) const;
+    std::optional<Detection> read_oblique_neighbor(const cv::Mat& gray, Quad quad) const;
+    void collect_seeds(const std::vector<Detection>& tags, bool oblique);
+    void recover_regular_neighbors(const cv::Mat& gray);
     void extract(const cv::Mat& gray);
     void search_mask(const cv::Mat& gray);
     void accept_contour(const cv::Mat& gray, const Quad& quad);
     void supplement(const cv::Mat& gray);
-    void try_neighbor(const cv::Mat& gray, const Quad& quad, Point center);
-    void append(Quad quad, const Decode& tag);
+    void try_neighbor(const cv::Mat& gray, Quad quad, Point center);
 
     LargeBoardConfig config_;
-    Detector small_, dark_, bright_;
-    cv::Mat sampled_, mask_, bands_;
+    Detector small_;
+    cv::Mat sampled_, mask_;
     std::vector<Detection> tags_;
     std::vector<std::vector<cv::Point>> contours_;
     std::vector<cv::Point> polygon_;

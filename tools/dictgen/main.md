@@ -14,6 +14,18 @@ Covers reading predefined Dictionaries, converting bit arrays to the packed repr
 - One run generates one Dictionary.
 - The generated files are placed in `src/dictionary/generated/` and committed to the repository.
 
+Each invocation writes or checks one artifact. The default `--format standalone`
+preserves the self-contained C++ source. For the repository's 36h11 artifacts,
+use the following commands with the corresponding `--output` or `--check` option:
+
+```sh
+aruco3cuda_dictgen --dictionary DICT_APRILTAG_36h11 --format table-wrapper --output dict_apriltag_36h11.cpp
+aruco3cuda_dictgen --dictionary DICT_APRILTAG_36h11 --format codewords --output dict_apriltag_36h11_codes.inc
+```
+
+The table wrapper includes the codeword artifact by its fixed filename. Only
+the 36h11 dictionary supports these two non-standalone formats.
+
 ## Design decisions
 
 ### The generated files are committed to the repository

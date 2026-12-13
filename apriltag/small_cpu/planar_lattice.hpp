@@ -16,6 +16,7 @@ struct Marker {
     XY center;
     cv::Vec3d location;
     XY local, index, predicted;
+    std::array<XY, 2> axes;
     double area_scale;
     bool included = true;
 };
@@ -37,7 +38,7 @@ inline bool fit_grid(std::vector<Marker>& markers, XY origin, XY span) {
         extent.x = std::max(extent.x, std::abs(m.index.x - mean.x));
         extent.y = std::max(extent.y, std::abs(m.index.y - mean.y));
     }
-    if (extent.x < 1 || extent.y < 1)
+    if (std::min(extent.x, extent.y) < 1)
         return false;
     cv::Mat design(int(2 * markers.size()), 8, CV_64F), target(design.rows, 1, CV_64F);
     int rows = 0;
@@ -67,94 +68,92 @@ inline bool fit_grid(std::vector<Marker>& markers, XY origin, XY span) {
     }
     return true;
 }
-}  // namespace planar_lattice
-
-// A regular array supplies an independent center estimate, including markers at
-// the edge. Derive the integer sites from current image geometry without IDs,
-// board dimensions, commanded pitch or history.
-inline bool refine_regular_tag_centers(std::vector<Detection>& tags, std::size_t minimum,
-                                       double max_shift) {
-    using namespace planar_lattice;
-    if (tags.size() < minimum || max_shift <= 0)
-        return false;
-    std::vector<Marker> markers(tags.size());
-    XY origin{}, low(tags[0].corners_px_[0]), high = low;
-    for (std::size_t i = 0; i < tags.size(); ++i) {
-        const auto& q = tags[i].corners_px_;
-        const auto d = q[2] - q[0], e = q[3] - q[1];
-        const float determinant = cross(d, e);
-        if (!(std::abs(determinant) > 1))
+// Keep each fit stage separate while sharing the current frame geometry.
+class Refinement {
+    using Shape = std::array<XY, 4>;
+    std::vector<Detection>& tags_;
+    std::size_t minimum_;
+    double max_shift_;
+    std::vector<Marker> markers_;
+    XY origin_{}, span_{};
+    cv::Vec3d area_plane_;
+    std::vector<std::size_t> indices_;
+    std::array<std::vector<double>, 4> axes_;
+    bool initialize() {
+        XY low(this->tags_[0].corners_px_[0]), high = low;
+        for (std::size_t i = 0; i < this->tags_.size(); ++i) {
+            const auto& q = this->tags_[i].corners_px_;
+            const auto d = q[2] - q[0], e = q[3] - q[1];
+            const float determinant = cross(d, e);
+            if (!(std::abs(determinant) > 1))
+                return false;
+            auto& m = this->markers_[i];
+            m.center = XY(q[0]) + XY(d) * (double(cross(q[1] - q[0], e)) / determinant);
+            m.area_scale = std::cbrt(std::abs(determinant));
+            this->origin_ += m.center;
+            low.x = std::min(low.x, m.center.x);
+            low.y = std::min(low.y, m.center.y);
+            high.x = std::max(high.x, m.center.x);
+            high.y = std::max(high.y, m.center.y);
+        }
+        this->span_ = high - low;
+        if (this->span_.x < 1 || this->span_.y < 1)
             return false;
-        auto& m = markers[i];
-        m.center = XY(q[0]) + XY(d) * (double(cross(q[1] - q[0], e)) / determinant);
-        m.area_scale = std::cbrt(std::abs(determinant));
-        origin += m.center;
-        low.x = std::min(low.x, m.center.x);
-        low.y = std::min(low.y, m.center.y);
-        high.x = std::max(high.x, m.center.x);
-        high.y = std::max(high.y, m.center.y);
+        this->origin_ *= 1. / this->markers_.size();
+        for (auto& m : this->markers_)
+            m.location = {1, (m.center.x - this->origin_.x) / this->span_.x,
+                          (m.center.y - this->origin_.y) / this->span_.y};
+        return true;
     }
-    const XY span = high - low;
-    if (span.x < 1 || span.y < 1)
-        return false;
-    origin *= 1. / markers.size();
-    for (auto& m : markers)
-        m.location = {1, (m.center.x - origin.x) / span.x, (m.center.y - origin.y) / span.y};
-    const auto supported = [&] {
-        const std::size_t count = std::count_if(markers.begin(), markers.end(),
+    bool supported() const {
+        const std::size_t count = std::count_if(this->markers_.begin(), this->markers_.end(),
                                                 [](const Marker& m) { return m.included; });
-        return count >= minimum && count * 4 >= markers.size() * 3;
-    };
+        return count >= this->minimum_ && count * 4 >= this->markers_.size() * 3;
+    }
     // On one plane the cube root of projected area is linear in image
     // coordinates (the homography's differential area is proportional to 1/w^3).
-    cv::Vec3d area_plane;
-    const auto fit_area = [&] {
+    bool fit_area() {
         cv::Matx33d normal = cv::Matx33d::zeros();
         cv::Vec3d right{};
-        for (const auto& m : markers)
+        for (const auto& m : this->markers_)
             if (m.included) {
                 normal += m.location * m.location.t();
                 right += m.area_scale * m.location;
             }
-        return cv::solve(normal, right, area_plane, cv::DECOMP_CHOLESKY);
-    };
-    for (double tolerance : {.06, .022}) {
-        if (!fit_area())
-            return false;
-        for (auto& m : markers)
-            m.included &=
-                    std::abs(m.location.dot(area_plane) - m.area_scale) <= tolerance * m.area_scale;
-        if (!supported())
-            return false;
+        return cv::solve(normal, right, this->area_plane_, cv::DECOMP_CHOLESKY);
     }
-    if (!fit_area())
-        return false;
-    const auto rectify = [&](XY p) {
-        const XY d = p - origin;
-        const double w =
-                area_plane[0] + d.x / span.x * area_plane[1] + d.y / span.y * area_plane[2];
+    bool filter_area() {
+        for (double tolerance : {.06, .022}) {
+            if (!this->fit_area())
+                return false;
+            for (auto& m : this->markers_)
+                m.included &= std::abs(m.location.dot(this->area_plane_) - m.area_scale) <=
+                              tolerance * m.area_scale;
+            if (!this->supported())
+                return false;
+        }
+        return this->fit_area();
+    }
+    XY rectify(XY p) const {
+        const XY d = p - this->origin_;
+        const double w = this->area_plane_[0] + d.x / this->span_.x * this->area_plane_[1] +
+                         d.y / this->span_.y * this->area_plane_[2];
         return d / std::max(1e-6, w);
-    };
-
-    std::vector<std::size_t> indices;
-    for (std::size_t i = 0; i < markers.size(); ++i)
-        if (markers[i].included)
-            indices.push_back(i);
-    using Shape = std::array<XY, 4>;
-    const auto shape_of = [&](std::size_t i) {
+    }
+    Shape shape_of(std::size_t i) const {
         Shape shape;
         for (int j = 0; j < 4; ++j)
-            shape[j] = rectify(tags[i].corners_px_[j]);
+            shape[j] = this->rectify(this->tags_[i].corners_px_[j]);
         const auto center = .25 * (shape[0] + shape[1] + shape[2] + shape[3]);
         for (auto& p : shape)
             p -= center;
         return shape;
-    };
-    const auto anchor = shape_of(indices[indices.size() / 2]);
-    std::array<std::vector<double>, 4> axes;
-    std::vector<Shape> shapes(markers.size());
-    for (auto i : indices) {
-        const auto shape = shape_of(i);
+    }
+    static std::array<XY, 2> shape_axes(const Shape& shape) {
+        return {.5 * (shape[1] - shape[0] + shape[2] - shape[3]),
+                .5 * (shape[2] - shape[1] + shape[3] - shape[0])};
+    }
+    static int best_rotation(const Shape& shape, const Shape& anchor) {
         double best = std::numeric_limits<double>::max();
         int rotation = 0;
         for (int r = 0; r < 4; ++r) {
@@ -168,42 +167,47 @@ inline bool refine_regular_tag_centers(std::vector<Detection>& tags, std::size_t
                 rotation = r;
             }
         }
-        auto& aligned = shapes[i];
-        for (int j = 0; j < 4; ++j)
-            aligned[j] = shape[(j + rotation) % 4];
-        const XY x = .5 * (aligned[1] - aligned[0] + aligned[2] - aligned[3]);
-        const XY y = .5 * (aligned[2] - aligned[1] + aligned[3] - aligned[0]);
-        axes[0].push_back(x.x);
-        axes[1].push_back(x.y);
-        axes[2].push_back(y.x);
-        axes[3].push_back(y.y);
+        return rotation;
     }
-    const XY xaxis{median(axes[0]), median(axes[1])}, yaxis{median(axes[2]), median(axes[3])};
-    const double det = xaxis.cross(yaxis);
-    if (!(std::abs(det) > 1e-5))
-        return false;
-    for (auto i : indices) {
-        auto& m = markers[i];
-        const auto p = rectify(m.center);
-        m.local = {p.cross(yaxis) / det, xaxis.cross(p) / det};
-        const auto& shape = shapes[i];
-        const auto x = .5 * (shape[1] - shape[0] + shape[2] - shape[3]),
-                   y = .5 * (shape[2] - shape[1] + shape[3] - shape[0]);
-        m.included = cv::norm(x - xaxis) < .09 * cv::norm(xaxis) &&
-                     cv::norm(y - yaxis) < .09 * cv::norm(yaxis);
+    void align_shapes() {
+        for (std::size_t i = 0; i < this->markers_.size(); ++i)
+            if (this->markers_[i].included)
+                this->indices_.push_back(i);
+        const auto anchor = this->shape_of(this->indices_[this->indices_.size() / 2]);
+        for (auto i : this->indices_) {
+            const auto shape = this->shape_of(i);
+            const int rotation = best_rotation(shape, anchor);
+            Shape aligned;
+            for (int j = 0; j < 4; ++j)
+                aligned[j] = shape[(j + rotation) % 4];
+            auto& axes = this->markers_[i].axes;
+            axes = shape_axes(aligned);
+            const auto& [x, y] = axes;
+            this->axes_[0].push_back(x.x);
+            this->axes_[1].push_back(x.y);
+            this->axes_[2].push_back(y.x);
+            this->axes_[3].push_back(y.y);
+        }
     }
-    if (!supported())
-        return false;
-    // Independent axis pitches allow rectangular layouts, missing cells and arbitrary code
-    // rotations.
-    std::vector<double> xsteps, ysteps;
-    for (std::size_t n = 0; n < indices.size();
-         n += std::max<std::size_t>(1, indices.size() / 20)) {
-        const auto& m = markers[indices[n]];
-        if (!m.included)
-            continue;
+    bool locate_markers() {
+        const XY xaxis{median(this->axes_[0]), median(this->axes_[1])},
+                yaxis{median(this->axes_[2]), median(this->axes_[3])};
+        const double det = xaxis.cross(yaxis);
+        if (!(std::abs(det) > 1e-5))
+            return false;
+        for (auto i : this->indices_) {
+            auto& m = this->markers_[i];
+            const auto p = this->rectify(m.center);
+            m.local = {p.cross(yaxis) / det, xaxis.cross(p) / det};
+            const auto& [x, y] = m.axes;
+            m.included = cv::norm(x - xaxis) < .09 * cv::norm(xaxis) &&
+                         cv::norm(y - yaxis) < .09 * cv::norm(yaxis);
+        }
+        return this->supported();
+    }
+    XY nearest_steps(const Marker& m) const {
         double dx = 5, dy = 5;
-        for (const auto& other : markers)
+        for (const auto& other : this->markers_)
             if (other.included) {
                 const XY d = other.local - m.local;
                 if (std::abs(d.y) < .2 && std::abs(d.x) > 1.03)
@@ -211,46 +215,96 @@ inline bool refine_regular_tag_centers(std::vector<Detection>& tags, std::size_t
                 if (std::abs(d.x) < .2 && std::abs(d.y) > 1.03)
                     dy = std::min(dy, std::abs(d.y));
             }
-        if (dx < 5)
-            xsteps.push_back(dx);
-        if (dy < 5)
-            ysteps.push_back(dy);
+        return {dx, dy};
     }
-    if (xsteps.size() < 3 || ysteps.size() < 3)
-        return false;
-    const XY pitch{median(xsteps), median(ysteps)};
-    XY cosines{}, sines{};
-    for (auto& m : markers)
-        if (m.included) {
-            m.local.x /= pitch.x;
-            m.local.y /= pitch.y;
-            cosines += XY(std::cos(2 * CV_PI * m.local.x), std::cos(2 * CV_PI * m.local.y));
-            sines += XY(std::sin(2 * CV_PI * m.local.x), std::sin(2 * CV_PI * m.local.y));
+    XY estimate_pitch() const {
+        std::vector<double> xsteps, ysteps;
+        // Independent axis pitches allow rectangular layouts, missing cells and arbitrary code
+        // rotations.
+        for (std::size_t n = 0; n < this->indices_.size();
+             n += std::max<std::size_t>(1, this->indices_.size() / 20)) {
+            const auto& m = this->markers_[this->indices_[n]];
+            if (!m.included)
+                continue;
+            const XY step = this->nearest_steps(m);
+            if (step.x < 5)
+                xsteps.push_back(step.x);
+            if (step.y < 5)
+                ysteps.push_back(step.y);
         }
-    const XY phase =
-            XY(std::atan2(sines.x, cosines.x), std::atan2(sines.y, cosines.y)) * (.5 / CV_PI);
-    for (auto& m : markers)
-        if (m.included) {
-            const XY relative = m.local - phase;
-            m.index = {std::round(relative.x), std::round(relative.y)};
-            m.included = std::max(std::abs(relative.x - m.index.x),
-                                  std::abs(relative.y - m.index.y)) < .19;
+        if (std::min(xsteps.size(), ysteps.size()) < 3)
+            return {};
+        return {median(xsteps), median(ysteps)};
+    }
+    void assign_indices(XY pitch) {
+        XY cosines{}, sines{};
+        for (auto& m : this->markers_)
+            if (m.included) {
+                m.local.x /= pitch.x;
+                m.local.y /= pitch.y;
+                cosines += XY(std::cos(2 * CV_PI * m.local.x), std::cos(2 * CV_PI * m.local.y));
+                sines += XY(std::sin(2 * CV_PI * m.local.x), std::sin(2 * CV_PI * m.local.y));
+            }
+        const XY phase =
+                XY(std::atan2(sines.x, cosines.x), std::atan2(sines.y, cosines.y)) * (.5 / CV_PI);
+        for (auto& m : this->markers_)
+            if (m.included) {
+                const XY relative = m.local - phase;
+                m.index = {std::round(relative.x), std::round(relative.y)};
+                m.included = std::max(std::abs(relative.x - m.index.x),
+                                      std::abs(relative.y - m.index.y)) < .19;
+            }
+    }
+    bool fit_predictions() {
+        for (double tol : {3.2 * this->max_shift_, 1.5 * this->max_shift_}) {
+            if (!this->supported() || !fit_grid(this->markers_, this->origin_, this->span_))
+                return false;
+            for (auto& m : this->markers_)
+                m.included &= cv::norm(m.predicted - m.center) < tol;
         }
-    for (double tol : {3.2 * max_shift, 1.5 * max_shift}) {
-        if (!supported() || !fit_grid(markers, origin, span))
+        return this->supported() && fit_grid(this->markers_, this->origin_, this->span_);
+    }
+    void apply() {
+        for (std::size_t i = 0; i < this->tags_.size(); ++i) {
+            const auto& m = this->markers_[i];
+            const XY delta = m.predicted - m.center;
+            if (m.included && cv::norm(delta) < this->max_shift_)
+                for (auto& corner : this->tags_[i].corners_px_)
+                    corner += Point(delta);
+        }
+    }
+
+public:
+    Refinement(std::vector<Detection>& tags_in, std::size_t minimum_in, double max_shift_in)
+        : tags_(tags_in),
+          minimum_(minimum_in),
+          max_shift_(max_shift_in),
+          markers_(tags_in.size()) {}
+    bool run() {
+        if (!this->initialize() || !this->filter_area())
             return false;
-        for (auto& m : markers)
-            m.included &= cv::norm(m.predicted - m.center) < tol;
+        this->align_shapes();
+        if (!this->locate_markers())
+            return false;
+        const XY pitch = this->estimate_pitch();
+        if (pitch == XY{})
+            return false;
+        this->assign_indices(pitch);
+        if (!this->fit_predictions())
+            return false;
+        this->apply();
+        return true;
     }
-    if (!supported() || !fit_grid(markers, origin, span))
+};
+}  // namespace planar_lattice
+
+// A regular array supplies an independent center estimate, including markers at
+// the edge. Derive the integer sites from current image geometry without IDs,
+// board dimensions, commanded pitch or history.
+inline bool refine_regular_tag_centers(std::vector<Detection>& tags, std::size_t minimum,
+                                       double max_shift) {
+    if (tags.empty() || tags.size() < minimum || max_shift <= 0)
         return false;
-    for (std::size_t i = 0; i < tags.size(); ++i) {
-        const auto& m = markers[i];
-        const XY delta = m.predicted - m.center;
-        if (m.included && cv::norm(delta) < max_shift)
-            for (auto& corner : tags[i].corners_px_)
-                corner += Point(delta);
-    }
-    return true;
+    return planar_lattice::Refinement(tags, minimum, max_shift).run();
 }
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

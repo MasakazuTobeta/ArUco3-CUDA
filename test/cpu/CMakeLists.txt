@@ -8,6 +8,8 @@ target_include_directories(aruco3cpu_scalar_edge_oracle SYSTEM PRIVATE ${OpenCV_
 target_link_libraries(aruco3cpu_scalar_edge_oracle PRIVATE aruco3cuda::warnings aruco3cuda::coverage)
 add_executable(aruco3cuda_cpu_tests
   $<TARGET_OBJECTS:aruco3cpu_scalar_edge_oracle> test_cpu_edge_samples.cpp
+  test_cpu_prepared_scanner.cpp test_cpu_prepared_threshold.cpp
+  test_cpu_prepared_detector.cpp test_cpu_prepared_alias.cpp
   test_cpu_returning_view_search.cpp
   test_cpu_photo_print_search.cpp
   test_cpu_detector.cpp test_cpu_exposure_bracket.cpp

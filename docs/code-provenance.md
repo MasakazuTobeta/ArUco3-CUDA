@@ -283,14 +283,17 @@ The source is OpenCV 4.14.0's Apache-2.0
 (SHA-256 `cf0e7d383b7194225ddc9a51b3b8eef780671862caa1ea3cf026f9a357fb1940`).
 For each family, `aruco3cuda_dictgen --dictionary DICT_APRILTAG_<family> --output <file>`
 packs each ID at all four rotations using OpenCV's accessor and checks the rotation
-convention. The generated source hashes below cover the complete files.
+convention. The committed 36h11 artifacts use `--format table-wrapper` and `--format codewords`.
+The standalone default remains unchanged. The hashes below cover the complete
+generated files.
 
 | Family | SHA-256 |
 | --- | --- |
 | 16h5 | `2506b6c1a2cfc37710a67ccc0a199dd5daf7822961cd81aa2081d8a3a73c838e` |
 | 25h9 | `22f87b07610eb5c42736ff76f7fb6c5206b75e296d372f9f9299ae09e0880585` |
 | 36h10 | `e97a30f122c336d009729e14d1effaf59d55581bce054a99d930e09fbc83d6bc` |
-| 36h11 | `0784a03c3c8e13a9962426a3a77849f7c15a8b12ece371c30d9b1cb1e06975db` |
+| 36h11 C++ definition | `5de9e6ce2e4717397b2f995fcf8e98718c3b253955b0728f1661df3b938bcf8c` |
+| 36h11 codeword include | `e4fef7d7fe550f88323d61484e480c42052b3d3a453c98a64e8eb2328064c943` |
 
 The CPU detector links the BSD-licensed AprilRobotics implementation at commit
 `efa633d9dc6f4ee33bb79b0592250f4aa71e90a8`. Its wrapper and the original

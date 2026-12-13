@@ -225,7 +225,7 @@ TEST_F(CpuVideoDetectorTest, IntegerGuideRimMatchesExactResizeOnStridedViews) {
 }
 
 TEST_F(CpuVideoDetectorTest, IntegerMotionSampleMatchesNearestResizeOnStridedViews) {
-    for (const int stride : {6, 8}) {
+    for (const int stride : {4, 6, 8}) {
         for (const int width : {1, 15, 16, 18, 65}) {
             const cv::Size size(width, 11);
             cv::Mat parent(size.height * stride + 3, size.width * stride + 7, CV_8U);

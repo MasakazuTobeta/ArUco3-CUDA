@@ -32,6 +32,7 @@ When rules conflict, apply them in this order.
 
 - Specification, design, and evaluation documents must have at least `Purpose`, `Scope`, `Current state`, `Goals`, and `Open questions`.
 - When behavior, configuration, the public API, or evaluation conditions change, update the related documents in the same change.
+- Keep maintained documentation focused on current information. Replace superseded descriptions and benchmark results when updating a document. Use Git history to retrieve earlier versions and release tags for benchmark milestones that need a stable reference.
 - Place a sidecar `*.md` next to a module whose design decisions are not conveyed by Doxygen alone. See Documentation in `CONTRIBUTING.md` for where each area's records belong.
 - Prefer Mermaid for overview diagrams, since diffs are easier to review.
 
@@ -83,6 +84,7 @@ When a failure that could recur or an environment-specific caveat comes to light
 ### Container scripts supplied on standard input
 
 - Use `docker exec -i` or `docker run -i` when passing a Python or shell script through a heredoc. Without `-i`, the interpreter can receive empty input and exit successfully without executing the checks. Verify expected output files or record counts as well as the exit status.
+- When overlaying source files in an incremental container build, refresh their modification times or use a fresh build directory. `docker cp` and archive extraction can preserve timestamps older than the object files. Confirm that the changed sources were recompiled before benchmarking.
 
 ### CUDA benchmark input ordering
 
@@ -112,14 +114,24 @@ When a failure that could recur or an environment-specific caveat comes to light
 
 ### AprilTag benchmark builds on Jetson AGX Thor
 
-- GCC 13.3 with `-mcpu=native` can reject the `std::vector` allocator in `summarize_sve` in `apriltag/small_cpu/automatic_search.cpp`. The helper's explicit `arch=armv8.2-a+sve` target differs from the native translation-unit target, and GCC reports an `always_inline` target-option mismatch. Configure the standalone benchmark with `-DCMAKE_CXX_FLAGS=-march=armv8.2-a` on this toolchain, keep the failure log, and report the actual build target with the results.
+- GCC 13.3 can reject a `std::vector` allocation inside an explicit `arch=armv8.2-a+sve` helper when the translation unit uses `-mcpu=native`. Allocate the samples in the caller's target context and pass their storage to the SVE helper. Thor GCC 13.3 native builds passed all eight standalone tests with this structure.
+- Older revisions require `-DCMAKE_CXX_FLAGS=-march=armv8.2-a`. Keep the failure log and report the actual build target. The native-build correction alone did not establish a throughput improvement.
+
 
 ### Native-resolution OpenCV AprilTag timing on the 4K checkerboard
 
 - The `mixed-4k` sequence includes a marker-free checkerboard that can take tens of seconds per call in one-core OpenCV `CORNER_REFINE_APRILTAG` detection at decimation 1. A slow process that is still making progress is not a hang. Retain the timed frame and label any reduction in independent process count. Report aggregate FPS and per-call percentiles separately so the checkerboard's time is not hidden by the median.
+
+### Allocation history in fresh-detector benchmarks
+
+- Creating a fresh detector per image does not reset process allocation history. The uniform shortcut changes later nonuniform-control latency with identical input bytes and detections. Retain chronological, control-first and isolated measurements rather than explaining away a regression from a favorable order. A fixed child allocator diagnostic supports history sensitivity, but does not prove the precise cause or justify changing production allocator settings.
 
 ### Replaying frozen NAPA inputs on another host
 
 - Some historical manifests contain absolute paths or images symlinked into another worktree. Keep the manifest unchanged, make its resolved targets readable inside the benchmark container, and verify the ordered image digests there.
 - Stage `apriltag/evaluation/score.py` with the NAPA worker. The harness imports it before dispatching worker mode.
 - Check free space before building on a shared host. Both the Core i9 root filesystem and its per-user runtime directory have filled during past runs. Preserve evidence on durable storage before releasing temporary space.
+
+### Portable byte shifts in OpenCV SIMD
+
+- OpenCV 4.14 exposes a byte-lane `v_shr<1>` on NEON but not on SSE. For the local midpoint mask, shift 16-bit lanes and mask each byte with `0x7f` on other SIMD backends. Run `aruco3_apriltag_local_midrange` on both architectures to check rounding and cross-byte isolation.

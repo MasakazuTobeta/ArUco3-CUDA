@@ -7,11 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
-#include <arm_sve.h>
-#include <asm/hwcap.h>
-#include <sys/auxv.h>
-#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -33,39 +28,6 @@ struct DenseHint {
     std::int64_t low_sum_ = 0;
     std::int64_t high_sum_ = 0;
 
-#if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
-    __attribute__((target("arch=armv8.2-a+sve"))) void sample_sve(const cv::Mat& gray, int y,
-                                                                  int minimum_contrast) {
-        constexpr int kFirstColumn = 10, kDistance = 7;
-        auto* row = gray.ptr<uchar>(y);
-        auto* before = gray.ptr<uchar>(y - kDistance);
-        auto* after = gray.ptr<uchar>(y + kDistance);
-        const auto ix = svindex_u32(0, kColumnStep);
-        const int group = svcntw() * kColumnStep;
-        for (int x = kFirstColumn; x + kDistance < gray.cols; x += group) {
-            const auto pg = svcmplt_n_u32(svptrue_b32(), ix, gray.cols - kDistance - x);
-            auto cen = svld1ub_gather_u32offset_u32(pg, row + x, ix);
-            auto l = svld1ub_gather_u32offset_u32(pg, row + x - kDistance, ix),
-                 r = svld1ub_gather_u32offset_u32(pg, row + x + kDistance, ix);
-            auto a = svld1ub_gather_u32offset_u32(pg, before + x, ix),
-                 b = svld1ub_gather_u32offset_u32(pg, after + x, ix);
-            auto min1 = svmin_u32_x(pg, l, r), max1 = svmax_u32_x(pg, l, r),
-                 min2 = svmin_u32_x(pg, a, b), max2 = svmax_u32_x(pg, a, b);
-            auto below = svmax_u32_x(pg, min1, min2), above = svmin_u32_x(pg, max1, max2);
-            auto check = svmax_u32_x(pg, svqsub_u32(below, cen), svqsub_u32(cen, above));
-            auto active = svcmpge_n_u32(pg, check, minimum_contrast);
-            if (!svptest_any(pg, active))
-                continue;
-            count_ += svcntp_b32(pg, active);
-            low_sum_ += svaddv_u32(active, svmin_u32_x(pg, cen, svmin_u32_x(pg, min1, min2)));
-            high_sum_ += svaddv_u32(active, svmax_u32_x(pg, cen, svmax_u32_x(pg, max1, max2)));
-            left_ = std::min(left_, x + int(svminv_u32(active, ix)));
-            right_ = std::max(right_, x + int(svmaxv_u32(active, ix)));
-            top_ = std::min(top_, y);
-            bottom_ = y;
-        }
-    }
-#endif
     void sample_row(const cv::Mat& gray, int y, int minimum_contrast) {
         constexpr int kFirstColumn = 10;
         constexpr int kDistance = 7;
@@ -73,13 +35,6 @@ struct DenseHint {
         const auto* before = gray.ptr<std::uint8_t>(y - kDistance);
         const auto* after = gray.ptr<std::uint8_t>(y + kDistance);
 
-#if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
-        static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
-        if (sve && gray.cols >= 1200) {
-            sample_sve(gray, y, minimum_contrast);
-            return;
-        }
-#endif
         for (int x = kFirstColumn; x + kDistance < gray.cols; x += kColumnStep) {
             const int center = row[x];
             const int left = row[x - kDistance], right = row[x + kDistance];
@@ -182,46 +137,6 @@ LumaSummary summarize_lanes(HistogramLanes& lanes, int rough, int flat) {
     return {LumaDistribution(counts), rough, flat};
 }
 
-#if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
-__attribute__((target("arch=armv8.2-a+sve"))) LumaSummary summarize_sve(const cv::Mat& gray,
-                                                                        DenseHint* hint,
-                                                                        int minimum_contrast) {
-    constexpr int kOffset = 4, kProbeDistance = 3, kRoughDifference = 16, kFlatDifference = 2;
-    HistogramLanes histogram{};
-    const int w = (gray.cols - 8) / kColumnStep + 1;
-    std::vector<uchar> samples(w);
-    const auto ix = svindex_u32(0, kColumnStep);
-    auto rough = svdup_u32(0), flat = svdup_u32(0);
-    for (int y = kOffset; y + kProbeDistance < gray.rows; y += kRowStep) {
-        const auto *r = gray.ptr<uchar>(y) + kOffset,
-                   *a = gray.ptr<uchar>(y + kProbeDistance) + kOffset;
-        for (int i = 0; i < w; i += svcntw()) {
-            const auto pg = svwhilelt_b32(i, w);
-            const auto z = svld1ub_gather_u32offset_u32(pg, r + i * kColumnStep, ix),
-                       u = svld1ub_gather_u32offset_u32(pg, r + i * kColumnStep + kProbeDistance,
-                                                        ix),
-                       v = svld1ub_gather_u32offset_u32(pg, a + i * kColumnStep, ix);
-            auto diff = svmax_u32_x(pg, svabd_u32_x(pg, z, u), svabd_u32_x(pg, z, v));
-            rough = svadd_n_u32_m(svcmpge_n_u32(pg, diff, kRoughDifference), rough, 1);
-            flat = svadd_n_u32_m(svcmple_n_u32(pg, diff, kFlatDifference), flat, 1);
-            svst1b_u32(pg, samples.data() + i, z);
-        }
-        int i = 0;
-        for (; i + 3 < w; i += 4) {
-            ++histogram[0][samples[i]];
-            ++histogram[1][samples[i + 1]];
-            ++histogram[2][samples[i + 2]];
-            ++histogram[3][samples[i + 3]];
-        }
-        for (; i < w; ++i)
-            ++histogram[0][samples[i]];
-        if (hint && y + 13 < gray.rows)
-            hint->sample_row(gray, y + 6, minimum_contrast);
-    }
-    return summarize_lanes(histogram, static_cast<int>(svaddv_u32(svptrue_b32(), rough)),
-                           static_cast<int>(svaddv_u32(svptrue_b32(), flat)));
-}
-#endif
 LumaSummary summarize(const cv::Mat& gray, DenseHint* hint = nullptr, int minimum_contrast = 0) {
     constexpr int kOffset = 4;
     constexpr int kProbeDistance = 3;
@@ -230,11 +145,6 @@ LumaSummary summarize(const cv::Mat& gray, DenseHint* hint = nullptr, int minimu
     int rough = 0, flat = 0;
     HistogramLanes histogram{};
 
-#if defined(__aarch64__) && defined(__linux__) && __has_include(<arm_sve.h>)
-    static const bool sve = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
-    if (gray.cols >= 1200 && gray.rows >= 600 && sve)
-        return summarize_sve(gray, hint, minimum_contrast);
-#endif
     for (int y = kOffset; y + kProbeDistance < gray.rows; y += kRowStep) {
         const auto* row = gray.ptr<std::uint8_t>(y);
         const auto* next = gray.ptr<std::uint8_t>(y + kProbeDistance);
@@ -266,6 +176,8 @@ LumaSummary summarize(const cv::Mat& gray, DenseHint* hint = nullptr, int minimu
 Config child_config(const Config& config, AutomaticRoute route) {
     Config child = config;
     child.automatic_.reset();
+    child.native_local_window_samples_ = 0;
+    child.refine_native_grid_ = false;
     child.border_.reset();
     child.recovery_.reset();
     switch (route) {
@@ -308,33 +220,57 @@ void merge_unique(std::vector<Detection>& base, const std::vector<Detection>& ex
     }
 }
 
-void validate_automatic_config(const AutomaticConfig& config) {
-    const auto fraction_valid = [](int fraction) { return fraction >= 0 && fraction <= 1000; };
-    const auto& dense = config.dense_region_;
+template <class T, class L, class H>
+bool outside_range(T value, L low, H high) {
+    return value < low || value > high;
+}
+
+bool fraction_valid(int value) {
+    return !outside_range(value, 0, 1000);
+}
+
+bool valid_region_size(const DenseRegionConfig& dense) {
     constexpr std::size_t kMaximumRegionPixels = 16U * 1024U * 1024U;
-    if (dense.minimum_local_contrast_ < 1 || dense.minimum_local_contrast_ > 255 ||
-        dense.minimum_sample_count_ < 1 || !fraction_valid(dense.minimum_density_per_mille_) ||
-        dense.maximum_extent_per_mille_ < 1 || !fraction_valid(dense.maximum_extent_per_mille_) ||
-        dense.padding_px_ < 0 || dense.padding_px_ >= kImageSideLimit ||
-        dense.maximum_roi_pixels_ == 0 || dense.maximum_roi_pixels_ > kMaximumRegionPixels ||
-        dense.maximum_upsample_source_pixels_ > kMaximumRegionPixels / 4 ||
-        dense.upsample_sharpen_percent_ < 0 || dense.upsample_sharpen_percent_ > 25 ||
-        dense.minimum_verified_tags_ < 1 ||
+    return dense.padding_px_ >= 0 && dense.padding_px_ < kImageSideLimit &&
+           dense.maximum_roi_pixels_ != 0 && dense.maximum_roi_pixels_ <= kMaximumRegionPixels &&
+           dense.maximum_upsample_source_pixels_ <= kMaximumRegionPixels / 4;
+}
+
+void validate_dense_region(const DenseRegionConfig& dense) {
+    if (outside_range(dense.minimum_local_contrast_, 1, 255) || dense.minimum_sample_count_ < 1 ||
+        !fraction_valid(dense.minimum_density_per_mille_) || dense.maximum_extent_per_mille_ < 1 ||
+        !fraction_valid(dense.maximum_extent_per_mille_) || !valid_region_size(dense) ||
+        outside_range(dense.upsample_sharpen_percent_, 0, 25) || dense.minimum_verified_tags_ < 1 ||
         dense.replace_minimum_tags_ < dense.minimum_verified_tags_) {
         throw std::invalid_argument("Invalid dense AprilTag region parameters");
     }
+}
+
+bool valid_small_tag_side(float side) {
+    return side > 0 && side < kImageSideLimit;
+}
+
+void validate_automatic_config(const AutomaticConfig& config) {
+    validate_dense_region(config.dense_region_);
     if (config.native_low_percentile_floor_ < 0 ||
-        config.native_high_percentile_ceiling_ < config.native_low_percentile_floor_ ||
-        config.native_high_percentile_ceiling_ > 255 || config.component_min_luma_span_ < 0 ||
-        config.component_min_luma_span_ > 255 ||
+        outside_range(config.native_high_percentile_ceiling_, config.native_low_percentile_floor_,
+                      255) ||
+        outside_range(config.component_min_luma_span_, 0, 255) ||
         !fraction_valid(config.native_max_dark_per_mille_) ||
         !fraction_valid(config.component_min_rough_per_mille_) ||
         !fraction_valid(config.component_max_flat_per_mille_) ||
         !fraction_valid(config.component_max_bright_per_mille_) ||
         config.dense_small_tag_count_ < 0 ||
-        !(config.dense_small_tag_side_px_ > 0 && config.dense_small_tag_side_px_ < 32768)) {
+        !valid_small_tag_side(config.dense_small_tag_side_px_)) {
         throw std::invalid_argument("Invalid automatic AprilTag search parameters");
     }
+}
+
+bool native_surround(const AutomaticConfig& config, int low, int high, int dark, int flat) {
+    return (low >= config.native_low_percentile_floor_ &&
+            high <= config.native_high_percentile_ceiling_ &&
+            dark <= config.native_max_dark_per_mille_) ||
+           (low == high && flat >= 990 && dark <= 3);
 }
 
 static AutomaticRoute choose_route(const LumaSummary& stats, const AutomaticConfig& config) {
@@ -349,12 +285,8 @@ static AutomaticRoute choose_route(const LumaSummary& stats, const AutomaticConf
     const int flat = stats.per_mille(stats.flat_);
 
     // Sparse foreground on a bright or almost uniform surround favors native sampling.
-    if ((low >= config.native_low_percentile_floor_ &&
-         high <= config.native_high_percentile_ceiling_ &&
-         dark <= config.native_max_dark_per_mille_) ||
-        (low == high && flat >= 990 && dark <= 3)) {
+    if (native_surround(config, low, high, dark, flat))
         return AutomaticRoute::kNative;
-    }
     // Broad, locally varying midtones favor the component search. A dominant
     // bright region also occurs around crowded contrasting tags in the coarse search.
     if (high - low >= config.component_min_luma_span_ &&
@@ -410,6 +342,28 @@ AutomaticSearch::AutomaticSearch(const Config& config)
       coarse_(child_config(config, AutomaticRoute::kCoarse)),
       components_(child_config(config, AutomaticRoute::kComponents)) {}
 
+float AutomaticSearch::prepare_region(cv::Mat& region, int short_runs, int transitions) {
+    const auto& dense = this->config_.dense_region_;
+    const bool upsample = static_cast<std::size_t>(region.cols) * region.rows <=
+                                  dense.maximum_upsample_source_pixels_ &&
+                          region.cols < kImageSideLimit / 2 && region.rows < kImageSideLimit / 2 &&
+                          short_runs * 4 >= transitions;
+    const float scale = upsample ? 2.0F : 1.0F;
+    if (upsample) {
+        if (dense.upsample_sharpen_percent_ != 0) {
+            const float weight = dense.upsample_sharpen_percent_ / 100.0F;
+            const cv::Matx33f kernel(0, -weight, 0, -weight, 1 + 4 * weight, -weight, 0, -weight,
+                                     0);
+            cv::filter2D(region, this->sharpened_region_, CV_8U, kernel, {-1, -1}, 0,
+                         cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+            region = this->sharpened_region_;
+        }
+        cv::resize(region, this->resized_region_, {}, scale, scale, cv::INTER_CUBIC);
+        region = this->resized_region_;
+    }
+    return scale;
+}
+
 std::vector<Detection> AutomaticSearch::detect(const cv::Mat& gray,
                                                const BoardSeedPolicy* board_owner) {
     const auto& dense = this->config_.dense_region_;
@@ -426,24 +380,8 @@ std::vector<Detection> AutomaticSearch::detect(const cv::Mat& gray,
     if (pitch.rows_ < 3 || pitch.transitions_ < 95)
         return this->detect_route(gray, route, board_owner);
 
-    const bool upsample = static_cast<std::size_t>(roi.width) * roi.height <=
-                                  dense.maximum_upsample_source_pixels_ &&
-                          roi.width < kImageSideLimit / 2 && roi.height < kImageSideLimit / 2 &&
-                          pitch.short_runs_ * 4 >= pitch.transitions_;
     cv::Mat region = gray(roi);
-    const float scale = upsample ? 2.0F : 1.0F;
-    if (upsample) {
-        if (dense.upsample_sharpen_percent_ != 0) {
-            const float weight = dense.upsample_sharpen_percent_ / 100.0F;
-            const cv::Matx33f kernel(0, -weight, 0, -weight, 1 + 4 * weight, -weight, 0, -weight,
-                                     0);
-            cv::filter2D(region, this->sharpened_region_, CV_8U, kernel, {-1, -1}, 0,
-                         cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
-            region = this->sharpened_region_;
-        }
-        cv::resize(region, this->resized_region_, {}, scale, scale, cv::INTER_CUBIC);
-        region = this->resized_region_;
-    }
+    const float scale = this->prepare_region(region, pitch.short_runs_, pitch.transitions_);
     auto result = this->native_.detect_native_with_threshold(region, low + (high - low) * 2 / 3);
     if (result.size() < static_cast<std::size_t>(dense.minimum_verified_tags_))
         return this->detect_route(gray, route, board_owner);

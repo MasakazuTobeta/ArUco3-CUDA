@@ -2,7 +2,7 @@
 #pragma once
 
 #include "cpu_stationary_field_options.hpp"
-#include "faint_guide.hpp"
+#include "square_tag_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +32,7 @@ public:
         if (gray.cols < 64 || gray.rows < 64 || gray.cols % 4 || gray.rows % 4 ||
             !graded_background(gray, limits))
             return false;
-        apriltag_small_cpu::detail::sample_area4(gray, quarter_);
+        square_tag::sample_area4(gray, quarter_);
         // The last partial tile repeats the physical edge. A two-cell halo
         // supplies the symmetric differences on the first and last scanline.
         cv::copyMakeBorder(quarter_, padded_, 2, 9, 2, 9, cv::BORDER_REPLICATE);

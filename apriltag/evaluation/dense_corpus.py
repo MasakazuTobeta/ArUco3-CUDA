@@ -17,7 +17,7 @@ TAG_SIDES = (9, 13, 20, 31, 44, 60)
 THEMES = ('matte', 'textured', 'dim')
 SUPERSAMPLE = 4
 CODEBOOK = (Path(__file__).resolve().parents[2] /
-            'src/dictionary/generated/dict_apriltag_36h11.cpp')
+            'src/dictionary/generated/dict_apriltag_36h11_codes.inc')
 CODEBOOK_SHA256 = 'f967e3bd4f65b135ea4244769f270ff84c44f072443457cb4497e3eb0ad9bd8f'
 
 

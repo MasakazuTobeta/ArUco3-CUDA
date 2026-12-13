@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_distant_print_options.hpp"
-#include "tag_decode.hpp"
+#include "square_tag_geometry.hpp"
 
 #include <algorithm>
 
 namespace aruco3cuda::cpu::detail {
 namespace {
-namespace tag = apriltag_small_cpu::detail;
+namespace tag = square_tag;
 
 // A coarse affine grid accepts most textured candidates without building a homography.
 bool distinct_payload(const cv::Mat& image, const tag::Quad& corners,

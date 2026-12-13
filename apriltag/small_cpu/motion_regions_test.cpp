@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "motion_regions.hpp"
+#include "../../cpu/square_tag_sampling.hpp"
 #include "entering_strip_search.hpp"
 #include "grid_alignment.hpp"
 
@@ -17,6 +18,30 @@ using aruco3cuda::apriltag_small_cpu::detail::MotionRegions;
 void require(bool condition, const char* message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void sampled_phases() {
+    cv::RNG rng(12305);
+    for (int width : {4, 63, 64, 65, 131}) {
+        cv::Mat parent(44, width + 15, CV_8UC1);
+        rng.fill(parent, cv::RNG::UNIFORM, 0, 256);
+        const auto before = parent.clone();
+        const auto image = parent(cv::Rect(7, 3, width, 37));
+        cv::Mat actual;
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                aruco3cuda::square_tag::sample_motion_plane(image, {x, y}, actual);
+                require(actual.rows == 9 && actual.cols == width / 4,
+                        "motion sampling changed the complete-cell extent");
+                for (int j = 0; j < actual.rows; ++j)
+                    for (int i = 0; i < actual.cols; ++i)
+                        require(actual.at<std::uint8_t>(j, i) ==
+                                        image.at<std::uint8_t>(4 * j + y, 4 * i + x),
+                                "motion sampling changed the requested pixel phase");
+            }
+        }
+        require(cv::countNonZero(parent != before) == 0, "motion sampling modified the source");
+    }
 }
 
 void strided_views() {
@@ -77,15 +102,6 @@ void translated_regions() {
         require(regions.update(next, false, shift, changes, &overlap) && overlap &&
                         shift == expected && changes.empty(),
                 "translation caused a spurious crop");
-        cv::Mat continued;
-        cv::warpAffine(next, continued, affine, next.size(), cv::INTER_NEAREST,
-                       cv::BORDER_REPLICATE);
-        require(regions.follows_registered_view(continued),
-                "established translation did not predict the current view");
-        continued(cv::Rect(0, 0, continued.cols / 2, continued.rows / 2)).setTo(0);
-        require(!regions.follows_registered_view(continued) &&
-                        !regions.follows_registered_view(continued(cv::Rect(0, 0, 128, 128))),
-                "registered view accepted a broken quadrant or a new size");
         const cv::Rect target(300, 220, 34, 30);
         next(target).setTo(0);
         require(regions.update(next, false, shift, changes) &&
@@ -95,8 +111,6 @@ void translated_regions() {
         require(!regions.update(next(cv::Rect(0, 0, 128, 128)), false, shift, changes, &overlap) &&
                         !overlap && shift == cv::Point(),
                 "size change reused previous coordinates");
-        regions.reset();
-        require(!regions.follows_registered_view(next), "reset retained a registration");
     }
 }
 
@@ -481,6 +495,7 @@ void curved_corner_accuracy() {
 
 int main() {
     cv::setNumThreads(1);
+    sampled_phases();
     strided_views();
     translated_regions();
     low_contrast_flicker();

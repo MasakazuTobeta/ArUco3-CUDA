@@ -38,9 +38,7 @@ void read_registered_prints(const cv::Mat& crop, CpuResult& result) {
             ++result.rejected_count_;
             continue;
         }
-        apriltag_small_cpu::Detection found{match.id, {}, match.distance};
-        for (int j = 0; j < 4; ++j)
-            found.corners_px_[j] = quad[(j + 4 - match.rotation) % 4];
+        auto found = tag::ordered_detection(quad, match);
         if (tag::registered_border::fit_print_edges(crop, found))
             tag::registered_border::fit_print_edges(crop, found);
         else
@@ -65,8 +63,7 @@ bool recover_registered_print(const cv::Mat& image, const std::vector<cv::Point2
                 const auto match = tag::decode(image, trial, 26, 12, 1);
                 if (match.id < 0)
                     continue;
-                std::rotate(trial.begin(), trial.begin() + (4 - match.rotation) % 4, trial.end());
-                found = {match.id, trial, match.distance};
+                found = tag::ordered_detection(trial, match);
                 if (tag::align_decoded_grid(image, found)) {
                     recovered = true;
                     break;

@@ -2,6 +2,7 @@
 #include "cpu_camera_rim.hpp"
 #include <opencv2/imgproc.hpp>
 #include "geometry.hpp"
+#include "square_tag_midrange.hpp"
 #include "tag_codebook.hpp"
 
 #include <algorithm>
@@ -17,7 +18,7 @@ using tag::Quad;
 // Use the positive normal gradient of the dark-to-light border. The weighted
 // displacement at each sample retains subpixel evidence on defocused prints.
 bool weighted_rim(const cv::Mat& gray, const Quad& seed, Quad& out, bool wide) {
-    std::array<cv::Point2f, 4> origins, directions;
+    std::array<square_tag::Line, 4> lines;
     const int radius = wide ? 5 : 2;
     for (int j = 0; j < 4; ++j) {
         auto start = seed[j], side = seed[(j + 1) % 4] - start;
@@ -53,20 +54,12 @@ bool weighted_rim(const cv::Mat& gray, const Quad& seed, Quad& out, bool wide) {
             return false;
         const float slope = (count * sum_position_offset - sum_position * sum_offset) /
                             (count * sum_position_squared - sum_position * sum_position);
-        origins[j] = start + (sum_offset - slope * sum_position) / count * normal;
-        directions[j] = side + slope * normal;
+        lines[j] = {start + (sum_offset - slope * sum_position) / count * normal,
+                    side + slope * normal};
     }
-    for (int j = 0; j < 4; ++j) {
-        int i = (j + 3) % 4;
-        const float denominator = tag::cross(directions[i], directions[j]);
-        if (std::abs(denominator) < 1.F)
-            return false;
-        out[j] = origins[i] +
-                 directions[i] * (tag::cross(origins[j] - origins[i], directions[j]) / denominator);
-        if (tag::length(out[j] - seed[j]) > 12.F)
-            return false;
-    }
-    return true;
+    return square_tag::intersect_quad_edges(lines, 1.F, out, [&](int i, tag::Point corner) {
+        return !(tag::length(corner - seed[i]) > 12.F);
+    });
 }
 
 // The small eigenvalue of the weighted scatter matrix is the squared
@@ -93,8 +86,7 @@ cv::Mat classify_surround(const cv::Mat& crop) {
 
     cv::Mat low, hi;
     static const cv::Mat support = cv::getStructuringElement(cv::MORPH_RECT, {12, 12});
-    cv::erode(crop, low, support, {4, 4}, 1, cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
-    cv::dilate(crop, hi, support, {4, 4}, 1, cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+    square_tag::local_gray_extrema(crop, support, {4, 4}, low, hi);
     cv::Mat classes(crop.size(), CV_8U);
     for (int y = 0; y < crop.rows; ++y) {
         const auto source = crop.ptr<uchar>(y);
@@ -292,27 +284,19 @@ bool boundary_quad(const cv::Mat& image, const Quad& seed, Quad& out) {
                 }
             }
         }
-    Quad origins, directions;
+    std::array<square_tag::Line, 4> lines;
     for (int i = 0; i < 4; ++i) {
         auto v = prefix[cuts[(i + 1) % 4] + (i == 3 ? size : 0) + 1] - prefix[cuts[i]];
         if (v.w < 1)
             return false;
         const double a = v.xx - v.x * v.x / v.w, b = v.xy - v.x * v.y / v.w,
                      c = v.yy - v.y * v.y / v.w, theta = .5 * std::atan2(2 * b, a - c);
-        directions[i] = {float(std::cos(theta)), float(std::sin(theta))};
-        origins[i] = offset + cv::Point2f(v.x / v.w, v.y / v.w);
+        lines[i].direction = {float(std::cos(theta)), float(std::sin(theta))};
+        lines[i].point = offset + cv::Point2f(v.x / v.w, v.y / v.w);
     }
-    for (int i = 0; i < 4; ++i) {
-        int j = (i + 3) % 4;
-        const auto den = tag::cross(directions[j], directions[i]);
-        if (std::abs(den) < .1F)
-            return false;
-        out[i] = origins[j] +
-                 directions[j] * (tag::cross(origins[i] - origins[j], directions[i]) / den);
-        if (tag::length(out[i] - seed[i]) > .25F * std::max(bounds.width, bounds.height))
-            return false;
-    }
-    return true;
+    return square_tag::intersect_quad_edges(lines, .1F, out, [&](int i, tag::Point corner) {
+        return !(tag::length(corner - seed[i]) > .25F * std::max(bounds.width, bounds.height));
+    });
 }
 
 float corner_shift(const Quad& first, const Quad& second) {

@@ -41,6 +41,8 @@ struct CpuOptions {
     bool multiwindow_threshold_ = true;
     bool spatial_grouping_ = false;
     bool filtered_contours_ = true;
+    /// Opt in to complete producer-owned padded threshold masks on the ordinary filtered route.
+    bool prepared_threshold_masks_ = false;
     bool sparse_pyramid_ = true;
     bool cached_refinement_ = true;
     int sparse_tile_side_px_ = 8;
@@ -59,7 +61,7 @@ struct CpuOptions {
     std::size_t threshold_max_prefix_bytes_ = 2U * 1024U * 1024U;
     double component_edge_band_px_ = 2.0;
     bool profile_stages_ = false;
-    /// Opt-in projective refinement for tag36h11 with one border cell. Zero disables it.
+    /// Opt-in projective refinement using the decoded Dictionary grid. Zero disables it.
     int decoded_grid_radius_px_ = 0;
     /// Use six samples per decoded transition and a second fit after initial convergence.
     bool dense_decoded_grid_ = false;
@@ -84,6 +86,9 @@ struct CpuOptions {
     double packed_contour_transition_fraction_ = 1.0 / 16.0;
     /// Use dark, midtone and light masks to propose quads directly in the supplied image.
     std::optional<CpuExposureBracketOptions> exposure_bracket_;
+    /// Experimental native center sampling when canonical decoding rejects all related contours.
+    /// Accept a black border, contrasting exterior and an exact oriented code.
+    bool shared_square_payload_ = false;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.

@@ -4,6 +4,7 @@
 // This version uses one sequential scan per independent threshold window,
 // reusable storage, and a callback before output materialization.
 #pragma once
+#include "cpu_prepared_mask.hpp"
 
 #include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
@@ -52,52 +53,128 @@ public:
     /// Example input is a mask containing a single closed outline.
     /// Example output is an ordered contour passed to the caller's callback.
     void for_each(const cv::Mat& binary, bool skip_isolated, Consumer&& accept) {
+        this->invalidate_prepared();
         static_assert(approximation == cv::CHAIN_APPROX_NONE ||
                       approximation == cv::CHAIN_APPROX_SIMPLE);
-        CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
-                  binary.cols <= 65536 && binary.rows <= 65536 &&
-                  binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
+        validate_binary(binary);
+        [[maybe_unused]] const cv::Mat keepalive = this->detach_borrowed(binary);
         const auto stride = this->prepare(binary.size());
-        // The scanner never writes its zero border. Every frame replaces the complete center.
-        cv::Mat center = this->padded_(cv::Rect(1, 1, binary.cols, binary.rows));
+        cv::Mat center = this->center();
         cv::threshold(binary, center, 0.0, 255.0, cv::THRESH_BINARY);
-#if (defined(__aarch64__) && defined(__AARCH64EL__)) || CV_SSE2
-        // The existing compressed-path policy uses the Arm packer. Full paths
-        // can also use the x86 byte mask when the caller selects a packed scan.
-        if constexpr (packed_scan && (approximation == cv::CHAIN_APPROX_NONE || !CV_SSE2)) {
-            if (binary.cols >= kMinimumPackedColumns) {
-                this->trace_packed_rows<approximation, skip_single_pixel_holes>(skip_isolated,
-                                                                                stride, accept);
-                return;
-            }
+        this->scan_current<approximation, packed_scan, skip_single_pixel_holes,
+                           kMinimumPackedColumns>(binary.cols, skip_isolated, stride, accept);
+    }
+
+    /// Prepare a producer-owned center; all pixels must be overwritten before publish_mask.
+    /// Ownership: borrowed center; synchronization: caller joins every writer before publishing.
+    /// Example input: {640,480}. Example output: 640x480 strided center and one-shot token.
+    /// @param size Positive image dimensions.
+    /// @return Writable center and one-shot capability.
+    PreparedMaskWrite prepare_mask(cv::Size size) {
+        this->invalidate_prepared();
+        validate_size(size);
+        this->prepare(size);
+        PreparedMaskWrite write;
+        write.pixels_ = this->center();
+        write.token_.owner_ = this;
+        write.token_.generation_ = this->prepared_generation_;
+        this->prepared_writable_ = true;
+        return write;
+    }
+
+    /// Publish only after a successful complete 0/255 write to the returned center.
+    /// Ownership: borrows pixels; synchronization: no writers may remain or write after
+    /// publication. Example input: current write.pixels_/token_. Example output: one ready scan, or
+    /// cv::Exception.
+    /// @param pixels Completely written current 0/255 center.
+    /// @param token Capability returned with that center.
+    /// Synchronization: all producer writes must be joined before publication.
+    void publish_mask(const cv::Mat& pixels, const PreparedMaskToken& token) {
+        const bool valid = this->prepared_writable_ && this->token_matches(token) &&
+                           this->center_matches(pixels);
+        if (!valid) {
+            this->invalidate_prepared();
+            CV_Error(cv::Error::StsBadArg, "invalid prepared mask publication");
         }
-#endif
-        for (int row = 1; row < this->padded_.rows - 1; ++row) {
-            std::uint8_t* pixels = this->padded_.template ptr<std::uint8_t>(row);
-            for (int column = 1; column < this->padded_.cols - 1;) {
-                column = find_transition(pixels, this->padded_.cols, column, true);
-                if (column >= this->padded_.cols) {
-                    break;
-                }
-                if (pixels[column] == kForeground) {
-                    if (skip_isolated && isolated(pixels + column, stride)) {
-                        // Match the tracer's marking of a one-point contour rejected by length.
-                        pixels[column] = kVisitedRight;
-                    } else if (this->trace_one<approximation>(row, column, true)) {
-                        accept(this->trace_);
-                    }
-                }
-                column = find_transition(pixels, this->padded_.cols, column + 1, false);
-                if (column >= this->padded_.cols) {
-                    break;
-                }
-                if (pixels[column - 1] > kVisitedRight && row > 1 &&
-                    !(skip_single_pixel_holes && mark_single_pixel_hole(pixels + column, stride)) &&
-                    this->trace_one<approximation>(row, column - 1, false)) {
-                    accept(this->trace_);
-                }
-            }
+        this->prepared_writable_ = false;
+        this->prepared_ready_ = true;
+    }
+
+    /// Invalidate every outstanding capability without reading or freeing the center.
+    /// Ownership: retains owned pixels. Synchronization: no concurrent scan or producer.
+    /// Example input: frame exit. Example output: all older tokens rejected.
+    void invalidate_prepared() noexcept {
+        this->prepared_ready_ = false;
+        this->prepared_writable_ = false;
+        ++this->prepared_generation_;
+        if (this->prepared_generation_ == 0)
+            ++this->prepared_generation_;
+    }
+
+    /// Report overlap with the owned allocation, including shallow ROI headers.
+    /// Ownership: read-only metadata. Synchronization: caller-thread only.
+    /// Example input: a Gray ROI. Example output: true if writing the center could mutate Gray.
+    /// @param image Borrowed image metadata.
+    /// @return Whether the image overlaps owned storage.
+    /// Ownership: borrows metadata only. Synchronization: caller thread only.
+    bool overlaps_owned(const cv::Mat& image) const {
+        if (image.empty() || this->padded_.empty())
+            return false;
+        const auto first = reinterpret_cast<std::uintptr_t>(image.datastart);
+        const auto last = reinterpret_cast<std::uintptr_t>(image.dataend);
+        return first < reinterpret_cast<std::uintptr_t>(this->padded_.dataend) &&
+               reinterpret_cast<std::uintptr_t>(this->padded_.datastart) < last;
+    }
+
+    /// Detach storage overlapping borrowed input without changing any borrowed pixel.
+    /// Ownership: result keeps old storage alive; scanner later allocates another center.
+    /// Synchronization: caller-thread outside production/scanning.
+    /// Example input: old center ROI. Example output: allocation lifetime owner, or empty.
+    /// @param image Borrowed image to preserve.
+    /// @return Previous allocation owner, or empty when there is no overlap.
+    /// Ownership: returns shared allocation lifetime. Synchronization: caller thread only.
+    cv::Mat detach_borrowed(const cv::Mat& image) {
+        if (!this->overlaps_owned(image))
+            return {};
+        this->invalidate_prepared();
+        cv::Mat keepalive = this->padded_;
+        this->padded_.release();
+        return keepalive;
+    }
+
+    /// Check publication metadata before any contour-side pixel sampling.
+    /// Ownership: reads no pixels. A failed check invalidates every outstanding capability.
+    /// Synchronization: no concurrent writer/scan. Example input: prepared center/token.
+    /// Example output: success, or cv::Exception before reading a foreign/stale mask.
+    /// @param binary Published center header, validated before pixel reads.
+    /// @param token Current owner/generation capability.
+    void require_prepared(const cv::Mat& binary, const PreparedMaskToken& token) {
+        const bool valid =
+                this->prepared_ready_ && this->token_matches(token) && this->center_matches(binary);
+        if (!valid) {
+            this->invalidate_prepared();
+            CV_Error(cv::Error::StsBadArg, "prepared mask is not current published storage");
         }
+    }
+
+    /// Consume an explicitly published mask exactly once; invalid input also invalidates it.
+    /// Ownership: producer-owned pixels become mutable visited storage; callback paths are
+    /// borrowed. Synchronization: synchronous calling-thread scan after producer completion.
+    /// Example input: published center/token. Example output: identical ordered paths to for_each.
+    template <cv::ContourApproximationModes approximation, bool packed_scan = false,
+              bool skip_single_pixel_holes = false, int kMinimumPackedColumns = 640, class Consumer>
+    void for_each_prepared(const cv::Mat& binary, const PreparedMaskToken& token,
+                           bool skip_isolated, Consumer&& accept) {
+        static_assert(approximation == cv::CHAIN_APPROX_NONE ||
+                      approximation == cv::CHAIN_APPROX_SIMPLE);
+        const bool valid =
+                this->prepared_ready_ && this->token_matches(token) && this->center_matches(binary);
+        this->invalidate_prepared();
+        CV_Assert(valid);
+        validate_binary(binary);
+        const auto stride = this->prepare(binary.size());
+        this->scan_current<approximation, packed_scan, skip_single_pixel_holes,
+                           kMinimumPackedColumns>(binary.cols, skip_isolated, stride, accept);
     }
 
     template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
@@ -114,35 +191,122 @@ public:
     /// Example input is one row with its first eight bits set. Example output is its path.
     void for_each_packed(cv::Size size, const std::vector<std::uint64_t>& input, Consumer&& accept,
                          int seed_rows = std::numeric_limits<int>::max()) {
+        this->invalidate_prepared();
         static_assert(approximation == cv::CHAIN_APPROX_NONE ||
                       approximation == cv::CHAIN_APPROX_SIMPLE);
+        validate_packed(size, input, seed_rows);
+        const int words = (size.width + 63) / 64;
+        const auto stride = this->prepare(size);
+        this->expand_packed_rows(size, input, words);
+        const int scan_rows = std::min(size.height, seed_rows);
+        for (int y = 0; y < scan_rows; ++y)
+            this->scan_packed_input_row<approximation, skip_single_pixel_holes>(size, input, words,
+                                                                                y, stride, accept);
+    }
+
+private:
+    static void validate_size(cv::Size size) {
         CV_Assert(size.width > 0 && size.height > 0 && size.width <= 65536 &&
                   size.height <= 65536 &&
                   std::size_t(size.width) * size.height <=
                           static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    }
+    static void validate_binary(const cv::Mat& binary) {
+        CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
+                  binary.cols <= 65536 && binary.rows <= 65536 &&
+                  binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    }
+    static void validate_packed(cv::Size size, const std::vector<std::uint64_t>& input,
+                                int seed_rows) {
+        validate_size(size);
         const int words = (size.width + 63) / 64;
         CV_Assert(seed_rows >= 0 && input.size() == std::size_t(words) * size.height);
-        const auto stride = prepare(size);
-        this->expand_packed_rows(size, input, words);
-        const int scan_rows = std::min(size.height, seed_rows);
-        for (int y = 0; y < scan_rows; ++y) {
-            auto* pixels = padded_.ptr<std::uint8_t>(y + 1);
-            const auto* row = input.data() + std::size_t(y) * words;
-            std::uint64_t carry = 0;
-            for (int j = 0; j < words; ++j) {
-                const auto bits = row[j];
-                const auto crossings = bits ^ ((bits << 1) | carry);
-                visit_word<approximation, skip_single_pixel_holes>(y + 1, 1 + 64 * j, pixels, bits,
-                                                                   crossings, true, stride, accept);
-                carry = bits >> 63;
+    }
+    cv::Mat center() {
+        return this->padded_(cv::Rect(1, 1, this->padded_.cols - 2, this->padded_.rows - 2));
+    }
+    bool token_matches(const PreparedMaskToken& token) const {
+        return token.owner_ == this && token.generation_ == this->prepared_generation_;
+    }
+    bool center_matches(const cv::Mat& pixels) const {
+        if (this->padded_.empty())
+            return false;
+        return pixels.dims == 2 && pixels.type() == CV_8UC1 &&
+               pixels.size() == cv::Size(this->padded_.cols - 2, this->padded_.rows - 2) &&
+               pixels.data == this->padded_.ptr(1) + 1 && pixels.step[0] == this->padded_.step[0] &&
+               pixels.datastart == this->padded_.datastart;
+    }
+    template <cv::ContourApproximationModes approximation, bool packed_scan,
+              bool skip_single_pixel_holes, int kMinimumPackedColumns, class Consumer>
+    void scan_current(int width, bool skip_isolated, std::ptrdiff_t stride, Consumer& accept) {
+#if (defined(__aarch64__) && defined(__AARCH64EL__)) || CV_SSE2
+        if constexpr (packed_scan && (approximation == cv::CHAIN_APPROX_NONE || !CV_SSE2)) {
+            if (width >= kMinimumPackedColumns) {
+                this->trace_packed_rows<approximation, skip_single_pixel_holes>(skip_isolated,
+                                                                                stride, accept);
+                return;
             }
-            if (carry)
-                visit_word<approximation, skip_single_pixel_holes>(y + 1, size.width + 1, pixels, 0,
-                                                                   1, true, stride, accept);
+        }
+#endif
+        this->scan_rows<approximation, skip_single_pixel_holes>(skip_isolated, stride, accept);
+    }
+    template <cv::ContourApproximationModes approximation, class Consumer>
+    void visit_external(int row, int column, std::uint8_t* pixels, bool skip_isolated,
+                        std::ptrdiff_t stride, Consumer& accept) {
+        if (pixels[column] == kForeground) {
+            if (skip_isolated && isolated(pixels + column, stride))
+                pixels[column] = kVisitedRight;
+            else if (this->trace_one<approximation>(row, column, true))
+                accept(this->trace_);
         }
     }
+    template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
+              class Consumer>
+    void visit_hole(int row, int column, std::uint8_t* pixels, std::ptrdiff_t stride,
+                    Consumer& accept) {
+        if (pixels[column - 1] > kVisitedRight && row > 1 &&
+            !(skip_single_pixel_holes && mark_single_pixel_hole(pixels + column, stride)) &&
+            this->trace_one<approximation>(row, column - 1, false))
+            accept(this->trace_);
+    }
+    template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
+              class Consumer>
+    void scan_rows(bool skip_isolated, std::ptrdiff_t stride, Consumer& accept) {
+        for (int row = 1; row < this->padded_.rows - 1; ++row) {
+            auto* pixels = this->padded_.template ptr<std::uint8_t>(row);
+            for (int column = 1; column < this->padded_.cols - 1;) {
+                column = find_transition(pixels, this->padded_.cols, column, true);
+                if (column >= this->padded_.cols)
+                    break;
+                this->visit_external<approximation>(row, column, pixels, skip_isolated, stride,
+                                                    accept);
+                column = find_transition(pixels, this->padded_.cols, column + 1, false);
+                if (column >= this->padded_.cols)
+                    break;
+                this->visit_hole<approximation, skip_single_pixel_holes>(row, column, pixels,
+                                                                         stride, accept);
+            }
+        }
+    }
+    template <cv::ContourApproximationModes approximation, bool skip_single_pixel_holes,
+              class Consumer>
+    void scan_packed_input_row(cv::Size size, const std::vector<std::uint64_t>& input, int words,
+                               int y, std::ptrdiff_t stride, Consumer& accept) {
+        auto* pixels = this->padded_.template ptr<std::uint8_t>(y + 1);
+        const auto* row = input.data() + std::size_t(y) * words;
+        std::uint64_t carry = 0;
+        for (int j = 0; j < words; ++j) {
+            const auto bits = row[j];
+            const auto crossings = bits ^ ((bits << 1) | carry);
+            this->visit_word<approximation, skip_single_pixel_holes>(
+                    y + 1, 1 + 64 * j, pixels, bits, crossings, true, stride, accept);
+            carry = bits >> 63;
+        }
+        if (carry)
+            this->visit_word<approximation, skip_single_pixel_holes>(y + 1, size.width + 1, pixels,
+                                                                     0, 1, true, stride, accept);
+    }
 
-private:
     // Materialize occupancy as bytes for neighbor visits during contour tracing.
     // Mask the final store so the zero border remains intact on ragged rows.
 #if defined(__GNUC__) && defined(__x86_64__)
@@ -225,6 +389,7 @@ private:
     std::ptrdiff_t prepare(cv::Size size) {
         const cv::Size padded_size(size.width + 2, size.height + 2);
         if (this->padded_.size() != padded_size) {
+            this->invalidate_prepared();
             // Construct before replacing the old owner so failed allocation cannot retain an
             // uninitialized border with the requested shape.
             this->padded_ = cv::Mat(padded_size, CV_8UC1, cv::Scalar(0));
@@ -577,6 +742,9 @@ private:
         }
     }
 
+    std::uint64_t prepared_generation_ = 0;
+    bool prepared_writable_ = false;
+    bool prepared_ready_ = false;
     std::size_t run_perimeter_ = 0;
     cv::Mat padded_;
     std::array<std::ptrdiff_t, 16> offsets_{};

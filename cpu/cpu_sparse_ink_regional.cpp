@@ -3,7 +3,10 @@
 #include "cpu_detector.hpp"
 #include "cpu_registered_print.hpp"
 #include "cpu_sparse_ink_region.hpp"
+
 #include "grid_alignment.hpp"
+#include "square_tag_geometry.hpp"
+#include "square_tag_raster_bounds.hpp"
 #include "tag_codebook.hpp"
 
 #include <algorithm>
@@ -138,19 +141,15 @@ bool append_sharp_print(const cv::Mat& region, int reference, CpuResult& out) {
     if (hi - lo < 24 || reference - lo < 12)
         return false;
     const int threshold = static_cast<int>(lo + std::min((hi - lo) / 3., (reference - lo) / 2.));
-    int top = region.rows, bottom = -1, left = region.cols, right = -1;
+    square_tag::RasterBounds ink(region.size());
     for (int y = 0; y < region.rows; ++y) {
         const auto* row = region.ptr<uchar>(y);
-        for (int x = 0; x < region.cols; ++x) {
-            if (row[x] > threshold)
-                continue;
-            top = std::min(top, y);
-            bottom = y;
-            left = std::min(left, x);
-            right = std::max(right, x);
-        }
+        for (int x = 0; x < region.cols; ++x)
+            if (row[x] <= threshold)
+                ink.include(x, y);
     }
-    const int width = right - left + 1, height = bottom - top + 1;
+    const auto [left, top, width, height] = ink.rect();
+    const int right = left + width - 1, bottom = top + height - 1;
     if (left < 2 || top < 2 || right + 2 >= region.cols || bottom + 2 >= region.rows ||
         width < 14 || height < 14 || std::abs(width - height) > 2)
         return false;
@@ -196,10 +195,9 @@ bool append_sharp_print(const cv::Mat& region, int reference, CpuResult& out) {
     const auto match = tag::decode(region, quad, 28, 16, 2);
     if (match.id < 0)
         return false;
+    square_tag::orient_decoded_corners(quad, match.rotation);
     out.ids_.push_back(match.id);
-    auto& corners = out.corners_.emplace_back();
-    for (int j = 0; j < 4; ++j)
-        corners.push_back(quad[(j + 4 - match.rotation) % 4]);
+    out.corners_.emplace_back(quad.begin(), quad.end());
     return true;
 }
 
@@ -278,7 +276,7 @@ bool CpuSparseInkRegionalSearch::collect_regions(const cv::Mat& gray,
         return false;
     regions_.clear();
     for (const auto& contour : contours_) {
-        const auto bounds = cv::boundingRect(contour);
+        const auto bounds = square_tag::contour_bounds(contour);
         if (bounds.width < 2 || bounds.height < 2)
             continue;
         if (stride * std::max(bounds.width, bounds.height) > options.regional_maximum_side_px_ ||

@@ -39,6 +39,10 @@ The [four-detector replay](compare_video_quality.py) scores the experimental CPU
 
 Each comparison reports the exact reference-only locations, ID and rotation errors, stale outputs, first-appearance delays for labelled tracks, and corner RMSE on shared matches. For calibrated synthetic cameras it also groups results by incidence angle. An incompletely labelled recording has no assigned false-positive rate. The CPU throughput ratio comes from the original ordered NAPA/project pair. When an independent print control and the annotation source establish the pixel origin, pass `--label-origin pixel-center` or `pixel-corner` to obtain an additional normalized score alongside the raw score. [Conditions and scores](../../Benchmark.md)
 
+For CPU timing without annotations, omit `markers` and `partial_markers` from every frame.
+Use `markers: []` for a reviewed frame with no fully visible markers and record any visible
+partial markers in `partial_markers`. The scoring tools reject explicit null annotations.
+
 For the ArUco CPU detector, build `aruco3cuda_aruco_video_sequence` from
 `cpu/standalone`. Pass it to `compare_napa_cpu.py --native` with `--stride 0`.
 Select `--search aruco-video` for the general wrapper, `aruco-video-budgeted`

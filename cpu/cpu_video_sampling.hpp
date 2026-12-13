@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "square_tag_sampling.hpp"
+
 #include <opencv2/core.hpp>
 
 #include <algorithm>
@@ -98,6 +100,10 @@ inline bool sample_integer_motion_plane(const cv::Mat& image, cv::Size size, cv:
     if (image.cols % size.width || image.rows % size.height)
         return false;
     const int sx = image.cols / size.width, sy = image.rows / size.height;
+    if (sx == square_tag::kMotionSampleStride && sy == sx) {
+        square_tag::sample_motion_plane(image, {}, output);
+        return true;
+    }
     if (sx != 6 && sx != 8)
         return false;
     output.create(size, CV_8UC1);

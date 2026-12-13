@@ -2,6 +2,7 @@
 #include "cpu_dense_field_search.hpp"
 #include <algorithm>
 #include <stdexcept>
+#include "square_tag_geometry.hpp"
 
 #if defined(__aarch64__) && defined(__AARCH64EL__)
 #include <arm_neon.h>
@@ -171,8 +172,7 @@ bool CpuDenseFieldSearch::probe(const cv::Mat& gray) {
     int found = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& tile_box = tiles_[i].region;
-        const cv::Rect region = (tile_box + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) &
-                                cv::Rect({}, gray.size());
+        const cv::Rect region = square_tag::padded_region(tile_box, pad, {{}, gray.size()});
         const cv::Mat crop = gray(region);
         if (patch_contrast_ > 0 && !has_dark_patch(crop))
             continue;

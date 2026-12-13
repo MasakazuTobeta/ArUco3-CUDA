@@ -31,19 +31,13 @@ family::Detection draw_print(cv::Mat& frame, int id, cv::Point origin, int cell,
             0};
 }
 
-}  // namespace
-
-int main() {
-    auto invalid_config = family::ReturningViewConfig{};
-    invalid_config.guide_change_levels_ = -1;
-    try {
-        family::detail::ReturningViews invalid(invalid_config);
-        return 1;
-    } catch (const std::invalid_argument&) {
-    }
-    family::detail::ReturningViews reader(family::ReturningViewConfig{});
-    cv::Mat storage(725, 1300, CV_8U);
-    auto frame = storage(cv::Rect(7, 3, 1280, 720));
+void test_returning_view(cv::Size size, const family::ReturningViewConfig& config = {}) {
+    family::detail::ReturningViews reader(config);
+    cv::Mat storage(size.height + 5, size.width + 20, CV_8U);
+    auto frame = storage(cv::Rect(cv::Point(7, 3), size));
+    const auto position = [&](int x, int y) {
+        return cv::Point(x * size.width / 1280, y * size.height / 720);
+    };
     int published = 0;
     for (int step = 0; step < 36; ++step) {
         const int scene = step % 3;
@@ -52,9 +46,9 @@ int main() {
         std::vector<family::Detection> ordinary;
         if (cycle > 0 && cycle < 10)
             ordinary.push_back(draw_print(frame, (cycle <= 4 ? 27 : 72) + scene,
-                                          {214 + 160 * scene, 326}, 8, 23, 226));
+                                          position(214 + 160 * scene, 326), 8, 23, 226));
         if (scene == 2 && cycle >= 5 && cycle < 9)
-            draw_print(frame, 144, {894, 198 + 35 * scene}, 5, 119, 177);
+            draw_print(frame, 144, position(894, 198 + 35 * scene), 5, 119, 177);
         auto resolved = reader.acquire(frame);
         if (!resolved) {
             reader.supplement(frame, ordinary);
@@ -72,9 +66,29 @@ int main() {
     }
     reader.reset();
     frame.setTo(175);
-    if (reader.acquire(frame) || reader.acquire(frame(cv::Rect(0, 0, 1279, 720))))
+    if (reader.acquire(frame) || reader.acquire(frame(cv::Rect(0, 0, size.width - 1, size.height))))
         throw std::runtime_error("used history after a reset or on an unsupported shape");
     if (published != 3)
         throw std::runtime_error("missed a current brightening print on a returning view");
+}
+
+}  // namespace
+
+int main() {
+    auto invalid_config = family::ReturningViewConfig{};
+    invalid_config.guide_change_levels_ = -1;
+    try {
+        family::detail::ReturningViews invalid(invalid_config);
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
+
+    const cv::Size sizes[] = {{1152, 640}, {1280, 720}, {1408, 800}, {640, 1152}};
+    for (const auto size : sizes)
+        test_returning_view(size);
+
+    family::ReturningViewConfig equal_limits;
+    equal_limits.native_change_levels_ = equal_limits.guide_change_levels_;
+    test_returning_view(sizes[1], equal_limits);
     return 0;
 }

@@ -39,6 +39,23 @@ def load_observations(path, names, manifest_digest, allow_unbound=False):
     return records
 
 
+def has_reference_labels(scenes, label_status=None):
+    """A missing marker list denotes timing-only input. An explicit empty list is a label."""
+    coverage = {'markers' in scene for scene in scenes}
+    if len(coverage) > 1:
+        raise ValueError('mixed annotated and unannotated frames')
+    for scene in scenes:
+        if 'markers' not in scene:
+            if 'partial_markers' in scene:
+                raise ValueError(f"partial labels require an explicit marker list: {scene['name']}")
+            continue
+        if (label_status == 'unannotated' or scene.get('label_status') == 'unannotated' or
+                not isinstance(scene['markers'], list) or
+                not isinstance(scene.get('partial_markers', []), list)):
+            raise ValueError(f"reference annotations are unreviewed or invalid: {scene['name']}")
+    return coverage == {True}
+
+
 def marker_row(marker, key):
     corners = marker[key]
     if (type(marker["id"]) is not int or marker["id"] < 0 or len(corners) != 8
@@ -48,6 +65,8 @@ def marker_row(marker, key):
 
 
 def score(scenes, observations, executable):
+    if not has_reference_labels(scenes):
+        raise ValueError("scoring requires reference annotations")
     rows = []
     for scene in scenes:
         truth = scene["markers"]
@@ -105,7 +124,10 @@ def main():
     args = parser.parse_args()
     manifest_bytes = args.manifest.read_bytes()
     digest = hashlib.sha256(manifest_bytes).hexdigest()
-    scenes = json.loads(manifest_bytes)["scenes"]
+    reference = json.loads(manifest_bytes)
+    scenes = reference["scenes"]
+    if not has_reference_labels(scenes, reference.get("label_status")):
+        raise ValueError("scoring requires reference annotations")
     names = {s["name"] for s in scenes}
     if not scenes or len(names) != len(scenes):
         raise ValueError("empty or duplicate-scene manifest")

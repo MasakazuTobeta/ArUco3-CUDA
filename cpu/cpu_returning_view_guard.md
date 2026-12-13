@@ -6,7 +6,7 @@ Use verified changes of camera view to admit a current-frame marker search on or
 
 ## Scope
 
-The optional search applies to the local tag36h11 profile on quarter-scale guides with a 720-pixel source short side. Set `CpuTag36h11VideoOptions::returning_views_` to enable it. The benchmark selector is `aruco-video-returning-views`. Each detector instance owns its view history.
+The optional tag36h11 search uses quarter-scale guides. Source dimensions must be divisible by four. The guide short side must be 32–1024 pixels, and the source area must fit the configured limits. Set `CpuTag36h11VideoOptions::returning_views_` to enable it. The benchmark selector is `aruco-video-returning-views`. Each detector instance owns its view history.
 
 ## Current state
 

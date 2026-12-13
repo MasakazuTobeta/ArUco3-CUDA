@@ -41,12 +41,14 @@ add_library(aruco3cuda_cpu STATIC
   ../apriltag/small_cpu/small_tag_refinement.cpp
   ../src/dictionary/generated/dict_apriltag_36h11.cpp
   cpu_grid_refine.cpp
+  square_tag_optical_fit.cpp
   cpu_edge_regions.cpp
   cpu_component_candidates.cpp
   cpu_grouping.cpp
   cpu_contours.cpp
   cpu_sparse_pyramid.cpp
   cpu_threshold.cpp
+  cpu_prepared_threshold.cpp
   ../hybrid/cpu_candidates.cpp
   ../src/core/config.cpp
   ../src/core/status.cpp)

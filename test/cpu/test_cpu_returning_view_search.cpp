@@ -64,10 +64,19 @@ TEST(ReturningViewSearch, RejectsInvalidBoundsAndPreservesResultOnUnsupportedVie
     detail::CpuReturningViewSearch search;
     CpuResult result;
     result.ids_ = {42};
-    cv::Mat other(768, 1024, CV_8UC1, cv::Scalar(190));
-    EXPECT_FALSE(search.supports(other));
-    EXPECT_FALSE(search.detect(other, true, result));
-    EXPECT_EQ(result.ids_, (std::vector<int>{42}));
+    const cv::Mat full(768, 1024, CV_8UC1, cv::Scalar(190));
+    EXPECT_TRUE(search.supports(full));
+    const cv::Mat unsupported[] = {
+            full.colRange(0, 1023),
+            full.rowRange(0, 560),
+            cv::Mat(1024, 1200, CV_8UC1),
+            cv::Mat(124, 4900, CV_8UC1),
+    };
+    for (const auto& image : unsupported) {
+        EXPECT_FALSE(search.supports(image));
+        EXPECT_FALSE(search.detect(image, true, result));
+        EXPECT_EQ(result.ids_, (std::vector<int>{42}));
+    }
 }
 
 TEST(ReturningViewSearch, ValidatesNativeGuideWordLimits) {

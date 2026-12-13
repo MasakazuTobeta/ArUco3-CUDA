@@ -65,7 +65,7 @@ TEST(CpuStationaryField, SamplesCentralPixelsExactlyAtVectorBoundaries) {
         const auto view = source(cv::Rect(5, 4, 4 * cols, 24));
         cv::Mat storage(10, cols + 9, CV_8UC1, cv::Scalar(218));
         auto guide = storage(cv::Rect(3, 2, cols, 6));
-        apriltag_small_cpu::detail::sample_area4(view, guide);
+        square_tag::sample_area4(view, guide);
         auto expected = cv::Mat(storage.size(), CV_8UC1, cv::Scalar(218));
         for (int y = 0; y < guide.rows; ++y) {
             const auto* a = view.ptr<uchar>(4 * y + 1);
@@ -77,6 +77,9 @@ TEST(CpuStationaryField, SamplesCentralPixelsExactlyAtVectorBoundaries) {
         }
         EXPECT_EQ(cv::norm(storage, expected, cv::NORM_INF), 0.);
     }
+    cv::Mat guide(4, 4, CV_8UC1);
+    square_tag::sample_area4(cv::Mat(9, 3, CV_8UC1), guide);
+    EXPECT_TRUE(guide.empty());
 }
 
 TEST(CpuStationaryField, ResolvesPaperOverTextureAndPreservesIndependentInk) {

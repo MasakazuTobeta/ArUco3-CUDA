@@ -50,10 +50,7 @@ bool decode_single_crop(const cv::Mat& gray, const cv::Mat& mask, int step,
     const auto decoded = tag::decode(gray, corners, 23, 9, 2);
     if (decoded.id < 0)
         return false;
-    apriltag_small_cpu::Detection detection{decoded.id, {}, decoded.distance};
-    for (int i = 0; i < 4; ++i)
-        detection.corners_px_[i] = corners[(i + 4 - decoded.rotation) % 4];
-    tags.push_back(detection);
+    tags.push_back(tag::ordered_detection(corners, decoded));
     return true;
 }
 

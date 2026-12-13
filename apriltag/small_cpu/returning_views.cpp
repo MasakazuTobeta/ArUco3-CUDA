@@ -1,205 +1,149 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "returning_views.hpp"
+#include "regional_detection.hpp"
 
 #include "binary_median.hpp"
 #include "cpu_returning_view_guard.hpp"
 #include "cpu_returning_view_guide.hpp"
 #include "grid_alignment.hpp"
 #include "guide_average.hpp"
+#include "square_tag_geometry.hpp"
 #include "tag_codebook.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
-class ChangedViewPrints {
+Config residual_config(const ReturningViewConfig& options) {
+    Config config;
+    config.minimum_contrast_ = options.minimum_payload_contrast_;
+    config.maximum_corrected_bits_ = 0;
+    return config;
+}
+
+class ChangedViewRegions {
 public:
+    explicit ChangedViewRegions(const ReturningViewConfig& options)
+        : options_(options), reader_(residual_config(options)) {}
+
     void reset() noexcept { slots_ = {}; }
     void observe(const cv::Mat& gray, int slot, std::uint64_t gen, bool empty) {
         if (slot < 0)
             return;
         auto& entry = slots_[slot];
-        if (entry.gen != gen || entry.image.size() != gray.size()) {
-            gray.copyTo(entry.image);
+        if (entry.gen != gen || entry.size_ != gray.size()) {
+            entry.size_ = {};
+            if (!this->guide_proves_native_change())
+                gray.copyTo(entry.image);
             average_gray4x4(gray, entry.guide);
             entry.gen = gen;
             entry.empty = empty;
+            entry.size_ = gray.size();
         }
     }
-    std::vector<Detection> find(const cv::Mat& gray, int slot, std::uint64_t gen,
-                                const std::vector<Detection>& known,
-                                const ReturningViewConfig& config, bool* complete = nullptr) {
+    void append(const cv::Mat& gray, int slot, std::uint64_t gen, std::vector<Detection>& tags) {
+        if (this->matches_reference(gray.size(), slot, gen))
+            this->read_changed_guides(gray, this->slots_[slot], tags);
+    }
+
+    std::optional<std::vector<Detection>> resolve(const cv::Mat& gray, int slot,
+                                                  std::uint64_t gen) {
+        if (!this->matches_reference(gray.size(), slot, gen) || !this->slots_[slot].empty)
+            return std::nullopt;
         std::vector<Detection> found;
-        if (complete)
-            *complete = false;
-        if (slot < 0 || slots_[slot].gen != gen || slots_[slot].image.size() != gray.size())
-            return found;
-        const auto& entry = slots_[slot];
-        if (complete && !entry.empty)
-            return found;
-        average_gray4x4(gray, guide_);
-        cv::absdiff(guide_, entry.guide, delta_);
-        cv::threshold(delta_, mask_, config.guide_change_levels_, 255, cv::THRESH_BINARY);
-        median_binary3(mask_, clean_);
-        if (cv::countNonZero(clean_) > .13 * clean_.total())
-            return found;
-        cv::findContours(clean_, guides_, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-        if (guides_.size() > static_cast<std::size_t>(config.maximum_changed_regions_))
-            return found;
-        for (const auto& contour : guides_) {
-            const auto box = cv::boundingRect(contour);
-            if (std::min(box.width, box.height) < 4 || std::max(box.width, box.height) > 36)
-                continue;
-            auto area = cv::Rect(box.x * 4 - 14, box.y * 4 - 14, box.width * 4 + 28,
-                                 box.height * 4 + 28) &
-                        cv::Rect({}, gray.size());
-            if (std::any_of(known.begin(), known.end(), [&](const auto& t) {
-                    auto b = cv::boundingRect(t.corners_px_);
-                    return (b & area).area() > .65 * std::min(b.area(), area.area());
-                }))
-                continue;
-            cv::absdiff(gray(area), entry.image(area), local_);
-            cv::threshold(local_, local_mask_, config.native_change_levels_, 255,
-                          cv::THRESH_BINARY);
-            cv::morphologyEx(local_mask_, local_mask_, cv::MORPH_CLOSE, close_kernel_);
-            cv::findContours(local_mask_, patches_, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-            if (!patches_.empty())
-                cv::subtract(cv::Scalar::all(255), local_, inverse_);
-            for (const auto& c : patches_) {
-                const auto bounds = cv::boundingRect(c);
-                if (std::min(bounds.width, bounds.height) < 16 ||
-                    std::max(bounds.width, bounds.height) > 136)
-                    continue;
-                std::vector<cv::Point> hull;
-                cv::convexHull(c, hull);
-                std::vector<cv::Point> corners;
-                cv::approxPolyDP(hull, corners, .038 * cv::arcLength(hull, true), true);
-                if (corners.size() != 4 || cv::contourArea(corners) < .5 * bounds.area())
-                    continue;
-                if (cv::contourArea(corners, true) < 0)
-                    std::reverse(corners.begin(), corners.end());
-                Quad q;
-                for (int i = 0; i < 4; ++i)
-                    q[i] = corners[i];
-                const auto old = q;
-                if (!refine_quad(inverse_, q, true))
-                    q = old;
-                for (auto& t : q)
-                    t += Point(area.tl());
-                auto code = decode_inside(gray, q, config.minimum_payload_contrast_);
-                if (code.id < 0) {
-                    // The difference silhouette can include the white paper margin.
-                    const auto center = (q[0] + q[1] + q[2] + q[3]) * .25F;
-                    const auto initial = q;
-                    for (float scale : {.83F, .9F, .75F}) {
-                        q = initial;
-                        for (auto& t : q)
-                            t = center + (t - center) * scale;
-                        const auto raw = q;
-                        if (!try_fit_sharp_border(gray, q) && !refine_quad(gray, q, true))
-                            q = raw;
-                        code = decode_inside(gray, q, config.minimum_payload_contrast_);
-                        if (code.id >= 0)
-                            break;
-                    }
-                }
-                if (code.id < 0)
-                    continue;
-                std::rotate(q.begin(), q.begin() + (4 - code.rotation) % 4, q.end());
-                auto t = Detection{code.id, q, code.distance};
-                auto fit = t;
-                if (try_align_sharp_grid(gray, fit)) {
-                    const auto confirm =
-                            decode_inside(gray, fit.corners_px_, config.minimum_payload_contrast_);
-                    if (confirm.id == t.id_ && confirm.rotation == 0) {
-                        fit.corrected_bits_ = confirm.distance;
-                        t = fit;
-                    }
-                }
-                if (std::none_of(known.begin(), known.end(),
-                                 [&](auto& prior) {
-                                     return same_print_location(t.corners_px_, prior.corners_px_);
-                                 }) &&
-                    std::none_of(found.begin(), found.end(), [&](auto& prior) {
-                        return same_print_location(t.corners_px_, prior.corners_px_);
-                    }))
-                    found.push_back(t);
-            }
-        }
-        if (complete) {
-            *complete = true;
-            for (const auto& contour : guides_) {
-                const auto bounds = cv::boundingRect(contour);
-                if (bounds.area() <= 2)
-                    continue;
-                const cv::Rect source(bounds.x * 4, bounds.y * 4, bounds.width * 4,
-                                      bounds.height * 4);
-                const bool resolved = std::any_of(found.begin(), found.end(), [&](const auto& t) {
-                    const auto edge =
-                            cv::boundingRect(t.corners_px_) + cv::Size(24, 24) - cv::Point(12, 12);
-                    return (source & edge).area() >= .9 * source.area();
-                });
-                if (!resolved) {
-                    *complete = false;
-                    break;
-                }
-            }
-        }
+        if (!this->read_changed_guides(gray, this->slots_[slot], found) ||
+            !this->guides_resolved(found))
+            return std::nullopt;
         return found;
     }
 
 private:
-    // An entrant can brighten its background. Sample the full dark rim and
-    // word in the current image rather than requiring a dark difference.
-    static Decode decode_inside(const cv::Mat& gray, const Quad& q, float minimum_contrast) {
-        Projection p;
-        if (!project(q, p))
-            return {};
-        constexpr std::size_t rim_sites = 28;
-        std::array<float, rim_sites> rim;
-        std::array<float, 36> values;
-        std::size_t j = 0, k = 0;
-        for (int y = 0; y < 8; ++y)
-            for (int x = 0; x < 8; ++x) {
-                auto v = p.sample(gray, (x + .5F) / 8, (y + .5F) / 8);
-                if (v < 0)
-                    return {};
-                if (!x || !y || x == 7 || y == 7)
-                    rim[j++] = v;
-                else
-                    values[k++] = v;
-            }
-        std::sort(rim.begin(), rim.end());
-        auto ordered = values;
-        std::sort(ordered.begin(), ordered.end());
-        const auto dark = rim[14], bright = ordered[32];
-        if (bright - dark < minimum_contrast || rim[23] - dark > .28F * (bright - dark))
-            return {};
-        const float threshold = .5F * (dark + bright);
-        MarkerCode word = 0;
-        int near = 0;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            word |= MarkerCode(values[i] > threshold) << i;
-            near += std::abs(values[i] - threshold) < .13F * (bright - dark);
-        }
-        if (near > 4)
-            return {};
-        const auto [idx, distance] = CodeIndex::match(word, 0);
-        if (idx < 0)
-            return {};
-        return {idx / 4, idx % 4, distance, true};
-    }
+    static constexpr int kGuideCellPx = 4;
+    static constexpr int kRegionPaddingPx = 14;
+    static_assert(kRegionPaddingPx >= kGuideCellPx);
+
     struct View {
         cv::Mat image, guide;
+        cv::Size size_;
         std::uint64_t gen = 0;
         bool empty = false;
     };
+
+    bool matches_reference(cv::Size size, int slot, std::uint64_t gen) const {
+        return slot >= 0 && this->slots_[slot].gen == gen && this->slots_[slot].size_ == size;
+    }
+
+    bool guide_proves_native_change() const {
+        // A positive median output has a threshold witness at most one guide
+        // cell away. The padded crop contains that entire source block.
+        // Rounding two block means can add at most one level to an integer
+        // bound on their native pixel differences.
+        return this->options_.guide_change_levels_ > this->options_.native_change_levels_;
+    }
+
+    bool read_changed_guides(const cv::Mat& gray, const View& reference,
+                             std::vector<Detection>& tags) {
+        average_gray4x4(gray, guide_);
+        cv::absdiff(guide_, reference.guide, delta_);
+        cv::threshold(delta_, mask_, this->options_.guide_change_levels_, 255, cv::THRESH_BINARY);
+        median_binary3(mask_, clean_);
+        if (cv::countNonZero(clean_) > .13 * clean_.total())
+            return false;
+        cv::findContours(clean_, guides_, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (guides_.size() > static_cast<std::size_t>(this->options_.maximum_changed_regions_))
+            return false;
+        // Only detections present before the search can rule out searching a guide.
+        const auto known_count = static_cast<std::ptrdiff_t>(tags.size());
+        for (const auto& contour : guides_) {
+            const auto box = cv::boundingRect(contour);
+            if (std::min(box.width, box.height) < 4 || std::max(box.width, box.height) > 36)
+                continue;
+            const cv::Rect source(box.tl() * kGuideCellPx, box.size() * kGuideCellPx);
+            const auto area =
+                    square_tag::padded_region(source, kRegionPaddingPx, cv::Rect({}, gray.size()));
+            if (std::any_of(tags.begin(), tags.begin() + known_count, [&](const auto& t) {
+                    auto b = cv::boundingRect(t.corners_px_);
+                    return (b & area).area() > .65 * std::min(b.area(), area.area());
+                }))
+                continue;
+            find_in_region(gray, reference.image, area, tags);
+        }
+        return true;
+    }
+
+    void find_in_region(const cv::Mat& gray, const cv::Mat& reference, cv::Rect area,
+                        std::vector<Detection>& tags) {
+        if (this->guide_proves_native_change() ||
+            cv::norm(gray(area), reference(area), cv::NORM_INF) >
+                    this->options_.native_change_levels_)
+            append_distinct_prints(tags, detect_region(this->reader_, gray, area));
+    }
+
+    bool guides_resolved(const std::vector<Detection>& found) const {
+        for (const auto& contour : guides_) {
+            const auto bounds = cv::boundingRect(contour);
+            if (bounds.area() <= 2)
+                continue;
+            const cv::Rect source(bounds.x * 4, bounds.y * 4, bounds.width * 4, bounds.height * 4);
+            const bool resolved = std::any_of(found.begin(), found.end(), [&](const auto& t) {
+                const auto edge =
+                        cv::boundingRect(t.corners_px_) + cv::Size(24, 24) - cv::Point(12, 12);
+                return (source & edge).area() >= .9 * source.area();
+            });
+            if (!resolved)
+                return false;
+        }
+        return true;
+    }
+
+    const ReturningViewConfig& options_;
+    Detector reader_;
     std::array<View, 4> slots_;
-    cv::Mat guide_, delta_, mask_, clean_, local_, local_mask_, inverse_;
-    const cv::Mat close_kernel_ = cv::Mat::ones(3, 3, CV_8U);
-    std::vector<std::vector<cv::Point>> guides_, patches_;
+    cv::Mat guide_, delta_, mask_, clean_;
+    std::vector<std::vector<cv::Point>> guides_;
 };
 Config crop_config() {
     Config config;
@@ -210,14 +154,6 @@ Config crop_config() {
     return config;
 }
 
-void append_new(std::vector<Detection>& tags, const std::vector<Detection>& reads) {
-    for (const auto& read : reads) {
-        if (std::none_of(tags.begin(), tags.end(), [&](const auto& known) {
-                return same_print_location(known.corners_px_, read.corners_px_);
-            }))
-            tags.push_back(read);
-    }
-}
 }  // namespace
 
 class ReturningViews::Impl {
@@ -229,14 +165,9 @@ public:
                  [this](const cv::Mat& image, bool, std::vector<Detection>& result) {
                      result = this->reader_.detect(image);
                      return true;
-                 }) {
-        auto valid_delta = [](int n) { return n > 0 && n <= 255; };
-        if (config.maximum_declines_ < 1 || config.maximum_declines_ > 32 ||
-            config.retry_visits_ < 0 || config.retry_visits_ > 127 ||
-            config.maximum_changed_regions_ < 1 || config.maximum_changed_regions_ > 128 ||
-            !valid_delta(config.guide_change_levels_) ||
-            !valid_delta(config.native_change_levels_) ||
-            !(config.minimum_payload_contrast_ > 0.F && config.minimum_payload_contrast_ <= 255.F))
+                 }),
+          residual_(config) {
+        if (!valid_options(config))
             throw std::invalid_argument("invalid AprilTag returning view limits");
     }
 
@@ -262,32 +193,83 @@ public:
         if (this->guard_.image_size() != gray.size())
             this->reset();
 
-        using Decision = cpu::detail::CpuReturningViewGuard::Decision;
         const auto decision = this->guard_.observe(gray);
+        auto& budget = this->visit_budget(decision);
+        this->inspect_residual_ = budget.certified_;
+        if (auto residual = this->try_residual(gray, budget))
+            return residual;
+        if (!budget.accept_guide(decision != Decision::ordinary))
+            return std::nullopt;
+        return this->acquire_guided(gray, budget, decision);
+    }
+
+    void supplement(const cv::Mat& gray, std::vector<Detection>& tags) {
+        if (!this->guide_.supports(gray))
+            return;
+        append_distinct_prints(tags, this->early_);
+        const int slot = this->guard_.slot();
+        const auto generation = this->guard_.generation();
+        if (this->inspect_residual_) {
+            for (auto& detection : tags) {
+                auto aligned = detection;
+                if (!try_align_sharp_grid(gray, aligned))
+                    continue;
+                const auto verified = verify_payload(gray, aligned.corners_px_, aligned.id_, 22, 8,
+                                                     std::max(1, detection.corrected_bits_));
+                if (verified) {
+                    aligned.corrected_bits_ = *verified;
+                    detection = aligned;
+                }
+            }
+            this->residual_.append(gray, slot, generation, tags);
+        }
+        this->residual_.observe(gray, slot, generation, tags.empty());
+        this->guard_.record(gray, tags, true);
+    }
+
+private:
+    static bool valid_options(const ReturningViewConfig& config) {
+        const auto in_range = [](auto value, auto low, auto high) {
+            return value >= low && value <= high;
+        };
+        return in_range(config.maximum_declines_, 1, 32) &&
+               in_range(config.retry_visits_, 0, 127) &&
+               in_range(config.maximum_changed_regions_, 1, 128) &&
+               in_range(config.guide_change_levels_, 1, 255) &&
+               in_range(config.native_change_levels_, 1, 255) &&
+               config.minimum_payload_contrast_ > 0.F && config.minimum_payload_contrast_ <= 255.F;
+    }
+
+    struct Visit {
+        std::uint64_t generation_ = 0;
+        int failures_ = 0;
+        int skip_ = 0;
+        bool certified_ = false;
+        bool quick_ = false;
+
+        bool accept_guide(bool eligible) {
+            if (this->skip_ == 0)
+                return eligible;
+            --this->skip_;
+            return false;
+        }
+
+        bool should_try_regions() const {
+            return this->skip_ > 0 || this->failures_ > 0 || this->quick_;
+        }
+    };
+    using Decision = cpu::detail::CpuReturningViewGuard::Decision;
+
+    Visit& visit_budget(Decision decision) {
         auto& budget = this->visits_[this->guard_.slot()];
         if (budget.generation_ != this->guard_.generation())
             budget = {this->guard_.generation(), 0, 0, false, false};
         budget.certified_ |= decision != Decision::ordinary;
-        this->inspect_residual_ = budget.certified_;
-        if (this->inspect_residual_ &&
-            (budget.skip_ > 0 || budget.failures_ > 0 || budget.quick_)) {
-            bool complete = false;
-            auto residual =
-                    this->residual_.find(gray, this->guard_.slot(), this->guard_.generation(), {},
-                                         this->options_, &complete);
-            if (complete) {
-                this->guard_.record(gray, residual, false);
-                budget.quick_ = true;
-                return residual;
-            }
-            budget.quick_ = false;
-        }
-        if (budget.skip_ > 0) {
-            --budget.skip_;
-            return std::nullopt;
-        }
-        if (decision == Decision::ordinary)
-            return std::nullopt;
+        return budget;
+    }
+
+    std::optional<std::vector<Detection>> acquire_guided(const cv::Mat& gray, Visit& budget,
+                                                         Decision decision) {
         const bool tentative = decision == Decision::early_view;
         std::vector<Detection> current;
         if (!this->guide_.detect(gray, decision != Decision::known_view, current,
@@ -307,44 +289,23 @@ public:
         return current;
     }
 
-    void supplement(const cv::Mat& gray, std::vector<Detection>& tags) {
-        if (!this->guide_.supports(gray))
-            return;
-        append_new(tags, this->early_);
-        const int slot = this->guard_.slot();
-        const auto generation = this->guard_.generation();
-        if (this->inspect_residual_) {
-            for (auto& detection : tags) {
-                auto aligned = detection;
-                if (!try_align_sharp_grid(gray, aligned))
-                    continue;
-                const auto verified = verify_payload(gray, aligned.corners_px_, aligned.id_, 22, 8,
-                                                     std::max(1, detection.corrected_bits_));
-                if (verified) {
-                    aligned.corrected_bits_ = *verified;
-                    detection = aligned;
-                }
-            }
-            append_new(tags, this->residual_.find(gray, slot, generation, tags, this->options_));
-        }
-        this->residual_.observe(gray, slot, generation, tags.empty());
-        this->guard_.record(gray, tags, true);
+    std::optional<std::vector<Detection>> try_residual(const cv::Mat& gray, Visit& budget) {
+        if (!this->inspect_residual_ || !budget.should_try_regions())
+            return std::nullopt;
+        auto current =
+                this->residual_.resolve(gray, this->guard_.slot(), this->guard_.generation());
+        budget.quick_ = current.has_value();
+        if (current)
+            this->guard_.record(gray, *current, false);
+        return current;
     }
 
-private:
-    struct Visit {
-        std::uint64_t generation_ = 0;
-        int failures_ = 0;
-        int skip_ = 0;
-        bool certified_ = false;
-        bool quick_ = false;
-    };
     ReturningViewConfig options_;
     Detector reader_;
     cpu::detail::ReturningViewGuide guide_;
     cpu::detail::CpuReturningViewGuard guard_{cpu::CpuReturningViewGuardOptions{}};
     std::array<Visit, 4> visits_;
-    ChangedViewPrints residual_;
+    ChangedViewRegions residual_;
     bool inspect_residual_ = false;
     std::vector<Detection> early_;
 };

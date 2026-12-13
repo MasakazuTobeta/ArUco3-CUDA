@@ -8,9 +8,10 @@ marker’s ID, orientation and corners.
 
 ## Scope
 
-The optional reader accepts Gray8 images with a 720-pixel short side, both
-dimensions divisible by four, and 600,000–1,200,000 pixels by default. It
-accepts pitched input. The video detector runs ordinary acquisition on
+The optional reader accepts pitched Gray8 images when both dimensions
+are divisible by four and the source area falls within the configured
+range of 600,000–1,200,000 pixels by default. Its quarter-scale guide
+must have a short side of 32–1024 pixels. The video detector runs ordinary acquisition on
 unsupported frames and whenever the reader declines. The reader has its own
 contrast thresholds and work limits. [Options](cpu_returning_view_search.hpp) ·
 [View admission and invalidation](cpu_returning_view_guard.md)
@@ -38,7 +39,9 @@ contrast thresholds and work limits. [Options](cpu_returning_view_search.hpp) ·
   A speculative early read never becomes the complete reference for a later
   visit.
 
-For the current guide, NEON and AVX2 pack four adjacent 16-pixel tiles into
+For single-threaded guides, NEON and AVX2 compute the exact 4×4 average
+when their runtime checks pass, with nearest-even rounding for complete
+blocks. NEON and AVX2 also pack four adjacent 16-pixel tiles into
 one 64-bit threshold mask per row. Each tile keeps its own cutoff, and a
 negative cutoff selects no pixels. A partial word uses the existing tile
 loop. The separate change mask preserves the 3×3 median’s replicated edges.
@@ -53,5 +56,5 @@ ordinary acquisition.
 
 ## Open questions
 
-Accuracy on returning views at other guide reductions remains unmeasured.
+Accuracy across the supported source sizes still needs field measurements.
 Frame-varying noise can still obscure low-contrast 24–28 px markers.

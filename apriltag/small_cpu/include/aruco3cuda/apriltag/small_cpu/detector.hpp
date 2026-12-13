@@ -124,7 +124,7 @@ struct BorderConfig {
     int grid_refinement_passes_ = 2;
     /// Restrict the preliminary grid fit to candidates with payload errors.
     bool fit_only_corrected_candidates_ = false;
-    /// Use packed border tracing and retain OpenCV RETR_LIST candidate order.
+    /// Legacy tracing preference. Border proposals use the common RETR_LIST scan.
     bool packed_contours_ = false;
     /// Stop after a verified grid update moves every guide corner by at most this distance.
     float refinement_convergence_px_ = 0.F;
@@ -161,6 +161,23 @@ struct Config {
     std::optional<BorderConfig> border_;
     /// Set for ordered video frames. Call reset before starting a new sequence.
     std::optional<RecoveryConfig> recovery_;
+    /// Odd local-midrange contour window on the stride-2 grid, 3 to 31. Zero disables retry.
+    int native_local_window_samples_ = 3;
+    /// Gray levels subtracted from the local midpoint, from 0 to 127.
+    int native_local_offset_ = 5;
+    /// Refit native detections against visible transitions and verify the oriented payload.
+    bool refine_native_grid_ = true;
+    /// Use local contours when dark and midtone samples both exceed this percentage.
+    int native_maximum_mixed_percent_ = 10;
+    /// Source-edge seed expansion/contraction radius on the stride-2 sample grid, 0 to 4.
+    /// Seed scaling radius in proposal samples, relative to the first edge.
+    /// Zero disables retries. The edge fitter retains its own displacement limits.
+    int native_edge_retry_radius_samples_ = 2;
+    /// Retry when the shortest edge spans at most this many samples per cell, 0 to 8.
+    int native_edge_retry_maximum_cell_samples_ = 2;
+    /// Corner-seed displacement in cells after an ordinary grid fit fails, from 0 to 2.
+    /// Zero disables retry. Each corrected tag tests at most eight current-image seeds.
+    float native_grid_retry_radius_cells_ = 1.F;
 };
 
 /// Synchronous host result, with clockwise corners in OpenCV's canonical order.
@@ -176,6 +193,7 @@ namespace detail {
 class AutomaticSearch;
 class BorderSearch;
 class EnteringStripSearch;
+class LargeBoardSearch;
 class NoisyPrintSearch;
 }  // namespace detail
 
@@ -212,10 +230,13 @@ private:
     std::optional<Detection> recover_translated(const cv::Mat& gray, const Detection& last,
                                                 cv::Point translation) const;
     friend class detail::EnteringStripSearch;
+    friend class detail::LargeBoardSearch;
     friend class detail::NoisyPrintSearch;
     std::vector<Detection> decode_sampled_contours(
             const cv::Mat& gray, const std::vector<std::vector<cv::Point>>& contours);
     std::vector<Detection> detect_native_with_threshold(const cv::Mat& gray, int threshold);
+    void append_native_exposures(const cv::Mat& gray, const std::array<int, 3>& thresholds,
+                                 std::vector<Detection>& tags);
     class Impl;
     class Recovery;
     std::unique_ptr<Impl> impl_;

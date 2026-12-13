@@ -111,70 +111,26 @@ On camera cuts the project was faster in 217/217 pairs and recovered 286/292 lab
 
 ### AprilTag
 
-#### CPU
+#### CPU benchmark
 
-Four-thread results on a 16-frame 3840×2160 `tag36h11` sequence with
-0, 1, 4, or 12 tags per frame. The reference is OpenCV 4.14.0 with
-`CORNER_REFINE_APRILTAG`. Both detectors process host grayscale images and
-return host detections.
+Median detector-call FPS on one pinned CPU core per host. The inputs are 720p
+camera cuts and fixed 4K video. Single image uses the full-frame detector.
+No history resets video state before each frame. Ordered resets it before
+each traversal. NAPA 0.6.1 uses a 22 px minimum tag side.
 
-| CPU host | OpenCV p50 (ms) | Project CPU p50 (ms) | Throughput, OpenCV → project (FPS) |
-| --- | ---: | ---: | ---: |
-| DGX Spark | 95.214 | 37.735 | 10.49 → 26.44 |
-| Jetson AGX Orin | 154.667 | 39.367 | 6.47 → 25.31 |
-| Jetson AGX Thor | 107.938 | 22.105 | 9.22 → 43.40 |
-| Xeon w7-3565X | 106.559 | 44.614 | 9.37 → 22.35 |
-| Core i9-12900KS | 86.658 | 34.550 | 11.53 → 28.98 |
-| Core Ultra 7 265 | 189.049 | 42.561 | 5.31 → 23.48 |
-
-[CPU benchmark details, including one-thread results](docs/measurements/2026-11-19-performance-refresh/README.md#apriltag-cpu-at-4k)
-
-**Single images vs. ordered video, one CPU core per host.** All routes
-process the same predecoded `tag36h11` frames. “Single image” uses the
-project's experimental `Detector`. “No history” resets `VideoDetector` before
-every frame. Ordered mode retains history within each traversal. OpenCV 4.14.0
-uses native-resolution AprilTag detection. Values are median per-frame
-detector-call latencies (p50) in milliseconds. Lower is better.
-
-| CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
+| CPU host | 720p NAPA | 720p single image | 720p no history | 720p ordered | 4K NAPA | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DGX Spark | 42.185 | 0.842 | 0.165 | 0.123 | 35.511 | 1.197 | 0.769 | 0.781 |
-| Jetson AGX Orin | 107.260 | 2.094 | 0.606 | 0.448 | 67.484 | 4.293 | 2.660 | 2.666 |
-| Jetson AGX Thor | 71.947 | 1.384 | 0.331 | 0.220 | 51.782 | 1.887 | 1.334 | 1.358 |
-| Xeon w7-3565X | 48.807 | 1.018 | 0.225 | 0.153 | 52.589 | 1.995 | 1.101 | 1.091 |
-| Core i9-12900KS | 44.914 | 0.906 | 0.220 | 0.145 | 37.730 | 1.371 | 0.689 | 0.682 |
-| Core Ultra 7 265 | 41.746 | 0.846 | 0.218 | 0.140 | 140.663 | 1.360 | 0.667 | 0.668 |
+| DGX Spark | 5,897.2 | 2,136.9 | 1,899.3 | 6,016.9 | 406.1 | 210.0 | 110.3 | 1,044.6 |
+| Jetson Orin NX | 1,732.8 | 704.2 | 577.9 | 1,667.0 | 128.4 | 70.5 | 37.6 | 305.5 |
+| Jetson AGX Orin | 1,860.5 | 778.3 | 631.4 | 1,766.2 | 139.6 | 77.0 | 40.8 | 328.8 |
+| Jetson AGX Thor | 3,154.7 | 1,243.7 | 1,015.2 | 3,203.0 | 237.6 | 116.5 | 68.0 | 602.0 |
+| Xeon w7-3565X | 4,293.3 | 1,333.4 | 1,463.9 | 4,291.8 | 287.3 | 136.4 | 89.9 | 709.3 |
+| Core i9-12900KS | 5,231.8 | 1,475.6 | 1,705.7 | 5,205.7 | 340.7 | 145.2 | 99.0 | 935.9 |
+| Core Ultra 7 265 | 5,744.6 | 1,596.3 | 1,877.8 | 5,565.8 | 378.4 | 152.5 | 103.5 | 978.5 |
 
-On all six hosts, the video detector lowered median latency versus the
-single-image detector even without history. Using history lowered p50
-further on the 72-frame 720p motion input, but not consistently on the 32
-independently rendered 4K frames. The p50 does not capture the long
-OpenCV calls on the 4K checkerboard.
-[Throughput, tail latency, detection quality and conditions](Benchmark.md#single-images-vs-ordered-video)
-
-#### Ordered tag36h11 video against NAPA
-
-On nine workloads across seven CPU hosts, the native AprilTag detector had
-higher one-core median throughput than NAPA 0.6.1 in all 63 comparisons. It
-recovered all 120 labeled positions on the fixed-camera 4K input and 47/47
-on the photographic field.
-
-| CPU host | Locked 4K, project FPS | Locked 4K, NAPA FPS | Workloads faster than NAPA |
-| --- | ---: | ---: | ---: |
-| DGX Spark | 828 | 401 | 9/9 |
-| Jetson Orin NX | 251 | 130 | 9/9 |
-| Jetson AGX Orin | 266 | 140 | 9/9 |
-| Jetson AGX Thor | 462 | 237 | 9/9 |
-| Xeon w7-3565X | 545 | 288 | 9/9 |
-| Core i9-12900KS | 736 | 344 | 9/9 |
-| Core Ultra 7 265 | 798 | 380 | 9/9 |
-
-A broader 96-workload replay on DGX Spark showed a higher median FPS in 75
-workloads. The Core Ultra FRC events margin was inconclusive in repeated
-runs. The detector retained the previous release’s labeled detections.
-Shared corner RMSE increased relative to the release on 29 workloads in
-the broader Spark replay, including camera cuts.
-[Workload timings, accuracy and reproduction](docs/measurements/2026-12-04-apriltag-napa/README.md)
+Ordered detection recovered 286/292 labels at 720p and 120/120 at 4K.
+Ordered FPS exceeded NAPA on 2/7 hosts at 720p and 7/7 at 4K.
+[Latency and accuracy](Benchmark.md#results)
 
 #### CUDA
 

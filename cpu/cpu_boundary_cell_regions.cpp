@@ -2,6 +2,7 @@
 #include "cpu_boundary_cell_regions.hpp"
 #include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
+#include "square_tag_geometry.hpp"
 
 namespace aruco3cuda::cpu::detail {
 namespace {
@@ -84,8 +85,7 @@ bool CpuBoundaryCellRegions::find(const cv::Mat& guide, const CpuTexturedBoundar
         const int pad =
                 std::max(options.minimum_region_padding_px_, kStep * std::max(b.width, b.height));
         cv::Rect box(b.x * kStep, b.y * kStep, b.width * kStep, b.height * kStep);
-        regions.push_back((box + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) &
-                          cv::Rect({}, guide.size()));
+        regions.push_back(square_tag::padded_region(box, pad, {{}, guide.size()}));
         if (regions.size() > static_cast<std::size_t>(options.maximum_regions_))
             return false;
     }
