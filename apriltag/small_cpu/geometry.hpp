@@ -16,8 +16,11 @@ using Quad = std::array<Point, 4>;
 inline float length(Point value) {
     return std::sqrt(value.dot(value));
 }
+inline Point center(const Quad& corners) {
+    return .25F * (corners[0] + corners[1] + corners[2] + corners[3]);
+}
+
 inline bool same_print_location(const Quad& a, const Quad& b) {
-    const auto center = [](const Quad& q) { return (q[0] + q[1] + q[2] + q[3]) * .25F; };
     return length(center(a) - center(b)) <
            .25F * std::min(length(a[0] - a[2]), length(b[0] - b[2]));
 }
@@ -26,7 +29,6 @@ inline bool same_print_location(const Quad& a, const Quad& b) {
 // either contour winding. Both the center and every corresponding corner must agree.
 inline bool close_quad(const Quad& quad, const Quad& seed, float center_radius, float corner_radius,
                        bool allow_reverse) {
-    const auto center = [](const Quad& q) { return .25F * (q[0] + q[1] + q[2] + q[3]); };
     const auto center_delta = center(quad) - center(seed);
     if (center_delta.dot(center_delta) > center_radius * center_radius)
         return false;
@@ -48,10 +50,7 @@ inline float cross(Point a, Point b) {
     return a.x * b.y - a.y * b.x;
 }
 
-inline float bilinear(const cv::Mat& image, Point point) {
-    if (!(point.x >= 0 && point.y >= 0 && point.x < image.cols - 1 && point.y < image.rows - 1)) {
-        return -1;
-    }
+inline float visible_bilinear(const cv::Mat& image, Point point) {
     const int x = static_cast<int>(point.x);
     const int y = static_cast<int>(point.y);
     const float u = point.x - x;
@@ -60,6 +59,13 @@ inline float bilinear(const cv::Mat& image, Point point) {
     const auto* bottom = image.ptr<std::uint8_t>(y + 1) + x;
     return (top[0] + u * (top[1] - top[0])) * (1 - v) +
            (bottom[0] + u * (bottom[1] - bottom[0])) * v;
+}
+
+inline float bilinear(const cv::Mat& image, Point point) {
+    if (!(point.x >= 0 && point.y >= 0 && point.x < image.cols - 1 && point.y < image.rows - 1)) {
+        return -1;
+    }
+    return visible_bilinear(image, point);
 }
 
 // Updates the ordered quad when all four refined lines meet within the search bounds.

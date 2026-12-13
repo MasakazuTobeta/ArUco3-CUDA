@@ -9,7 +9,6 @@
 #endif
 #include "cpu_exposure_bracket.hpp"
 #include "cpu_registered_print.hpp"
-#include "cubic_patch.hpp"
 #include "grid_alignment.hpp"
 #include "small_tag_refinement.hpp"
 
@@ -439,7 +438,7 @@ void CpuRegisteredRegionSearch::read(const cv::Mat& image, const cv::Rect& zone,
                                              : options_.local_normalization_area_)) {
         normalize_crop(crop);
         factor = 2;
-        apriltag_small_cpu::detail::enlarge_patch_cubic(normalized_, enlarged_, cubic_rows_);
+        cv::resize(normalized_, enlarged_, {}, 2., 2., cv::INTER_CUBIC);
         detect_crop(exposure_, enlarged_, local, out);
     }
     if (local.ids_.empty()) {
@@ -447,7 +446,7 @@ void CpuRegisteredRegionSearch::read(const cv::Mat& image, const cv::Rect& zone,
         if (factor == 1)
             detect_crop(contours_, crop, local, out);
         else {
-            apriltag_small_cpu::detail::enlarge_patch_cubic(crop, enlarged_, cubic_rows_);
+            cv::resize(crop, enlarged_, {}, 2., 2., cv::INTER_CUBIC);
             detect_crop(contours_, enlarged_, local, out);
         }
     }

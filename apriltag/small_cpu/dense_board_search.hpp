@@ -11,11 +11,9 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 void dense_midrange_mask(const cv::Mat& gray, cv::Mat& low, const cv::Mat& high,
                          const cv::Mat& tiles, int minimum_contrast, cv::Mat& mask);
 
-#if (defined(__aarch64__) && defined(__AARCH64EL__)) || defined(__SSE2__)
 // One bit per native pixel, least significant first. The final word is zero-padded.
 void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
                      std::vector<std::uint64_t>& packed);
-#endif
 
 struct DenseBoardConfig {
     bool independent_rim_fit_ = false;  // Caller fits all accepted quads on the native image.
@@ -49,9 +47,19 @@ public:
                                 float contrast, int corrected_bits);
 
 private:
+    void refine_board(const cv::Mat& gray);
+    void refine_curved_board(const cv::Mat& gray);
+    std::size_t extract_polygons(const cv::Mat& gray);
+    std::size_t read_polygons(const cv::Mat& gray, bool verify_seeds, std::size_t ordinary,
+                              const std::vector<Quad>* known);
+    bool candidate_geometry(const cv::Mat& gray, const std::vector<cv::Point>& polygon, float area,
+                            bool require_rim, Quad& quad, float& shortest) const;
+    void append_candidate(const cv::Mat& gray, Quad quad, float side);
+    Decode read_word(const cv::Mat& gray, const Quad& quad) const;
+
     void make_mask(const cv::Mat& gray);
     Decode read_soft(const cv::Mat& gray, const Quad& quad) const;
-    Decode read_candidate(const cv::Mat& gray, Quad& quad, float side, bool verify_seeds) const;
+    Decode read_candidate(const cv::Mat& gray, Quad& quad, float side) const;
 
     DenseBoardConfig config_;
     ComponentConfig components_;

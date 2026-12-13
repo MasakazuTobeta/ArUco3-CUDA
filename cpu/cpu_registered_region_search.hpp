@@ -48,7 +48,6 @@ private:
     CpuDetector exposure_, contours_;
     cv::Mat reference_storage_, current_storage_;
     cv::Mat reference_, current_guide_, residual_, grouped_, low_, high_, normalized_, enlarged_;
-    std::vector<std::int32_t> cubic_rows_;
     std::vector<cv::Point> sample_points_;
     std::vector<int> samples_, anchor_samples_, anchor_validation_;
     std::vector<std::array<uchar, 8>> anchor_neighborhoods_;

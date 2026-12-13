@@ -124,7 +124,7 @@ struct BorderConfig {
     int grid_refinement_passes_ = 2;
     /// Restrict the preliminary grid fit to candidates with payload errors.
     bool fit_only_corrected_candidates_ = false;
-    /// Use packed border tracing and retain OpenCV RETR_LIST candidate order.
+    /// Legacy tracing preference. Border proposals use the common RETR_LIST scan.
     bool packed_contours_ = false;
     /// Stop after a verified grid update moves every guide corner by at most this distance.
     float refinement_convergence_px_ = 0.F;
@@ -193,6 +193,7 @@ namespace detail {
 class AutomaticSearch;
 class BorderSearch;
 class EnteringStripSearch;
+class LargeBoardSearch;
 class NoisyPrintSearch;
 }  // namespace detail
 
@@ -229,10 +230,13 @@ private:
     std::optional<Detection> recover_translated(const cv::Mat& gray, const Detection& last,
                                                 cv::Point translation) const;
     friend class detail::EnteringStripSearch;
+    friend class detail::LargeBoardSearch;
     friend class detail::NoisyPrintSearch;
     std::vector<Detection> decode_sampled_contours(
             const cv::Mat& gray, const std::vector<std::vector<cv::Point>>& contours);
     std::vector<Detection> detect_native_with_threshold(const cv::Mat& gray, int threshold);
+    void append_native_exposures(const cv::Mat& gray, const std::array<int, 3>& thresholds,
+                                 std::vector<Detection>& tags);
     class Impl;
     class Recovery;
     std::unique_ptr<Impl> impl_;

@@ -3,7 +3,6 @@
 
 #include "cpu_contour_scan.hpp"
 #include "cpu_current_guide_word_options.hpp"
-#include "noisy_crop_filter.hpp"
 
 #include "aruco3cuda/apriltag/small_cpu/read_noise_config.hpp"
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
@@ -52,10 +51,19 @@ public:
                              const cpu::CpuCurrentGuideWordOptions* current_word = nullptr);
 
 private:
+    const cv::Mat& prepare_guide(const cv::Mat& gray, double reduction, cv::Mat* area4);
+    void trace_guide(const cv::Mat& current, const VideoConfig& settings,
+                     const ReadNoiseConfig& noise, std::vector<std::vector<cv::Point>>& contours);
+    Proposals read_guide_contours(const cv::Mat& gray, const cv::Mat& current,
+                                  const std::vector<std::vector<cv::Point>>& contours,
+                                  const VideoConfig& settings, const ReadNoiseConfig& noise,
+                                  float guide_step, int source_samples,
+                                  const cpu::CpuCurrentGuideWordOptions* current_word,
+                                  std::vector<UnreadRim>* unread,
+                                  float maximum_native_edge_shift_px);
+
     aruco3cuda::cpu::detail::ContourScanner guide_contours_;
-    std::vector<std::uint64_t> packed_ink_, packed_median_;
     cv::Mat guide_, mask_, median_, local_mean_, filtered_;
-    NoisyCropFilter crop_filter_;
 };
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

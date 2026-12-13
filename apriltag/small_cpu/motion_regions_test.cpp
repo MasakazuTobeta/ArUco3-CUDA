@@ -77,15 +77,6 @@ void translated_regions() {
         require(regions.update(next, false, shift, changes, &overlap) && overlap &&
                         shift == expected && changes.empty(),
                 "translation caused a spurious crop");
-        cv::Mat continued;
-        cv::warpAffine(next, continued, affine, next.size(), cv::INTER_NEAREST,
-                       cv::BORDER_REPLICATE);
-        require(regions.follows_registered_view(continued),
-                "established translation did not predict the current view");
-        continued(cv::Rect(0, 0, continued.cols / 2, continued.rows / 2)).setTo(0);
-        require(!regions.follows_registered_view(continued) &&
-                        !regions.follows_registered_view(continued(cv::Rect(0, 0, 128, 128))),
-                "registered view accepted a broken quadrant or a new size");
         const cv::Rect target(300, 220, 34, 30);
         next(target).setTo(0);
         require(regions.update(next, false, shift, changes) &&
@@ -95,8 +86,6 @@ void translated_regions() {
         require(!regions.update(next(cv::Rect(0, 0, 128, 128)), false, shift, changes, &overlap) &&
                         !overlap && shift == cv::Point(),
                 "size change reused previous coordinates");
-        regions.reset();
-        require(!regions.follows_registered_view(next), "reset retained a registration");
     }
 }
 

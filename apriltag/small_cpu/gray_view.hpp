@@ -8,9 +8,13 @@
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 
+inline bool valid_gray_shape(const cv::Mat& gray) {
+    return gray.dims == 2 && gray.type() == CV_8UC1 && gray.data && gray.cols >= 1 &&
+           gray.rows >= 1 && gray.cols < 32768 && gray.rows < 32768;
+}
+
 inline void validate_image(const cv::Mat& gray) {
-    if (gray.dims != 2 || gray.type() != CV_8UC1 || !gray.data || gray.cols < 1 || gray.rows < 1 ||
-        gray.cols >= 32768 || gray.rows >= 32768 || gray.step[1] != 1 ||
+    if (!valid_gray_shape(gray) || gray.step[1] != 1 ||
         gray.step[0] < static_cast<std::size_t>(gray.cols) ||
         gray.step[0] > static_cast<std::size_t>(std::numeric_limits<int>::max() / gray.rows)) {
         throw std::invalid_argument("Invalid small AprilTag Gray8 dimensions or stride");

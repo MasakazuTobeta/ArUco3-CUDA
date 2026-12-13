@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "locked_wide_search.hpp"
+#include "regional_detection.hpp"
 
 #include "geometry.hpp"
-#include "grid_alignment.hpp"
-#include "optical_print_fit.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -15,36 +14,57 @@
 namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
 
-VideoConfig local_config(VideoConfig config) {
-    config.locked_wide_.reset();
-    return config;
+constexpr int kTileSide = 32;
+
+bool valid_regions(const LockedWideConfig& cfg) {
+    return cfg.maximum_changed_tiles_ >= 1 && cfg.maximum_changed_tiles_ <= 1024 &&
+           cfg.region_padding_px_ >= 1 && cfg.region_padding_px_ <= 128 &&
+           cfg.maximum_region_side_px_ >= kTileSide && cfg.maximum_region_side_px_ <= 512;
 }
 
-constexpr int kTileSide = 32;
+bool valid_background(const LockedWideConfig& cfg) {
+    return cfg.maximum_reference_age_ != 0 && cfg.residual_luma_delta_ >= 1 &&
+           cfg.residual_luma_delta_ <= 255 && cfg.maximum_unexplained_px_ >= 0;
+}
+
+bool valid_legacy_outline_limits(const LockedWideConfig& cfg) {
+    return cfg.optical_short_side_px_ >= 8 && cfg.optical_short_side_px_ <= 36 &&
+           cfg.maximum_opposite_side_ratio_ >= 1 && cfg.maximum_opposite_side_ratio_ <= 3 &&
+           cfg.maximum_optical_hypotheses_ >= 1 && cfg.maximum_optical_hypotheses_ <= 8;
+}
+
+void merge_intersecting_regions(cv::Rect& gathered, std::vector<cv::Rect>& regions) {
+    for (;;) {
+        const auto overlap = std::find_if(regions.begin(), regions.end(), [&](cv::Rect region) {
+            return !(gathered & region).empty();
+        });
+        if (overlap == regions.end())
+            return;
+        gathered |= *overlap;
+        regions.erase(overlap);
+    }
+}
+
+bool new_tile_change(bool was_changed, const std::uint8_t* current, const std::uint8_t* old,
+                     int tile, int columns) {
+    const int x = kTileSide * tile;
+    return !was_changed && std::memcmp(current + x, old + x, std::min(kTileSide, columns - x)) != 0;
+}
 
 }  // namespace
 
-LockedWideSearch::LockedWideSearch(const VideoConfig& config)
-    : settings_(*config.locked_wide_), crop_settings_(local_config(config)) {
+LockedWideSearch::LockedWideSearch(const VideoConfig& config) : settings_(*config.locked_wide_) {
     const auto& cfg = settings_;
-    if (cfg.minimum_frame_pixels_ == 0 || cfg.minimum_frame_pixels_ > cfg.maximum_frame_pixels_ ||
-        cfg.maximum_changed_tiles_ < 1 || cfg.maximum_changed_tiles_ > 1024 ||
-        cfg.region_padding_px_ < 1 || cfg.region_padding_px_ > 128 ||
-        cfg.maximum_region_side_px_ < kTileSide || cfg.maximum_region_side_px_ > 512 ||
-        cfg.maximum_reference_age_ == 0 || cfg.residual_luma_delta_ < 1 ||
-        cfg.residual_luma_delta_ > 255 || cfg.maximum_unexplained_px_ < 0 ||
-        cfg.minimum_outline_area_px2_ < 1 ||
-        !(cfg.optical_short_side_px_ >= 8 && cfg.optical_short_side_px_ <= 36) ||
-        !(cfg.maximum_opposite_side_ratio_ >= 1 && cfg.maximum_opposite_side_ratio_ <= 3) ||
-        cfg.maximum_optical_hypotheses_ < 1 || cfg.maximum_optical_hypotheses_ > 8)
+    const bool valid_frame = cfg.minimum_frame_pixels_ != 0 &&
+                             cfg.minimum_frame_pixels_ <= cfg.maximum_frame_pixels_;
+    if (!valid_frame || !valid_regions(cfg) || !valid_background(cfg) ||
+        !valid_legacy_outline_limits(cfg) || cfg.minimum_outline_area_px2_ < 1)
         throw std::invalid_argument("invalid AprilTag locked wide search settings");
 }
 
 void LockedWideSearch::reset() noexcept {
     background_.release();
     age_ = 0;
-    if (crop_)
-        crop_->reset();
 }
 
 void LockedWideSearch::observe_empty(const cv::Mat& gray) {
@@ -67,9 +87,7 @@ std::optional<std::vector<cv::Rect>> LockedWideSearch::changes(const cv::Mat& gr
             continue;
         auto* status = changed_.data() + (y / kTileSide) * cols;
         for (int tile = 0; tile < cols; ++tile) {
-            const int x = kTileSide * tile;
-            if (status[tile] ||
-                std::memcmp(current + x, old + x, std::min(kTileSide, gray.cols - x)) == 0)
+            if (!new_tile_change(status[tile], current, old, tile, gray.cols))
                 continue;
             status[tile] = 1;
             if (++changed > settings_.maximum_changed_tiles_)
@@ -80,26 +98,17 @@ std::optional<std::vector<cv::Rect>> LockedWideSearch::changes(const cv::Mat& gr
     const cv::Rect frame({}, gray.size());
     const int pad = settings_.region_padding_px_;
     std::vector<cv::Rect> regions;
-    for (int y = 0; y < rows; ++y) {
-        for (int x = 0; x < cols; ++x) {
-            if (!changed_[y * cols + x])
-                continue;
-            cv::Rect gathered = cv::Rect(x * kTileSide - pad, y * kTileSide - pad,
-                                         kTileSide + 2 * pad, kTileSide + 2 * pad) &
-                                frame;
-            for (auto it = regions.begin(); it != regions.end();) {
-                if ((gathered & *it).empty()) {
-                    ++it;
-                } else {
-                    gathered |= *it;
-                    regions.erase(it);
-                    it = regions.begin();
-                }
-            }
-            if (std::max(gathered.width, gathered.height) > settings_.maximum_region_side_px_)
-                return std::nullopt;
-            regions.push_back(gathered);
-        }
+    for (int i = 0; i < rows * cols; ++i) {
+        if (!changed_[i])
+            continue;
+        const int x = i % cols, y = i / cols;
+        cv::Rect gathered = cv::Rect(x * kTileSide - pad, y * kTileSide - pad, kTileSide + 2 * pad,
+                                     kTileSide + 2 * pad) &
+                            frame;
+        merge_intersecting_regions(gathered, regions);
+        if (std::max(gathered.width, gathered.height) > settings_.maximum_region_side_px_)
+            return std::nullopt;
+        regions.push_back(gathered);
     }
     return regions;
 }
@@ -109,10 +118,10 @@ bool LockedWideSearch::covered(const cv::Mat& gray, cv::Rect region,
     std::vector<cv::Rect> explained;
     for (const auto& tag : tags) {
         auto q = tag.corners_px_;
-        const auto center = .25F * (q[0] + q[1] + q[2] + q[3]);
+        const auto centroid = center(q);
         // Include the quiet zone around each paper print and a small raster halo.
         for (auto& point : q)
-            point = center + 1.27F * (point - center);
+            point = centroid + 1.27F * (point - centroid);
         explained.push_back(cv::boundingRect(q) + cv::Size(6, 6) - cv::Point(3, 3));
     }
     int unexplained = 0;
@@ -132,98 +141,8 @@ bool LockedWideSearch::covered(const cv::Mat& gray, cv::Rect region,
     return true;
 }
 
-std::optional<Detection> LockedWideSearch::read_outline(const cv::Mat& pixels,
-                                                        const cv::Mat& background) {
-    cv::absdiff(pixels, background, difference_);
-    std::optional<Detection> best;
-    std::vector<Detection> narrow;
-    int word_id = -1;
-    for (const int level : {0, 3, 7, 14, 25, 40}) {
-        cv::threshold(difference_, threshold_, level, 255, cv::THRESH_BINARY);
-        cv::findContours(threshold_, contours_, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-        for (const auto& contour : contours_) {
-            const auto bounds = cv::boundingRect(contour);
-            if (std::min(bounds.width, bounds.height) < 9 ||
-                cv::contourArea(contour) < settings_.minimum_outline_area_px2_)
-                continue;
-            cv::convexHull(contour, hull_);
-            const auto perimeter = cv::arcLength(hull_, true);
-            for (const float tolerance : {.035F, .065F, .09F}) {
-                cv::approxPolyDP(hull_, polygon_, tolerance * perimeter, true);
-                if (polygon_.size() != 4)
-                    continue;
-                if (cv::contourArea(polygon_, true) < 0)
-                    std::reverse(polygon_.begin(), polygon_.end());
-                Quad outline;
-                std::copy(polygon_.begin(), polygon_.end(), outline.begin());
-                const auto center = .25F * (outline[0] + outline[1] + outline[2] + outline[3]);
-                for (const float scale :
-                     {.77F, .80F, .73F, .82F, .87F, .95F, 1.02F, .68F, .66F, .60F}) {
-                    auto quad = outline;
-                    for (auto& point : quad)
-                        point = center + scale * (point - center);
-                    const auto read = decode<true>(pixels, quad, 20, 5, 1);
-                    if (read.id < 0)
-                        continue;
-                    std::rotate(quad.begin(), quad.begin() + (4 - read.rotation) % 4, quad.end());
-                    Detection tag{read.id, quad, read.distance};
-                    align_decoded_grid(pixels, tag);
-                    const auto bits =
-                            verify_payload<true>(pixels, tag.corners_px_, tag.id_, 22, 5, 1);
-                    if (!bits)
-                        continue;
-                    tag.corrected_bits_ = *bits;
-                    if (word_id >= 0 && word_id != tag.id_)
-                        return std::nullopt;
-                    word_id = tag.id_;
-                    const auto side = std::min(length(tag.corners_px_[1] - tag.corners_px_[0]),
-                                               length(tag.corners_px_[2] - tag.corners_px_[1]));
-                    if (side > settings_.optical_short_side_px_) {
-                        if (!best || prefers_grid_transition_fit(pixels, tag, *best))
-                            best = tag;
-                    } else if (std::none_of(
-                                       narrow.begin(), narrow.end(), [&](const Detection& known) {
-                                           return close_quad(known.corners_px_, tag.corners_px_,
-                                                             .22F, .5F, false);
-                                       })) {
-                        narrow.push_back(tag);
-                    }
-                }
-            }
-        }
-    }
-
-    std::stable_sort(narrow.begin(), narrow.end(), [&](const Detection& a, const Detection& b) {
-        return prefers_grid_transition_fit(pixels, a, b);
-    });
-    float residual = 1.F;
-    const auto count = std::min(narrow.size(),
-                                static_cast<std::size_t>(settings_.maximum_optical_hypotheses_));
-    for (std::size_t i = 0; i < count; ++i) {
-        auto tag = narrow[i];
-        float error = 1.F;
-        if (!fit_optical_print(pixels, tag, .60F, error) || error >= residual)
-            continue;
-        if (const auto bits = verify_payload<true>(pixels, tag.corners_px_, tag.id_, 22, 5, 1)) {
-            residual = error;
-            tag.corrected_bits_ = *bits;
-            best = tag;
-        }
-    }
-    return best;
-}
-
-std::vector<Detection> LockedWideSearch::read(const cv::Mat& gray, cv::Rect region) {
-    const auto pixels = gray(region);
-    if (!crop_)
-        crop_.emplace(crop_settings_);
-    else
-        crop_->reset();
-    auto tags = crop_->detect(pixels);
-    if (tags.empty()) {
-        if (auto tag = read_outline(pixels, background_(region)))
-            tags.push_back(*tag);
-    }
+std::vector<Detection> LockedWideSearch::read(const cv::Mat& pixels) {
+    auto tags = this->native_.detect(pixels);
     for (auto& tag : tags) {
         // A strongly asymmetric small footprint needs the full-frame geometry path.
         const auto& q = tag.corners_px_;
@@ -237,8 +156,6 @@ std::vector<Detection> LockedWideSearch::read(const cv::Mat& gray, cv::Rect regi
         if (!bits)
             return {};
         tag.corrected_bits_ = *bits;
-        for (auto& point : tag.corners_px_)
-            point += cv::Point2f(region.tl());
     }
     return tags;
 }
@@ -257,7 +174,8 @@ std::optional<std::vector<Detection>> LockedWideSearch::find(const cv::Mat& gray
     }
     std::vector<Detection> detections;
     for (const auto region : *regions) {
-        auto tags = read(gray, region);
+        const auto tags = detect_region(
+                gray, region, [this](const cv::Mat& pixels) { return this->read(pixels); });
         if (tags.empty() || !covered(gray, region, tags))
             return std::nullopt;
         detections.insert(detections.end(), tags.begin(), tags.end());

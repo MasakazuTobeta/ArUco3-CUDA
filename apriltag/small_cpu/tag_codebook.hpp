@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "aruco3cuda/apriltag/small_cpu/detector.hpp"
 #include "code_index.hpp"
 #include "tag_decode.hpp"
 
@@ -18,6 +19,7 @@ constexpr int kBorderSide = kPayloadSide + 2;
 constexpr int kRingSamples = 4 * kBorderSide;
 constexpr int kRadius = 5;
 constexpr int kNoMatchDistance = kPayloadSide * kPayloadSide + 1;
+constexpr MarkerCode kPayloadMask = (MarkerCode{1} << (kPayloadSide * kPayloadSide)) - 1;
 
 struct Decode {
     int id = -1;
@@ -25,6 +27,13 @@ struct Decode {
     int distance = kNoMatchDistance;
     bool supported = false;
 };
+
+inline Detection ordered_detection(const Quad& quad, const Decode& vote) {
+    Quad corners;
+    for (int j = 0; j < 4; ++j)
+        corners[j] = quad[(j + 4 - vote.rotation) % 4];
+    return {vote.id, corners, vote.distance};
+}
 
 // Split the 36 bits into three disjoint words. Within two errors at least one
 // word is exact. Within five errors at least one word differs by at most one bit.
@@ -53,6 +62,32 @@ public:
     }
 };
 
+template <bool kAllowPartial = false>
+inline std::pair<MarkerCode, MarkerCode> read_payload_cells(const cv::Mat& gray,
+                                                            const Projection& projection,
+                                                            const Plane& dark, const Plane& light) {
+    MarkerCode known = 0, code = 0;
+    for (int y = 0; y < kPayloadSide; ++y) {
+        for (int x = 0; x < kPayloadSide; ++x) {
+            const float u = (x + 1.5F) / kBorderSide;
+            const float v = (y + 1.5F) / kBorderSide;
+            const float intensity = projection.sample(gray, u, v);
+            if (intensity < 0) {
+                if constexpr (!kAllowPartial)
+                    return {};
+                continue;
+            }
+            const int bit = y * kPayloadSide + x;
+            if constexpr (kAllowPartial)
+                known |= MarkerCode{1} << bit;
+            const float threshold =
+                    0.5F * (dark.at(u - 0.5F, v - 0.5F) + light.at(u - 0.5F, v - 0.5F));
+            code |= static_cast<MarkerCode>(intensity > threshold) << bit;
+        }
+    }
+    return {kAllowPartial ? known : kPayloadMask, code};
+}
+
 struct SampledPayload {
     std::optional<MarkerCode> bits;
     // A visible ring can justify refining a quad even when a payload cell falls outside the image.
@@ -69,20 +104,8 @@ inline SampledPayload sample_payload(const cv::Mat& gray, const Quad& corners,
                                                 minimum_ring_matches, minimum_contrast, projection,
                                                 dark, light))
         return {};
-    MarkerCode code = 0;
-    for (int y = 0; y < kPayloadSide; ++y) {
-        for (int x = 0; x < kPayloadSide; ++x) {
-            const float u = (x + 1.5F) / kBorderSide;
-            const float v = (y + 1.5F) / kBorderSide;
-            const float threshold =
-                    0.5F * (dark.at(u - 0.5F, v - 0.5F) + light.at(u - 0.5F, v - 0.5F));
-            const float intensity = projection.sample(gray, u, v);
-            if (intensity < 0)
-                return {std::nullopt, true};
-            code |= static_cast<MarkerCode>(intensity > threshold) << (y * kPayloadSide + x);
-        }
-    }
-    return {code, true};
+    const auto [known, code] = read_payload_cells(gray, projection, dark, light);
+    return {known == kPayloadMask ? std::optional<MarkerCode>{code} : std::nullopt, true};
 }
 
 template <bool kVisibleExterior = false>
@@ -116,6 +139,15 @@ inline std::optional<int> verify_payload(const cv::Mat& gray, const Quad& corner
     if (errors > std::min(kRadius, maximum_corrected_bits))
         return std::nullopt;
     return errors;
+}
+
+inline bool commit_verified_refit(const cv::Mat& gray, const Quad& fit, float contrast,
+                                  Detection& tag) {
+    const auto errors = verify_payload(gray, fit, tag.id_, 26, contrast, 1);
+    if (!errors)
+        return false;
+    tag = {tag.id_, fit, *errors};
+    return true;
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

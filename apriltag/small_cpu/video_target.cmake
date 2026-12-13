@@ -3,9 +3,9 @@
 include_guard(GLOBAL)
 add_library(aruco3_tag36h11_video OBJECT)
 foreach(source IN ITEMS code_index detector video_detector stationary_print_search motion_regions
-        kalibr_grid_search isolated_ink noisy_ink noisy_print_search guide_average compact_print_search
+        kalibr_grid_search isolated_ink noisy_ink noisy_print_search guide_average
         dense_board_search entering_strip_search large_board_search automatic_search
-        camera_print_search returning_views locked_wide_search optical_print_fit)
+        returning_views locked_wide_search)
   target_sources(aruco3_tag36h11_video PRIVATE "${CMAKE_CURRENT_LIST_DIR}/${source}.cpp")
 endforeach()
 foreach(source IN ITEMS cpu_exposure_bracket cpu_camera_rim cpu_distant_print_bands
@@ -15,8 +15,6 @@ foreach(source IN ITEMS cpu_exposure_bracket cpu_camera_rim cpu_distant_print_ba
   target_sources(aruco3_tag36h11_video PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../cpu/${source}.cpp")
 endforeach()
 target_sources(aruco3_tag36h11_video PRIVATE
-  "${CMAKE_CURRENT_LIST_DIR}/repeated_field_search.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/oblique_print_search.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../../cpu/cpu_box_sample.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../../cpu/cpu_local_component_mask.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../../cpu/cpu_repeated_print_rim.cpp")

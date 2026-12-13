@@ -19,9 +19,10 @@ each region in the current image. An unread region or unexplained
 changes outside verified prints return control to the ordinary detector. A cut, size
 change, reset, or reference age limit discards the empty frame.
 
-Ordinary crop detections take precedence. An exact-change outline can
-propose a narrow print, but only the original oriented payload verifies
-the detection. A small optical fit can refine the best native hypotheses.
+Each changed region uses the ordinary native detector. A payload reread
+and a check for unexplained pixel changes decide whether to accept the
+regional results or search the full frame. The former outline and
+optical-fit settings remain range-checked for configuration compatibility.
 
 ## Goals
 
