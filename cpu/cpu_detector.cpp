@@ -33,12 +33,15 @@
 #include "cpu_contours.hpp"
 #include "cpu_dictionary_buckets.hpp"
 #include "cpu_edge_regions.hpp"
+#include "cpu_gray8_input.hpp"
 #include "cpu_grid_refine.hpp"
 #include "cpu_grouping.hpp"
 #include "cpu_local_component_mask.hpp"
 #include "cpu_prepared_threshold.hpp"
 #include "cpu_sparse_pyramid.hpp"
 #include "cpu_threshold.hpp"
+#include "square_tag_contour.hpp"
+#include "square_tag_decode.hpp"
 
 namespace aruco3cuda::cpu {
 namespace {
@@ -96,6 +99,17 @@ bool edge_has_contrast(const cv::Mat& image, bool horizontal, bool last) {
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void finish_stage(double& time, bool profile, Clock::time_point begin,
+                  Clock::time_point* next = nullptr) {
+    if (!profile) {
+        return;
+    }
+    time = elapsed_ms(begin);
+    if (next != nullptr) {
+        *next = Clock::now();
+    }
 }
 
 cv::aruco::DetectorParameters to_detector_parameters(const DetectorConfig& config) {
@@ -210,13 +224,8 @@ void find_compact_quad_candidates(const cv::Mat& binary, const DetectorConfig& c
                                   std::vector<std::vector<cv::Point2f>>& candidates,
                                   std::vector<std::vector<cv::Point>>& contours_out) {
     const int longest = std::max(binary.cols, binary.rows);
-    std::size_t min_perimeter =
-            static_cast<std::size_t>(config.min_marker_perimeter_rate_ * longest);
-    const std::size_t max_perimeter =
-            static_cast<std::size_t>(config.max_marker_perimeter_rate_ * longest);
-    if (config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0) {
-        min_perimeter = static_cast<std::size_t>(4 * config.min_side_length_canonical_img_px_);
-    }
+    const auto [min_perimeter, max_perimeter] =
+            square_tag::marker_perimeter_limits(config, longest);
     std::vector<std::vector<cv::Point>> compact_contours;
     cv::findContours(binary, compact_contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
     std::vector<cv::Point> contour;
@@ -225,64 +234,17 @@ void find_compact_quad_candidates(const cv::Mat& binary, const DetectorConfig& c
         std::size_t length = compact.size() == 1U ? 1U : 0U;
         for (std::size_t i = 0; i < compact.size(); ++i) {
             const cv::Point delta = compact[(i + 1U) % compact.size()] - compact[i];
-            length += static_cast<std::size_t>(std::max(std::abs(delta.x), std::abs(delta.y)));
+            length += static_cast<std::size_t>(square_tag::run_steps(delta));
         }
         if (length < min_perimeter || length > max_perimeter) {
             continue;
         }
-        contour.clear();
-        contour.reserve(length);
-        if (compact.size() == 1U) {
-            contour.push_back(compact[0]);
-        } else {
-            for (std::size_t i = 0; i < compact.size(); ++i) {
-                cv::Point point = compact[i];
-                const cv::Point delta = compact[(i + 1U) % compact.size()] - point;
-                const int steps = std::max(std::abs(delta.x), std::abs(delta.y));
-                const cv::Point step((delta.x > 0) - (delta.x < 0), (delta.y > 0) - (delta.y < 0));
-                for (int j = 0; j < steps; ++j) {
-                    contour.push_back(point);
-                    point += step;
-                }
-            }
-        }
-        cv::approxPolyDP(contour, approximation,
-                         static_cast<double>(length) * config.polygonal_approx_accuracy_rate_,
-                         true);
-        if (approximation.size() != 4U || !cv::isContourConvex(approximation)) {
+        square_tag::expand_contour_runs(compact, length, contour);
+        if (!square_tag::fit_aruco_quad(contour, length, config, longest, false, approximation))
             continue;
-        }
-        double min_distance_squared = static_cast<double>(longest) * longest;
-        for (std::size_t j = 0; j < 4U; ++j) {
-            const double dx = approximation[j].x - approximation[(j + 1U) % 4U].x;
-            const double dy = approximation[j].y - approximation[(j + 1U) % 4U].y;
-            min_distance_squared = std::min(min_distance_squared, dx * dx + dy * dy);
-        }
-        const double distance = static_cast<double>(length) * config.min_corner_distance_rate_;
-        if (min_distance_squared < distance * distance) {
-            continue;
-        }
-        std::vector<cv::Point2f> candidate(4);
-        for (std::size_t j = 0; j < 4U; ++j) {
-            candidate[j] = cv::Point2f(static_cast<float>(approximation[j].x),
-                                       static_cast<float>(approximation[j].y));
-        }
-        candidates.push_back(std::move(candidate));
+        candidates.emplace_back(approximation.begin(), approximation.end());
         contours_out.push_back(contour);
     }
-}
-
-int bit_count(std::uint64_t value) {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_popcountll(value);
-#else
-    int count = 0;
-    while (value != 0U) {
-        value &= value - 1U;
-        ++count;
-    }
-    return count;
-#endif
 }
 
 /// Immutable dictionary-only result for a fully definite exact codeword.
@@ -291,6 +253,28 @@ struct ExactDictionaryEntry {
     int id_ = -1;
     int rotation_ = 0;
 };
+
+const ExactDictionaryEntry* find_exact_word(const std::vector<ExactDictionaryEntry>& entries,
+                                            std::uint64_t code) {
+    const auto entry =
+            std::lower_bound(entries.begin(), entries.end(), code,
+                             [](const ExactDictionaryEntry& candidate, std::uint64_t value) {
+                                 return candidate.code_ < value;
+                             });
+    return entry != entries.end() && entry->code_ == code ? &*entry : nullptr;
+}
+
+void prepare_source_dictionary(const std::vector<std::array<std::uint64_t, 4>>& codes,
+                               int total_bits, std::vector<ExactDictionaryEntry>& entries) {
+    entries.reserve(codes.size() * 4);
+    for (std::size_t id = 0; id < codes.size(); ++id)
+        for (int rotation = 0; rotation < 4; ++rotation)
+            entries.push_back({square_tag::convert_opencv_word(codes[id][rotation], total_bits),
+                               static_cast<int>(id), rotation});
+    // Keep the first ID and orientation for identical words, as in ordinary exact matching.
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const auto& left, const auto& right) { return left.code_ < right.code_; });
+}
 
 /// Each decode worker owns all mutable candidate sampling buffers.
 struct DecodeWorkspace {
@@ -301,6 +285,98 @@ struct DecodeWorkspace {
     std::uint64_t sparse_epoch_ = 0U;
     std::vector<cv::Size> full_refinement_sizes_{1};
 };
+
+std::size_t select_decode_level(std::size_t contour_size, int canonical_perimeter,
+                                const std::vector<float>& scales) {
+    std::size_t level = 0;
+    float best = std::numeric_limits<float>::max();
+    for (std::size_t i = 0; i < scales.size(); ++i) {
+        const float distance = static_cast<float>(contour_size) * scales[i] -
+                               static_cast<float>(canonical_perimeter);
+        if (distance > 0.0F && distance < best) {
+            best = distance;
+            level = i;
+        }
+    }
+    return level;
+}
+
+struct CandidateImage {
+    cv::Mat pixels_;
+    cv::Size unpadded_size_;
+    int box_step_ = 0;
+    int trim_top_ = 0;
+    int pad_top_ = 0;
+    int pad_left_ = 0;
+    int pyramid_levels_ = 0;
+    int closest_level_ = 0;
+    bool padded_ = false;
+    bool bracket_ = false;
+    bool use_local_components_ = false;
+};
+
+std::array<int, 4> candidate_edge_padding(const CandidateImage& frame, int neighborhood,
+                                          unsigned edge_mask) {
+    if (frame.trim_top_ != 0)
+        edge_mask &= ~4U;
+    if (frame.trim_top_ + frame.pixels_.rows != frame.unpadded_size_.height)
+        edge_mask &= ~8U;
+    const auto padding = [&](unsigned edge, bool horizontal, bool far) {
+        return (edge_mask & edge) && edge_has_contrast(frame.pixels_, horizontal, far)
+                       ? neighborhood
+                       : 0;
+    };
+    return {padding(4U, true, false), padding(8U, true, true), padding(1U, false, false),
+            padding(2U, false, true)};
+}
+
+void restore_candidate_rows(const CandidateImage& frame,
+                            std::vector<std::vector<cv::Point2f>>& candidates,
+                            std::vector<std::vector<cv::Point>>& contours) {
+    if (!frame.padded_ && frame.trim_top_ != 0) {
+        const cv::Point offset(0, frame.trim_top_);
+        for (auto& quad : candidates)
+            for (auto& corner : quad)
+                corner += cv::Point2f(offset);
+        for (auto& contour : contours)
+            for (auto& point : contour)
+                point += offset;
+    }
+}
+
+bool needs_decoded_grid_fit(const std::vector<cv::Point2f>& corners, float rim_fit_side_px) {
+    if (rim_fit_side_px == 0)
+        return true;
+    for (int i = 0; i < 4; ++i) {
+        const auto edge = corners[i] - corners[(i + 1) % 4];
+        if (edge.dot(edge) > rim_fit_side_px * rim_fit_side_px)
+            return true;
+    }
+    return false;
+}
+
+void align_candidate_coordinates(const CandidateImage& frame, int image_width,
+                                 std::vector<CandidateNode>& nodes) {
+    if (frame.box_step_ != 0 || frame.padded_) {
+        // Group in the segmentation grid, then map each sampling center to its
+        // original pixel position. The existing decoder applies the width ratio.
+        const float ratio = static_cast<float>(frame.unpadded_size_.width) / image_width;
+        const float center = (frame.box_step_ - 2) / 2 + .5F;
+        const auto align = [&](std::vector<cv::Point2f>& corners) {
+            for (auto& point : corners) {
+                if (frame.padded_)
+                    point += cv::Point2f(-frame.pad_left_, frame.trim_top_ - frame.pad_top_);
+                if (frame.box_step_ != 0)
+                    point = ratio * (frame.box_step_ * point + cv::Point2f(center, center));
+            }
+        };
+        for (auto& node : nodes) {
+            align(node.corners_);
+            for (auto& close : node.close_contours_)
+                align(close.corners_);
+        }
+    }
+}
 
 struct FrameCandidateWorkspace {
     std::vector<int> ids_, rotations_;
@@ -331,12 +407,59 @@ private:
                        unsigned edge_mask, detail::DistantPrintRegions* native_regions = nullptr,
                        detail::RepeatedPrintProposals* repeated = nullptr,
                        detail::CpuRegionProposals* prior = nullptr, float rim_fit_side_px = 0);
+    Status validate_pass(const cv::Mat& image, const CpuResult* out,
+                         std::string* out_message) const;
+    void begin_frame(const cv::Mat& image);
+    std::vector<CandidateNode> group_candidate_nodes(
+            const CandidateImage& frame, std::vector<std::vector<cv::Point2f>>& candidates,
+            std::vector<std::vector<cv::Point>>& contours, CpuStageTimes& times,
+            Clock::time_point trace_start);
+    float candidate_image_scale(const cv::Mat& image, CandidateImage& frame) const;
+    Status prepare_candidate_image(const cv::Mat& image, unsigned edge_mask, CandidateImage& frame,
+                                   std::string* out_message);
+    Status pad_candidate_image(CandidateImage& frame, int neighborhood, unsigned edge_mask,
+                               std::string* out_message);
+    void prepare_frame_pyramid(const cv::Mat& image, const CandidateImage& frame);
+    bool prepare_candidate_masks(const CandidateImage& frame, detail::CpuRegionProposals*& prior);
+    void build_candidate_masks(const CandidateImage& frame);
+    void trace_candidates(const cv::Mat& image, const CandidateImage& frame,
+                          detail::CpuRegionProposals* prior, bool reuse,
+                          detail::DistantPrintRegions* native_regions,
+                          detail::RepeatedPrintProposals* repeated,
+                          std::vector<std::vector<cv::Point2f>>& candidates,
+                          std::vector<std::vector<cv::Point>>& contours);
+    void append_window_contours(std::size_t window, const cv::Mat& mask,
+                                std::vector<std::vector<cv::Point2f>>& quads,
+                                std::vector<std::vector<cv::Point>>& paths);
+    void trace_threshold_windows(std::vector<std::vector<cv::Point2f>>& candidates,
+                                 std::vector<std::vector<cv::Point>>& contours);
+    void refine_full_level(const cv::Mat& level, cv::Size size, int window,
+                           cv::InputOutputArray subpix_corners, std::vector<cv::Point2f>& corners,
+                           DecodeWorkspace& workspace) const;
+    void refine_pyramid_corners(const CandidateImage& frame, std::vector<cv::Point2f>& corners,
+                                DecodeWorkspace& workspace) const;
+    void refine_source_corners(const cv::Mat& image, std::vector<cv::Point2f>& corners,
+                               DecodeWorkspace& workspace) const;
+    void refine_decoded_grid(const cv::Mat& image, int id, float rim_fit_side_px,
+                             std::vector<cv::Point2f>& corners, DecodeWorkspace& workspace);
+    const std::vector<std::size_t>& accepted_candidates(std::size_t count);
+    void refine_detections(const cv::Mat& image, const CandidateImage& frame,
+                           const std::vector<CandidateNode>& nodes, float rim_fit_side_px,
+                           CpuResult& result);
     void ensure_level(std::size_t level);
-    bool sparse_work_is_smaller(const std::vector<CandidateNode>& nodes, int segmentation_width,
-                                int closest) const;
+    void decode_candidates(std::vector<CandidateNode>& nodes, const cv::Mat& image,
+                           int segmentation_width);
+    void prepare_decode_batch(const std::vector<CandidateNode>& nodes,
+                              const std::vector<std::size_t>& batch);
+    bool decode_candidate(CandidateNode& node, std::size_t index, const cv::Mat& image,
+                          float source_scale, DecodeWorkspace& workspace);
+    bool parallel_candidates(std::size_t count) const;
+    bool sparse_work_is_smaller(const std::vector<CandidateNode>& nodes, int closest) const;
     cv::Mat prefilter_components(const cv::Mat& binary);
     bool identify_one(const std::vector<cv::Point2f>& corners, const cv::Mat& image, float scale,
                       int* id, int* rotation, DecodeWorkspace& workspace, int pyramid_level);
+    bool identify_square_payload(const cv::Mat& image, const std::vector<cv::Point2f>& corners,
+                                 float source_scale, int* id, int* rotation) const;
     cv::Mat extract_ratios(const cv::Mat& image, DecodeWorkspace& workspace, int pyramid_level);
     bool identify_packed(const cv::Mat& ratio, int* id, int* rotation) const;
     bool match_word(std::uint64_t not_black, std::uint64_t selector, int max_errors, int* id,
@@ -354,7 +477,7 @@ private:
     std::vector<cv::Mat> decoded_grids_;
     std::vector<std::array<std::uint64_t, 4>> codes_;
     std::unique_ptr<detail::DictionaryByteIndex> dictionary_bytes_;
-    std::vector<ExactDictionaryEntry> exact_dictionary_;
+    std::vector<ExactDictionaryEntry> exact_dictionary_, source_dictionary_;
     std::uint64_t valid_code_bits_ = 0U;
     std::vector<cv::Mat> pyramid_;
     std::vector<cv::Size> pyramid_sizes_;
@@ -443,11 +566,8 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
         return Status::kInvalidConfig;
     }
     if (options.decoded_grid_radius_px_ != 0 &&
-        (options.decoded_grid_radius_px_ < 2 || options.decoded_grid_radius_px_ > 32 ||
-         dictionary_name != "DICT_APRILTAG_36h11" || config.marker_border_bits_ != 1)) {
-        message(out_message,
-                "decoded grid refinement requires tag36h11, one border cell and a radius of 2..32 "
-                "pixels");
+        (options.decoded_grid_radius_px_ < 2 || options.decoded_grid_radius_px_ > 32)) {
+        message(out_message, "decoded grid refinement requires a radius of 2..32 pixels");
         return Status::kInvalidConfig;
     }
     if (options.exposure_bracket_ &&
@@ -534,8 +654,11 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
         this->decoded_grids_.clear();
         if (options.decoded_grid_radius_px_ != 0) {
             this->decoded_grids_.resize(this->dictionary_.bytesList.rows);
+            const int border = config.marker_border_bits_;
+            const int grid_side = this->dictionary_.markerSize + 2 * border;
             for (int id = 0; id < this->dictionary_.bytesList.rows; ++id)
-                this->dictionary_.generateImageMarker(id, 8, this->decoded_grids_[id], 1);
+                this->dictionary_.generateImageMarker(id, grid_side, this->decoded_grids_[id],
+                                                      border);
         }
         this->config_ = config;
         this->options_ = options;
@@ -573,9 +696,8 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
         this->valid_code_bits_ = 0U;
         const int total_bits = this->dictionary_.markerSize * this->dictionary_.markerSize;
         for (int index = 0; index < total_bits; ++index) {
-            const int base = (index / 8) * 8;
-            const int bit = base + std::min(8, total_bits - base) - 1 - index % 8;
-            this->valid_code_bits_ |= std::uint64_t{1} << bit;
+            this->valid_code_bits_ |= std::uint64_t{1}
+                                      << square_tag::opencv_dictionary_bit(index, total_bits);
         }
         if (options.exact_dictionary_lookup_) {
             this->exact_dictionary_.reserve(this->codes_.size() * 4U);
@@ -605,6 +727,9 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
                                  &entry.rotation_);
             }
         }
+        this->source_dictionary_.clear();
+        if (options.shared_square_payload_)
+            prepare_source_dictionary(this->codes_, total_bits, this->source_dictionary_);
         const int side = (this->dictionary_.markerSize + 2 * config.marker_border_bits_) *
                          config.perspective_remove_pixel_per_cell_;
         const float end = static_cast<float>(side - 1);
@@ -621,7 +746,7 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
 }
 
 bool CpuDetector::Impl::sparse_work_is_smaller(const std::vector<CandidateNode>& nodes,
-                                               int segmentation_width, int closest) const {
+                                               int closest) const {
     if (this->options_.sparse_max_work_ratio_ == 0.0 || nodes.empty()) {
         return true;
     }
@@ -629,23 +754,14 @@ bool CpuDetector::Impl::sparse_work_is_smaller(const std::vector<CandidateNode>&
     const int minimum_perimeter = 4 * this->config_.min_side_length_canonical_img_px_;
     int maximum_level = closest;
     double regional_work = 0.0;
+    const auto& scales = this->frame_candidates_.pyramid_scales_;
     for (const CandidateNode& node : nodes) {
-        int decode_level = 0;
-        float best = std::numeric_limits<float>::max();
-        for (std::size_t p = 0; p < this->pyramid_sizes_.size(); ++p) {
-            const float scale = static_cast<float>(this->pyramid_sizes_[p].width) /
-                                static_cast<float>(segmentation_width);
-            const float distance = static_cast<float>(node.contour_.size()) * scale -
-                                   static_cast<float>(minimum_perimeter);
-            if (distance > 0.0F && distance < best) {
-                best = distance;
-                decode_level = static_cast<int>(p);
-            }
-        }
+        const int decode_level = static_cast<int>(
+                select_decode_level(node.contour_.size(), minimum_perimeter, scales));
         const int target_level = std::max(decode_level, std::max(0, closest - 1));
         maximum_level = std::max(maximum_level, target_level);
         const cv::Size size = this->pyramid_sizes_[static_cast<std::size_t>(target_level)];
-        const float scale = static_cast<float>(size.width) / static_cast<float>(segmentation_width);
+        const float scale = scales[static_cast<std::size_t>(target_level)];
         float minimum_x = std::numeric_limits<float>::max();
         float minimum_y = minimum_x;
         float maximum_x = -minimum_x;
@@ -828,9 +944,8 @@ bool CpuDetector::Impl::identify_packed(const cv::Mat& ratio, int* id, int* rota
         const float* row = ratio.ptr<float>(y + border) + border;
         for (int x = 0; x < size; ++x) {
             const int index = y * size + x;
-            const int base = (index / 8) * 8;
-            const int bit = base + std::min(8, total - base) - 1 - index % 8;
-            const std::uint64_t mask = std::uint64_t{1} << bit;
+            const std::uint64_t mask = std::uint64_t{1}
+                                       << square_tag::opencv_dictionary_bit(index, total);
             if (row[x] > lower) {
                 not_black |= mask;
             }
@@ -844,15 +959,11 @@ bool CpuDetector::Impl::identify_packed(const cv::Mat& ratio, int* id, int* rota
     const std::uint64_t selector = not_black ^ not_white;
     // A cell set in both masks contributes one error for every possible codeword.
     const auto unavoidable = not_black & not_white;
-    if (unavoidable != 0 && bit_count(unavoidable) > max_errors)
+    if (unavoidable != 0 && square_tag::bit_count(unavoidable) > max_errors)
         return false;
     if (this->options_.exact_dictionary_lookup_ && selector == this->valid_code_bits_) {
-        const auto found = std::lower_bound(this->exact_dictionary_.begin(),
-                                            this->exact_dictionary_.end(), not_black,
-                                            [](const ExactDictionaryEntry& entry,
-                                               std::uint64_t code) { return entry.code_ < code; });
-        if (found != this->exact_dictionary_.end() && found->code_ == not_black &&
-            found->id_ >= 0) {
+        const auto* found = find_exact_word(this->exact_dictionary_, not_black);
+        if (found && found->id_ >= 0) {
             *id = found->id_;
             *rotation = found->rotation_;
             return true;
@@ -866,7 +977,7 @@ bool CpuDetector::Impl::identify_packed(const cv::Mat& ratio, int* id, int* rota
 bool CpuDetector::Impl::match_word(std::uint64_t not_black, std::uint64_t selector, int max_errors,
                                    int* id, int* rotation) const {
     const auto distance = [&](std::size_t candidate, int angle) {
-        return bit_count(not_black ^ (selector & this->codes_[candidate][angle]));
+        return square_tag::bit_count(not_black ^ (selector & this->codes_[candidate][angle]));
     };
     // A cell that sets neither mask is a wildcard. An indexed byte containing one
     // can agree without an exact code match, so preserve the ordinary scan in that case.
@@ -892,6 +1003,29 @@ bool CpuDetector::Impl::match_word(std::uint64_t not_black, std::uint64_t select
         }
     }
     return false;
+}
+
+bool CpuDetector::Impl::identify_square_payload(const cv::Mat& image,
+                                                const std::vector<cv::Point2f>& corners,
+                                                float source_scale, int* id, int* rotation) const {
+    namespace tag = square_tag;
+    const tag::Quad quad{corners[0] * source_scale, corners[1] * source_scale,
+                         corners[2] * source_scale, corners[3] * source_scale};
+    const float contrast = std::max(1.0F, static_cast<float>(this->config_.min_otsu_std_dev_));
+    const auto match = tag::decode_square_candidate<false, true>(
+            image, quad,
+            {this->dictionary_.markerSize, this->config_.marker_border_bits_,
+             tag::kSourceRingSamples, contrast, 0},
+            [&](MarkerCode bits) -> tag::SquareCandidateDecode<> {
+                if (const auto* found = find_exact_word(this->source_dictionary_, bits))
+                    return {found->id_, found->rotation_, 0};
+                return {};
+            });
+    if (match.id < 0)
+        return false;
+    *id = match.id;
+    *rotation = match.rotation;
+    return true;
 }
 
 bool CpuDetector::Impl::identify_one(const std::vector<cv::Point2f>& corners, const cv::Mat& image,
@@ -988,7 +1122,7 @@ Status CpuDetector::Impl::detect(const cv::Mat& image, CpuResult* out, std::stri
                         this->dictionary_.markerSize * this->dictionary_.markerSize *
                         this->config_.max_erroneous_bits_in_border_rate_);
                 if (!detail::visible_grid_matches(image, this->decoded_grids_[id], corners, budget,
-                                                  ring_budget))
+                                                  ring_budget, this->config_.marker_border_bits_))
                     continue;
                 frame.ids_.push_back(id);
                 frame.corners_.push_back(std::move(corners));
@@ -1014,11 +1148,542 @@ Status CpuDetector::Impl::detect(const cv::Mat& image, CpuResult* out, std::stri
         return Status::kInvalidImage;
     }
 }
-Status CpuDetector::Impl::detect_pass(const cv::Mat& image, CpuResult* out,
-                                      std::string* out_message, unsigned edge_mask,
-                                      detail::DistantPrintRegions* native_regions,
-                                      detail::RepeatedPrintProposals* repeated,
-                                      detail::CpuRegionProposals* prior, float rim_fit_side_px) {
+namespace {
+
+std::size_t bucket_by_depth(const std::vector<CandidateNode>& nodes,
+                            std::vector<std::vector<std::size_t>>& buckets) {
+    int maximum = 0;
+    for (const auto& node : nodes)
+        maximum = std::max(maximum, node.depth_);
+    const auto count = static_cast<std::size_t>(maximum) + 1;
+    if (buckets.size() < count)
+        buckets.resize(count);
+    for (std::size_t depth = 0; depth < count; ++depth)
+        buckets[depth].clear();
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+        buckets[static_cast<std::size_t>(nodes[i].depth_)].push_back(i);
+    return count;
+}
+
+std::size_t suppress_ancestors(const std::vector<CandidateNode>& nodes, int parent,
+                               std::vector<std::uint8_t>& visited) {
+    std::size_t newly_visited = 0;
+    while (parent != -1) {
+        const auto index = static_cast<std::size_t>(parent);
+        newly_visited += visited[index] == 0U;
+        visited[index] = 1U;
+        parent = nodes[index].parent_;
+    }
+    return newly_visited;
+}
+
+}  // namespace
+
+bool CpuDetector::Impl::parallel_candidates(std::size_t count) const {
+    return this->options_.parallel_decode_ && cv::getNumThreads() > 1 && count > 1U &&
+           count >= static_cast<std::size_t>(this->options_.min_parallel_candidates_);
+}
+
+void CpuDetector::Impl::prepare_decode_batch(const std::vector<CandidateNode>& nodes,
+                                             const std::vector<std::size_t>& batch) {
+    auto& scratch = this->frame_candidates_;
+    std::size_t maximum_level = 0;
+    const int perimeter = this->config_.min_side_length_canonical_img_px_ * 4;
+    for (const auto index : batch) {
+        scratch.visited_[index] = 1U;
+        if (!this->config_.use_aruco3_detection_)
+            continue;
+        const auto level = select_decode_level(nodes[index].contour_.size(), perimeter,
+                                               scratch.pyramid_scales_);
+        scratch.pyramid_levels_[index] = level;
+        maximum_level = std::max(maximum_level, level);
+    }
+    // No worker may mutate the shared pyramid after this point.
+    if (!this->sparse_active_)
+        this->ensure_level(maximum_level);
+}
+
+bool CpuDetector::Impl::decode_candidate(CandidateNode& node, std::size_t index,
+                                         const cv::Mat& image, float source_scale,
+                                         DecodeWorkspace& workspace) {
+    auto& scratch = this->frame_candidates_;
+    int* id = &scratch.ids_[index];
+    int* rotation = &scratch.rotations_[index];
+    const auto level = scratch.pyramid_levels_[index];
+    const auto try_contours = [&](const auto& identify) {
+        if (identify(node.corners_))
+            return true;
+        for (const auto& close : node.close_contours_) {
+            if (identify(close.corners_)) {
+                node.corners_ = close.corners_;
+                node.contour_ = close.contour_;
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto canonical = [&](const std::vector<cv::Point2f>& corners) {
+        return this->identify_one(corners, this->pyramid_[level], scratch.pyramid_scales_[level],
+                                  id, rotation, workspace, static_cast<int>(level));
+    };
+    if (try_contours(canonical))
+        return true;
+
+    // Sparse cell centers may read another rotation of the same word. Only
+    // use that signal once canonical cell-area votes have rejected the group.
+    const auto native = [&](const std::vector<cv::Point2f>& corners) {
+        return this->identify_square_payload(image, corners, source_scale, id, rotation);
+    };
+    if (this->options_.shared_square_payload_ && try_contours(native))
+        return true;
+
+    if (this->small_code_error_limit_ < 0)
+        return false;
+    const auto word = detail::read_tile_payload36(image, node.corners_,
+                                                  *this->options_.exposure_bracket_->native_tiles_,
+                                                  this->small_border_error_limit_);
+    return word &&
+           this->match_word(square_tag::convert_opencv_word(*word, 36), this->valid_code_bits_,
+                            this->small_code_error_limit_, id, rotation);
+}
+
+void CpuDetector::Impl::decode_candidates(std::vector<CandidateNode>& nodes, const cv::Mat& image,
+                                          int segmentation_width) {
+    auto& scratch = this->frame_candidates_;
+    const auto count = nodes.size();
+    scratch.ids_.assign(count, -1);
+    scratch.rotations_.assign(count, 0);
+    scratch.valid_.assign(count, 0U);
+    scratch.visited_.assign(count, 0U);
+    scratch.pyramid_levels_.assign(count, 0U);
+    const auto depth_count = bucket_by_depth(nodes, scratch.by_depth_);
+    const float source_scale = static_cast<float>(image.cols) / segmentation_width;
+    std::size_t counter = 0;
+    for (std::size_t depth = 0; depth < depth_count && counter < count; ++depth) {
+        const auto& batch = scratch.by_depth_[depth];
+        this->prepare_decode_batch(nodes, batch);
+        const bool parallel = this->parallel_candidates(batch.size());
+        const auto decode_batch = [&](const cv::Range& range) {
+            DecodeWorkspace& workspace =
+                    parallel ? this->parallel_workspaces_.getRef() : this->serial_workspace_;
+            for (int position = range.start; position < range.end; ++position) {
+                const auto index = batch[static_cast<std::size_t>(position)];
+                scratch.valid_[index] =
+                        this->decode_candidate(nodes[index], index, image, source_scale, workspace);
+            }
+        };
+        const cv::Range range(0, static_cast<int>(batch.size()));
+        if (parallel)
+            cv::parallel_for_(range, decode_batch, cv::getNumThreads());
+        else
+            decode_batch(range);
+
+        for (const auto index : batch)
+            if (scratch.valid_[index])
+                counter += suppress_ancestors(nodes, nodes[index].parent_, scratch.visited_);
+        counter += batch.size();
+    }
+}
+
+float CpuDetector::Impl::candidate_image_scale(const cv::Mat& image, CandidateImage& frame) const {
+    float scale = 1.0F;
+    frame.bracket_ = this->options_.exposure_bracket_.has_value();
+    if (!frame.bracket_ && this->config_.use_aruco3_detection_) {
+        const float canonical = static_cast<float>(this->config_.min_side_length_canonical_img_px_);
+        scale = canonical /
+                (canonical + static_cast<float>(std::max(image.cols, image.rows)) *
+                                     this->config_.min_marker_length_ratio_original_img_);
+        if (frame.box_step_ > 0)
+            scale = 1.0F / frame.box_step_;
+        const float image_area = static_cast<float>(static_cast<double>(image.cols) * image.rows);
+        const float marker_area = canonical * canonical;
+        frame.pyramid_levels_ =
+                std::max(0, static_cast<int>(std::log2(image_area / marker_area) / 2.0F));
+        const float scaled_area = image_area * scale * scale;
+        frame.closest_level_ = std::max(0, cvRound(std::log2(image_area / scaled_area) / 2.0F));
+        frame.pyramid_levels_ = std::max(frame.pyramid_levels_, frame.closest_level_);
+        if (this->options_.decode_at_source_resolution_) {
+            frame.pyramid_levels_ = 0;
+            frame.closest_level_ = 0;
+        }
+    }
+    return scale;
+}
+
+Status CpuDetector::Impl::prepare_candidate_image(const cv::Mat& image, unsigned edge_mask,
+                                                  CandidateImage& frame, std::string* out_message) {
+    frame.box_step_ = this->options_.candidate_box_stride_px_;
+    const int box_step = frame.box_step_;
+    const float scale = this->candidate_image_scale(image, frame);
+    const int minimum_extent = box_step > 0 ? 1 : 0;
+    const cv::Size segmentation_size(std::max(minimum_extent, cvRound(scale * image.cols)),
+                                     std::max(minimum_extent, cvRound(scale * image.rows)));
+    if (segmentation_size.empty()) {
+        message(out_message, "downscaling produces an empty segmentation image");
+        return Status::kInvalidImage;
+    }
+    cv::Mat& segmentation = frame.pixels_;
+    segmentation = image;
+    if (scale != 1.0F) {
+        if (box_step != 0) {
+            detail::sample_box_grid(image, this->segmentation_, segmentation_size, box_step);
+        } else {
+            cv::resize(image, this->segmentation_, segmentation_size);
+        }
+        segmentation = this->segmentation_;
+    }
+    const int neighborhood = this->windows_.back() / 2 + 2;
+    int trim_top = 0;
+    if (!frame.bracket_ && this->options_.decode_at_source_resolution_ &&
+        segmentation.cols >= segmentation.rows && this->config_.adaptive_thresh_constant_ >= 1.0) {
+        const cv::Range rows = informative_rows(segmentation, neighborhood);
+        if (rows.empty()) {
+            segmentation.release();
+            return Status::kOk;
+        }
+        trim_top = rows.start;
+        segmentation = segmentation.rowRange(rows);
+    }
+    frame.unpadded_size_ = segmentation_size;
+    frame.trim_top_ = trim_top;
+    return this->pad_candidate_image(frame, neighborhood, edge_mask, out_message);
+}
+
+Status CpuDetector::Impl::pad_candidate_image(CandidateImage& frame, int neighborhood,
+                                              unsigned edge_mask, std::string* out_message) {
+    cv::Mat& segmentation = frame.pixels_;
+    const auto [pad_top, pad_bottom, pad_left, pad_right] =
+            candidate_edge_padding(frame, neighborhood, edge_mask);
+    const bool padded = pad_top + pad_bottom + pad_left + pad_right != 0;
+    if (padded) {
+        if (static_cast<std::int64_t>(segmentation.cols + pad_left + pad_right) *
+                    (segmentation.rows + pad_top + pad_bottom) >
+            std::numeric_limits<int>::max()) {
+            message(out_message, "padded candidate image exceeds INT_MAX pixels");
+            return Status::kInvalidImage;
+        }
+        cv::copyMakeBorder(segmentation, this->padded_segmentation_, pad_top, pad_bottom, pad_left,
+                           pad_right, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar(255));
+        segmentation = this->padded_segmentation_;
+    }
+    frame.pad_top_ = pad_top;
+    frame.pad_left_ = pad_left;
+    frame.padded_ = padded;
+    return Status::kOk;
+}
+
+void CpuDetector::Impl::prepare_frame_pyramid(const cv::Mat& image, const CandidateImage& frame) {
+    this->pyramid_.resize(static_cast<std::size_t>(frame.pyramid_levels_) + 1U);
+    this->pyramid_sizes_.resize(this->pyramid_.size());
+    this->pyramid_[0] = image;
+    this->pyramid_sizes_[0] = image.size();
+    for (std::size_t level = 1U; level < this->pyramid_.size(); ++level) {
+        const cv::Size previous = this->pyramid_sizes_[level - 1U];
+        this->pyramid_sizes_[level] = cv::Size((previous.width + 1) / 2, (previous.height + 1) / 2);
+    }
+    auto& scales = this->frame_candidates_.pyramid_scales_;
+    scales.clear();
+    if (this->config_.use_aruco3_detection_) {
+        for (const auto& size : this->pyramid_sizes_)
+            scales.push_back(static_cast<float>(size.width) / frame.unpadded_size_.width);
+    } else {
+        scales.push_back(1.0F);
+    }
+    this->built_level_ = 0U;
+    if (!this->options_.reuse_pyramid_) {
+        this->pyramid_.clear();
+        cv::buildPyramid(image, this->pyramid_, frame.pyramid_levels_);
+        this->built_level_ = static_cast<std::size_t>(frame.pyramid_levels_);
+    }
+}
+
+bool CpuDetector::Impl::prepare_candidate_masks(const CandidateImage& frame,
+                                                detail::CpuRegionProposals*& prior) {
+    const cv::Mat& segmentation = frame.pixels_;
+    // Padded and source-resolution searches can consult additional native pixels.
+    if (frame.bracket_ || frame.box_step_ || frame.padded_ || frame.use_local_components_ ||
+        this->options_.decode_at_source_resolution_ || segmentation.isSubmatrix() ||
+        !segmentation.isContinuous())
+        prior = nullptr;
+    if (prior && prior->matches(segmentation)) {
+        return true;
+    }
+    this->build_candidate_masks(frame);
+    return false;
+}
+
+void CpuDetector::Impl::build_candidate_masks(const CandidateImage& frame) {
+    const cv::Mat& segmentation = frame.pixels_;
+    if (frame.use_local_components_) {
+        detail::local_component_mask(segmentation, this->options_.local_component_min_transitions_,
+                                     this->options_.local_component_contrast_,
+                                     static_cast<int>(this->config_.adaptive_thresh_constant_),
+                                     this->active_component_tiles_, this->component_bits_);
+    } else if (frame.bracket_) {
+        return;
+    } else if (this->options_.multiwindow_threshold_) {
+        this->threshold_workspace_.apply(segmentation, this->windows_,
+                                         this->config_.adaptive_thresh_constant_, &this->binary_,
+                                         this->options_.threshold_parallel_min_pixels_,
+                                         this->options_.threshold_max_prefix_bytes_);
+    } else {
+        const auto threshold_windows = [&](const cv::Range& range) {
+            for (int index = range.start; index < range.end; ++index) {
+                const std::size_t w = static_cast<std::size_t>(index);
+                cv::adaptiveThreshold(segmentation, this->binary_[w], 255.0,
+                                      cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV,
+                                      this->windows_[w], this->config_.adaptive_thresh_constant_);
+            }
+        };
+        const cv::Range range(0, static_cast<int>(this->windows_.size()));
+        if (this->options_.parallel_windows_ && cv::getNumThreads() > 1) {
+            cv::parallel_for_(range, threshold_windows);
+        } else {
+            threshold_windows(range);
+        }
+    }
+}
+
+void CpuDetector::Impl::append_window_contours(std::size_t window, const cv::Mat& mask,
+                                               std::vector<std::vector<cv::Point2f>>& quads,
+                                               std::vector<std::vector<cv::Point>>& paths) {
+    if (this->options_.simple_contours_) {
+        find_compact_quad_candidates(mask, this->config_, quads, paths);
+    } else if (this->options_.filtered_contours_) {
+        this->contour_workspaces_[window].append(
+                mask, this->config_, quads, paths,
+                this->options_.packed_contour_transition_fraction_);
+    } else {
+        find_quad_candidates(mask, this->config_, quads, paths);
+    }
+}
+
+void CpuDetector::Impl::trace_threshold_windows(std::vector<std::vector<cv::Point2f>>& candidates,
+                                                std::vector<std::vector<cv::Point>>& contours) {
+    const bool parallel = this->options_.parallel_windows_ && cv::getNumThreads() > 1 &&
+                          !this->options_.component_prefilter_ &&
+                          !this->options_.component_candidates_;
+    if (parallel) {
+        std::vector<std::vector<std::vector<cv::Point2f>>> window_candidates(this->binary_.size());
+        std::vector<std::vector<std::vector<cv::Point>>> window_contours(this->binary_.size());
+        cv::parallel_for_(
+                cv::Range(0, static_cast<int>(this->binary_.size())), [&](const cv::Range& range) {
+                    for (int index = range.start; index < range.end; ++index) {
+                        const std::size_t w = static_cast<std::size_t>(index);
+                        this->append_window_contours(w, this->binary_[w], window_candidates[w],
+                                                     window_contours[w]);
+                    }
+                });
+        // Keep the serial window order, including ties in the later stable perimeter sort.
+        for (std::size_t w = 0; w < this->binary_.size(); ++w) {
+            candidates.insert(candidates.end(),
+                              std::make_move_iterator(window_candidates[w].begin()),
+                              std::make_move_iterator(window_candidates[w].end()));
+            contours.insert(contours.end(), std::make_move_iterator(window_contours[w].begin()),
+                            std::make_move_iterator(window_contours[w].end()));
+        }
+    } else {
+        for (std::size_t w = 0; w < this->binary_.size(); ++w) {
+            const cv::Mat& binary = this->binary_[w];
+            const cv::Mat filtered = this->options_.component_prefilter_
+                                             ? this->prefilter_components(binary)
+                                             : binary;
+            if (this->options_.component_candidates_) {
+                this->component_candidates_.append(filtered, this->config_,
+                                                   this->options_.component_edge_band_px_,
+                                                   candidates, contours);
+            } else {
+                this->append_window_contours(w, filtered, candidates, contours);
+            }
+        }
+    }
+}
+
+void CpuDetector::Impl::trace_candidates(const cv::Mat& image, const CandidateImage& frame,
+                                         detail::CpuRegionProposals* prior, bool reuse,
+                                         detail::DistantPrintRegions* native_regions,
+                                         detail::RepeatedPrintProposals* repeated,
+                                         std::vector<std::vector<cv::Point2f>>& candidates,
+                                         std::vector<std::vector<cv::Point>>& contours) {
+    const cv::Mat& segmentation = frame.pixels_;
+    if (reuse) {
+        candidates = prior->quads_;
+        contours = prior->contours_;
+    } else if (frame.bracket_) {
+        const auto& quads = this->exposure_candidates_.find(
+                image, *this->options_.exposure_bracket_,
+                this->dictionary_.markerSize + 2 * this->config_.marker_border_bits_,
+                this->config_.marker_border_bits_, native_regions, repeated);
+        candidates.reserve(candidates.size() + quads.size());
+        contours.reserve(contours.size() + quads.size());
+        for (const auto& quad : quads) {
+            candidates.emplace_back(quad.begin(), quad.end());
+            contours.emplace_back(quad.begin(), quad.end());
+        }
+    } else if (frame.use_local_components_) {
+        apriltag_small_cpu::ComponentConfig proposals;
+        proposals.minimum_quad_side_samples_ = this->options_.local_component_min_side_;
+        proposals.maximum_quad_side_samples_ = this->options_.local_component_max_side_;
+        this->local_components_.extract_packed(segmentation.size(), this->component_bits_,
+                                               proposals, contours, nullptr);
+        for (const auto& quad : contours)
+            candidates.emplace_back(quad.begin(), quad.end());
+        if (this->options_.coarse_components_) {
+            const float center = (frame.box_step_ - 2) / 2 + .5F;
+            const cv::Point2f origin(center - frame.box_step_ * frame.pad_left_,
+                                     center + frame.box_step_ * (frame.trim_top_ - frame.pad_top_));
+            this->coarse_components_.append(image, segmentation, frame.box_step_, origin,
+                                            *this->options_.coarse_components_,
+                                            this->options_.local_component_max_side_, candidates,
+                                            contours);
+        }
+    } else {
+        this->trace_threshold_windows(candidates, contours);
+    }
+    if (prior && !reuse) {
+        prior->pixels_.release();
+        prior->quads_ = candidates;
+        prior->contours_ = contours;
+        frame.pixels_.copyTo(prior->pixels_);
+    }
+    restore_candidate_rows(frame, candidates, contours);
+}
+
+void CpuDetector::Impl::refine_full_level(const cv::Mat& level, cv::Size size, int window,
+                                          cv::InputOutputArray subpix_corners,
+                                          std::vector<cv::Point2f>& corners,
+                                          DecodeWorkspace& workspace) const {
+    if (this->options_.cached_refinement_) {
+        workspace.full_refinement_sizes_[0] = size;
+        workspace.sparse_.refine(level, workspace.full_refinement_sizes_, 0, &corners, window,
+                                 this->config_.corner_refinement_max_iterations_,
+                                 this->config_.corner_refinement_min_accuracy_px_);
+    } else {
+        cv::cornerSubPix(level, subpix_corners, cv::Size(window, window), cv::Size(-1, -1),
+                         cv::TermCriteria(cv::TermCriteria::MAX_ITER | cv::TermCriteria::EPS,
+                                          this->config_.corner_refinement_max_iterations_,
+                                          this->config_.corner_refinement_min_accuracy_px_));
+    }
+}
+
+void CpuDetector::Impl::refine_pyramid_corners(const CandidateImage& frame,
+                                               std::vector<cv::Point2f>& corners,
+                                               DecodeWorkspace& workspace) const {
+    if (this->sparse_active_ && workspace.sparse_epoch_ != this->frame_epoch_) {
+        workspace.sparse_.reset(this->options_.sparse_tile_side_px_,
+                                this->options_.sparse_full_level_ratio_);
+        workspace.sparse_epoch_ = this->frame_epoch_;
+    }
+    const float initial =
+            static_cast<float>(
+                    this->pyramid_sizes_[static_cast<std::size_t>(frame.closest_level_)].width) /
+            static_cast<float>(frame.unpadded_size_.width);
+    cv::Mat matrix(corners);
+    if (initial != 1.0F) {
+        matrix *= static_cast<double>(initial);
+    }
+    for (int p = frame.closest_level_ - 1; p >= 0; --p) {
+        matrix *= 2.0;
+        const cv::Size level_size = this->pyramid_sizes_[static_cast<std::size_t>(p)];
+        const int window = std::max(level_size.width, level_size.height) > 1080 ? 5 : 3;
+        if (this->sparse_active_) {
+            workspace.sparse_.refine(this->pyramid_[0], this->pyramid_sizes_, p, &corners, window,
+                                     this->config_.corner_refinement_max_iterations_,
+                                     this->config_.corner_refinement_min_accuracy_px_);
+        } else {
+            this->refine_full_level(this->pyramid_[static_cast<std::size_t>(p)], level_size, window,
+                                    matrix, corners, workspace);
+        }
+    }
+}
+
+void CpuDetector::Impl::refine_source_corners(const cv::Mat& image,
+                                              std::vector<cv::Point2f>& corners,
+                                              DecodeWorkspace& workspace) const {
+    const float module = average_module_size(corners, this->dictionary_.markerSize,
+                                             this->config_.marker_border_bits_);
+    const int window = std::min(
+            this->config_.corner_refinement_win_size_px_,
+            std::max(1, cvRound(static_cast<float>(
+                                        this->config_.relative_corner_refinement_win_size_) *
+                                module)));
+    this->refine_full_level(image, image.size(), window, corners, corners, workspace);
+}
+
+void CpuDetector::Impl::refine_decoded_grid(const cv::Mat& image, int id, float rim_fit_side_px,
+                                            std::vector<cv::Point2f>& corners,
+                                            DecodeWorkspace& workspace) {
+    if (this->options_.decoded_grid_radius_px_ != 0 &&
+        needs_decoded_grid_fit(corners, rim_fit_side_px)) {
+        auto fitted = corners;
+        int verified_id = -1, rotation = -1;
+        const auto grid_fit = this->options_.dense_decoded_grid_ ? detail::fit_dense_decoded_grid
+                                                                 : detail::fit_decoded_grid;
+        if (grid_fit(image, this->decoded_grids_[id], this->options_.decoded_grid_radius_px_,
+                     fitted) &&
+            this->identify_one(fitted, image, 1.0F, &verified_id, &rotation, workspace, 0) &&
+            verified_id == id && rotation == 0) {
+            corners.swap(fitted);
+        }
+    }
+}
+
+const std::vector<std::size_t>& CpuDetector::Impl::accepted_candidates(std::size_t count) {
+    const auto& valid = this->frame_candidates_.valid_;
+    auto& accepted = this->frame_candidates_.accepted_;
+    accepted.clear();
+    accepted.reserve(count);
+    for (std::size_t v = 0; v < count; ++v) {
+        if (valid[v] != 0U) {
+            accepted.push_back(v);
+        }
+    }
+    return accepted;
+}
+
+void CpuDetector::Impl::refine_detections(const cv::Mat& image, const CandidateImage& frame,
+                                          const std::vector<CandidateNode>& nodes,
+                                          float rim_fit_side_px, CpuResult& result) {
+    auto& scratch = this->frame_candidates_;
+    const auto& ids = scratch.ids_;
+    const auto& rotations = scratch.rotations_;
+    const std::size_t count = nodes.size();
+    const auto& accepted = this->accepted_candidates(count);
+    result.ids_.resize(accepted.size());
+    result.corners_.resize(accepted.size());
+    if (!accepted.empty() && this->config_.use_aruco3_detection_ && !this->sparse_active_) {
+        this->ensure_level(static_cast<std::size_t>(frame.closest_level_));
+    }
+    const bool parallel_refine = this->parallel_candidates(accepted.size());
+    const auto refine_batch = [&](const cv::Range& range) {
+        DecodeWorkspace& workspace =
+                parallel_refine ? this->parallel_workspaces_.getRef() : this->serial_workspace_;
+        for (int index = range.start; index < range.end; ++index) {
+            const std::size_t destination = static_cast<std::size_t>(index);
+            const std::size_t v = accepted[destination];
+            std::vector<cv::Point2f> corners = nodes[v].corners_;
+            square_tag::orient_decoded_corners(corners, rotations[v]);
+            if (this->config_.use_aruco3_detection_) {
+                this->refine_pyramid_corners(frame, corners, workspace);
+            } else if (this->config_.corner_refine_method_ == CornerRefineMethod::kSubpix) {
+                this->refine_source_corners(image, corners, workspace);
+            }
+            this->refine_decoded_grid(image, ids[v], rim_fit_side_px, corners, workspace);
+            result.ids_[destination] = ids[v];
+            result.corners_[destination] = std::move(corners);
+        }
+    };
+    const cv::Range refine_range(0, static_cast<int>(accepted.size()));
+    if (parallel_refine) {
+        cv::parallel_for_(refine_range, refine_batch, cv::getNumThreads());
+    } else {
+        refine_batch(refine_range);
+    }
+    result.rejected_count_ = count - result.ids_.size();
+}
+
+Status CpuDetector::Impl::validate_pass(const cv::Mat& image, const CpuResult* out,
+                                        std::string* out_message) const {
     if (out == nullptr) {
         message(out_message, "result must not be null");
         return Status::kInvalidArgument;
@@ -1027,583 +1692,98 @@ Status CpuDetector::Impl::detect_pass(const cv::Mat& image, CpuResult* out,
         message(out_message, "initialize() has not been called");
         return Status::kNotInitialized;
     }
-    if (image.empty() || image.type() != CV_8UC1 || image.dims != 2 || image.cols > 65536 ||
-        image.rows > 65536 ||
-        image.total() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-        image.step < static_cast<std::size_t>(image.cols)) {
+    if (!detail::has_gray8_rows(image)) {
         message(out_message,
                 "image must be nonempty CV_8UC1, with valid stride, sides <=65536 and at most "
                 "INT_MAX pixels");
         return Status::kInvalidImage;
     }
-    const auto first = reinterpret_cast<std::uintptr_t>(image.data);
-    const auto end = reinterpret_cast<std::uintptr_t>(image.dataend);
-    const std::size_t width = static_cast<std::size_t>(image.cols);
-    const std::size_t last_row = static_cast<std::size_t>(image.rows - 1);
-    if (image.step[1] != 1U || end < first || end - first < width ||
-        (last_row != 0U && image.step[0] > (end - first - width) / last_row)) {
+    if (!detail::has_complete_gray8_storage(image)) {
         message(out_message, "image storage must cover all visible bytes of each Gray8 row");
         return Status::kInvalidImage;
     }
+    return Status::kOk;
+}
+
+void CpuDetector::Impl::begin_frame(const cv::Mat& image) {
+    ++this->frame_epoch_;
+    if (this->frame_epoch_ == 0U) {
+        this->parallel_workspaces_.cleanup();
+        this->serial_workspace_.sparse_epoch_ = 0U;
+        ++this->frame_epoch_;
+    }
+    this->sparse_active_ = this->options_.sparse_pyramid_ && this->config_.use_aruco3_detection_ &&
+                           !image.isSubmatrix();
+}
+
+std::vector<CandidateNode> CpuDetector::Impl::group_candidate_nodes(
+        const CandidateImage& frame, std::vector<std::vector<cv::Point2f>>& candidates,
+        std::vector<std::vector<cv::Point>>& contours, CpuStageTimes& times,
+        Clock::time_point trace_start) {
+    for (std::vector<cv::Point2f>& candidate : candidates) {
+        reorder_corners(candidate);
+    }
+    const bool profile = this->options_.profile_stages_;
+    Clock::time_point group_start{};
+    finish_stage(times.trace_ms_, profile, trace_start, &group_start);
+    // Test group bounds in the coordinates used for extraction. A fitted
+    // padded contour may be just outside the source while another member is visible.
+    const cv::Size group_size = frame.padded_ ? frame.pixels_.size() : frame.unpadded_size_;
+    std::vector<CandidateNode> nodes =
+            this->options_.spatial_grouping_
+                    ? detail::filter_spatial_candidates(group_size, candidates, contours,
+                                                        this->config_, this->dictionary_.markerSize)
+                    : filter_too_close_candidates(group_size, candidates, contours, this->config_,
+                                                  this->dictionary_.markerSize);
+    finish_stage(times.group_ms_, profile, group_start);
+    if (this->sparse_active_ && !this->sparse_work_is_smaller(nodes, frame.closest_level_)) {
+        this->sparse_active_ = false;
+    }
+    return nodes;
+}
+
+Status CpuDetector::Impl::detect_pass(const cv::Mat& image, CpuResult* out,
+                                      std::string* out_message, unsigned edge_mask,
+                                      detail::DistantPrintRegions* native_regions,
+                                      detail::RepeatedPrintProposals* repeated,
+                                      detail::CpuRegionProposals* prior, float rim_fit_side_px) {
+    const Status validated = this->validate_pass(image, out, out_message);
+    if (validated != Status::kOk) {
+        return validated;
+    }
     try {
         CpuResult result;
-        ++this->frame_epoch_;
-        if (this->frame_epoch_ == 0U) {
-            this->parallel_workspaces_.cleanup();
-            this->serial_workspace_.sparse_epoch_ = 0U;
-            ++this->frame_epoch_;
-        }
-        this->sparse_active_ = this->options_.sparse_pyramid_ &&
-                               this->config_.use_aruco3_detection_ && !image.isSubmatrix();
+        this->begin_frame(image);
         const bool profile = this->options_.profile_stages_;
         Clock::time_point start = profile ? Clock::now() : Clock::time_point{};
-        const int box_step = this->options_.candidate_box_stride_px_;
-        float scale = 1.0F;
-        int levels = 0;
-        int closest = 0;
-        const bool bracket = this->options_.exposure_bracket_.has_value();
-        if (!bracket && this->config_.use_aruco3_detection_) {
-            const float canonical =
-                    static_cast<float>(this->config_.min_side_length_canonical_img_px_);
-            scale = canonical /
-                    (canonical + static_cast<float>(std::max(image.cols, image.rows)) *
-                                         this->config_.min_marker_length_ratio_original_img_);
-            if (box_step > 0)
-                scale = 1.0F / box_step;
-            const float image_area =
-                    static_cast<float>(static_cast<double>(image.cols) * image.rows);
-            const float marker_area = canonical * canonical;
-            levels = std::max(0, static_cast<int>(std::log2(image_area / marker_area) / 2.0F));
-            const float scaled_area = image_area * scale * scale;
-            closest = std::max(0, cvRound(std::log2(image_area / scaled_area) / 2.0F));
-            levels = std::max(levels, closest);
-            if (this->options_.decode_at_source_resolution_) {
-                levels = 0;
-                closest = 0;
-            }
+        CandidateImage frame;
+        const Status prepared = this->prepare_candidate_image(image, edge_mask, frame, out_message);
+        if (prepared != Status::kOk) {
+            return prepared;
         }
-        const int minimum_extent = box_step > 0 ? 1 : 0;
-        const cv::Size segmentation_size(std::max(minimum_extent, cvRound(scale * image.cols)),
-                                         std::max(minimum_extent, cvRound(scale * image.rows)));
-        if (segmentation_size.width <= 0 || segmentation_size.height <= 0) {
-            message(out_message, "downscaling produces an empty segmentation image");
-            return Status::kInvalidImage;
+        if (frame.pixels_.empty()) {
+            *out = std::move(result);
+            return Status::kOk;
         }
-        cv::Mat segmentation = image;
-        if (scale != 1.0F) {
-            if (box_step != 0) {
-                detail::sample_box_grid(image, this->segmentation_, segmentation_size, box_step);
-            } else {
-                cv::resize(image, this->segmentation_, segmentation_size);
-            }
-            segmentation = this->segmentation_;
-        }
-        const int neighborhood = this->windows_.back() / 2 + 2;
-        int trim_top = 0;
-        if (!bracket && this->options_.decode_at_source_resolution_ &&
-            segmentation.cols >= segmentation.rows &&
-            this->config_.adaptive_thresh_constant_ >= 1.0) {
-            const cv::Range rows = informative_rows(segmentation, neighborhood);
-            if (rows.empty()) {
-                *out = std::move(result);
-                return Status::kOk;
-            }
-            trim_top = rows.start;
-            segmentation = segmentation.rowRange(rows);
-        }
-        int pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
-        if (edge_mask != 0U) {
-            if ((edge_mask & 4U) && trim_top == 0 && edge_has_contrast(segmentation, true, false))
-                pad_top = neighborhood;
-            if ((edge_mask & 8U) && trim_top + segmentation.rows == segmentation_size.height &&
-                edge_has_contrast(segmentation, true, true))
-                pad_bottom = neighborhood;
-            if ((edge_mask & 1U) && edge_has_contrast(segmentation, false, false))
-                pad_left = neighborhood;
-            if ((edge_mask & 2U) && edge_has_contrast(segmentation, false, true))
-                pad_right = neighborhood;
-        }
-        const bool padded = pad_top || pad_bottom || pad_left || pad_right;
-        if (padded) {
-            if (static_cast<std::int64_t>(segmentation.cols + pad_left + pad_right) *
-                        (segmentation.rows + pad_top + pad_bottom) >
-                std::numeric_limits<int>::max()) {
-                message(out_message, "padded candidate image exceeds INT_MAX pixels");
-                return Status::kInvalidImage;
-            }
-            cv::copyMakeBorder(segmentation, this->padded_segmentation_, pad_top, pad_bottom,
-                               pad_left, pad_right, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED,
-                               cv::Scalar(255));
-            segmentation = this->padded_segmentation_;
-        }
-        this->pyramid_.resize(static_cast<std::size_t>(levels) + 1U);
-        this->pyramid_sizes_.resize(this->pyramid_.size());
-        this->pyramid_[0] = image;
-        this->pyramid_sizes_[0] = image.size();
-        for (std::size_t level = 1U; level < this->pyramid_.size(); ++level) {
-            const cv::Size previous = this->pyramid_sizes_[level - 1U];
-            this->pyramid_sizes_[level] =
-                    cv::Size((previous.width + 1) / 2, (previous.height + 1) / 2);
-        }
-        this->built_level_ = 0U;
-        if (!this->options_.reuse_pyramid_) {
-            this->pyramid_.clear();
-            cv::buildPyramid(image, this->pyramid_, levels);
-            this->built_level_ = static_cast<std::size_t>(levels);
-        }
-        if (profile) {
-            result.stage_times_.preprocess_ms_ = elapsed_ms(start);
-            start = Clock::now();
-        }
-        const bool use_local_components = this->options_.local_component_min_transitions_ != 0 &&
-                                          segmentation.rows < 32768 && segmentation.cols < 32768;
-        // Padded and source-resolution searches can consult additional native pixels.
-        if (bracket || box_step || padded || use_local_components ||
-            this->options_.decode_at_source_resolution_ || segmentation.isSubmatrix() ||
-            !segmentation.isContinuous())
-            prior = nullptr;
-        const bool reuse = prior && prior->matches(segmentation);
-        if (!reuse && use_local_components) {
-            detail::local_component_mask(segmentation,
-                                         this->options_.local_component_min_transitions_,
-                                         this->options_.local_component_contrast_,
-                                         static_cast<int>(this->config_.adaptive_thresh_constant_),
-                                         this->active_component_tiles_, this->component_bits_);
-        } else if (!reuse && !bracket && this->options_.multiwindow_threshold_) {
-            this->threshold_workspace_.apply(
-                    segmentation, this->windows_, this->config_.adaptive_thresh_constant_,
-                    &this->binary_, this->options_.threshold_parallel_min_pixels_,
-                    this->options_.threshold_max_prefix_bytes_);
-        } else if (!reuse && !bracket) {
-            const auto threshold_windows = [&](const cv::Range& range) {
-                for (int index = range.start; index < range.end; ++index) {
-                    const std::size_t w = static_cast<std::size_t>(index);
-                    cv::adaptiveThreshold(segmentation, this->binary_[w], 255.0,
-                                          cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY_INV,
-                                          this->windows_[w],
-                                          this->config_.adaptive_thresh_constant_);
-                }
-            };
-            const cv::Range range(0, static_cast<int>(this->windows_.size()));
-            if (this->options_.parallel_windows_ && cv::getNumThreads() > 1) {
-                cv::parallel_for_(range, threshold_windows);
-            } else {
-                threshold_windows(range);
-            }
-        }
-        if (profile) {
-            result.stage_times_.threshold_ms_ = elapsed_ms(start);
-            start = Clock::now();
-        }
-        const Clock::time_point candidates_start = start;
+        this->prepare_frame_pyramid(image, frame);
+        finish_stage(result.stage_times_.preprocess_ms_, profile, start, &start);
+        frame.use_local_components_ = this->options_.local_component_min_transitions_ != 0 &&
+                                      frame.pixels_.rows < 32768 && frame.pixels_.cols < 32768;
+        const bool reuse = this->prepare_candidate_masks(frame, prior);
+        finish_stage(result.stage_times_.threshold_ms_, profile, start, &start);
         std::vector<std::vector<cv::Point2f>> candidates;
         std::vector<std::vector<cv::Point>> contours;
-        const bool parallel = this->options_.parallel_windows_ && cv::getNumThreads() > 1 &&
-                              !this->options_.component_prefilter_ &&
-                              !this->options_.component_candidates_;
-        if (reuse) {
-            candidates = prior->quads_;
-            contours = prior->contours_;
-        } else if (bracket) {
-            exposure_candidates_.find(image, *options_.exposure_bracket_,
-                                      dictionary_.markerSize + 2 * config_.marker_border_bits_,
-                                      config_.marker_border_bits_, candidates, contours,
-                                      native_regions, repeated);
-        } else if (use_local_components) {
-            apriltag_small_cpu::ComponentConfig proposals;
-            proposals.minimum_quad_side_samples_ = this->options_.local_component_min_side_;
-            proposals.maximum_quad_side_samples_ = this->options_.local_component_max_side_;
-            this->local_components_.extract_packed(segmentation.size(), this->component_bits_,
-                                                   proposals, contours, nullptr);
-            for (const auto& quad : contours)
-                candidates.emplace_back(quad.begin(), quad.end());
-            if (this->options_.coarse_components_) {
-                const float center = (box_step - 2) / 2 + .5F;
-                const cv::Point2f origin(center - box_step * pad_left,
-                                         center + box_step * (trim_top - pad_top));
-                this->coarse_components_.append(
-                        image, segmentation, box_step, origin, *this->options_.coarse_components_,
-                        this->options_.local_component_max_side_, candidates, contours);
-            }
-        } else if (parallel) {
-            std::vector<std::vector<std::vector<cv::Point2f>>> window_candidates(
-                    this->binary_.size());
-            std::vector<std::vector<std::vector<cv::Point>>> window_contours(this->binary_.size());
-            cv::parallel_for_(
-                    cv::Range(0, static_cast<int>(this->binary_.size())),
-                    [&](const cv::Range& range) {
-                        for (int index = range.start; index < range.end; ++index) {
-                            const std::size_t w = static_cast<std::size_t>(index);
-                            if (this->options_.simple_contours_) {
-                                find_compact_quad_candidates(this->binary_[w], this->config_,
-                                                             window_candidates[w],
-                                                             window_contours[w]);
-                            } else if (this->options_.filtered_contours_) {
-                                this->contour_workspaces_[w].append(
-                                        this->binary_[w], this->config_, window_candidates[w],
-                                        window_contours[w],
-                                        this->options_.packed_contour_transition_fraction_);
-                            } else {
-                                find_quad_candidates(this->binary_[w], this->config_,
-                                                     window_candidates[w], window_contours[w]);
-                            }
-                        }
-                    });
-            // Keep the serial window order, including ties in the later stable perimeter sort.
-            for (std::size_t w = 0; w < this->binary_.size(); ++w) {
-                candidates.insert(candidates.end(),
-                                  std::make_move_iterator(window_candidates[w].begin()),
-                                  std::make_move_iterator(window_candidates[w].end()));
-                contours.insert(contours.end(), std::make_move_iterator(window_contours[w].begin()),
-                                std::make_move_iterator(window_contours[w].end()));
-            }
-        } else {
-            for (std::size_t w = 0; w < this->binary_.size(); ++w) {
-                const cv::Mat& binary = this->binary_[w];
-                const cv::Mat filtered = this->options_.component_prefilter_
-                                                 ? this->prefilter_components(binary)
-                                                 : binary;
-                if (this->options_.component_candidates_) {
-                    this->component_candidates_.append(filtered, this->config_,
-                                                       this->options_.component_edge_band_px_,
-                                                       candidates, contours);
-                } else if (this->options_.simple_contours_) {
-                    find_compact_quad_candidates(filtered, this->config_, candidates, contours);
-                } else if (this->options_.filtered_contours_) {
-                    this->contour_workspaces_[w].append(
-                            filtered, this->config_, candidates, contours,
-                            this->options_.packed_contour_transition_fraction_);
-                } else {
-                    find_quad_candidates(filtered, this->config_, candidates, contours);
-                }
-            }
-        }
-        if (prior && !reuse) {
-            prior->pixels_.release();
-            prior->quads_ = candidates;
-            prior->contours_ = contours;
-            segmentation.copyTo(prior->pixels_);
-        }
-        if (!padded && trim_top != 0) {
-            const cv::Point offset(0, trim_top);
-            for (auto& quad : candidates)
-                for (auto& corner : quad)
-                    corner += cv::Point2f(offset);
-            for (auto& contour : contours)
-                for (auto& point : contour)
-                    point += offset;
-        }
+        this->trace_candidates(image, frame, prior, reuse, native_regions, repeated, candidates,
+                               contours);
         result.candidate_count_ = candidates.size();
-        for (std::vector<cv::Point2f>& candidate : candidates) {
-            reorder_corners(candidate);
-        }
-        if (profile) {
-            result.stage_times_.trace_ms_ = elapsed_ms(start);
-            start = Clock::now();
-        }
-        // Test group bounds in the coordinates used for extraction. A fitted
-        // padded contour may be just outside the source while another member is visible.
-        const cv::Size group_size = padded ? segmentation.size() : segmentation_size;
-        std::vector<CandidateNode> nodes =
-                this->options_.spatial_grouping_
-                        ? detail::filter_spatial_candidates(group_size, candidates, contours,
-                                                            this->config_,
-                                                            this->dictionary_.markerSize)
-                        : filter_too_close_candidates(group_size, candidates, contours,
-                                                      this->config_, this->dictionary_.markerSize);
-        if (profile) {
-            result.stage_times_.group_ms_ = elapsed_ms(start);
-        }
-        if (this->sparse_active_ &&
-            !this->sparse_work_is_smaller(nodes, segmentation_size.width, closest)) {
-            this->sparse_active_ = false;
-        }
-        if (profile) {
-            result.stage_times_.candidates_ms_ = elapsed_ms(candidates_start);
-            start = Clock::now();
-        }
-        if (box_step != 0 || padded) {
-            // Group in the segmentation grid, then map each sampling center to its
-            // original pixel position. The existing decoder applies the width ratio.
-            const float ratio = static_cast<float>(segmentation_size.width) / image.cols;
-            const float center = (box_step - 2) / 2 + .5F;
-            const auto align = [&](std::vector<cv::Point2f>& corners) {
-                for (auto& point : corners) {
-                    if (padded)
-                        point += cv::Point2f(-pad_left, trim_top - pad_top);
-                    if (box_step != 0)
-                        point = ratio * (box_step * point + cv::Point2f(center, center));
-                }
-            };
-            for (auto& node : nodes) {
-                align(node.corners_);
-                for (auto& close : node.close_contours_)
-                    align(close.corners_);
-            }
-        }
-        const std::size_t count = nodes.size();
-        auto& scratch = this->frame_candidates_;
-        auto& ids = scratch.ids_;
-        auto& rotations = scratch.rotations_;
-        auto& valid = scratch.valid_;
-        auto& visited = scratch.visited_;
-        ids.assign(count, -1);
-        rotations.assign(count, 0);
-        valid.assign(count, 0U);
-        visited.assign(count, 0U);
-        int max_depth = 0;
-        for (const CandidateNode& node : nodes) {
-            max_depth = std::max(max_depth, node.depth_);
-        }
-        auto& by_depth = scratch.by_depth_;
-        const auto depth_count = static_cast<std::size_t>(max_depth) + 1U;
-        if (by_depth.size() < depth_count)
-            by_depth.resize(depth_count);
-        for (std::size_t i = 0; i < depth_count; ++i)
-            by_depth[i].clear();
-        for (std::size_t v = 0; v < count; ++v) {
-            by_depth[static_cast<std::size_t>(nodes[v].depth_)].push_back(v);
-        }
-        auto& levels_for_node = scratch.pyramid_levels_;
-        auto& scales_for_node = scratch.pyramid_scales_;
-        levels_for_node.assign(count, 0U);
-        scales_for_node.assign(count, 1.0F);
-        std::size_t counter = 0U;
-        std::size_t depth = 0U;
-        while (counter < count && depth < depth_count) {
-            const std::vector<std::size_t>& batch = by_depth[depth];
-            std::size_t maximum_level = 0U;
-            for (const std::size_t v : batch) {
-                visited[v] = 1U;
-                std::size_t level = 0U;
-                float candidate_scale = 1.0F;
-                if (this->config_.use_aruco3_detection_) {
-                    // Dimensions suffice to choose the level. Pixels are generated only when
-                    // needed.
-                    float best = std::numeric_limits<float>::max();
-                    const int perimeter = this->config_.min_side_length_canonical_img_px_ * 4;
-                    for (std::size_t p = 0; p < this->pyramid_sizes_.size(); ++p) {
-                        const float ratio = static_cast<float>(this->pyramid_sizes_[p].width) /
-                                            static_cast<float>(segmentation_size.width);
-                        const float distance =
-                                static_cast<float>(nodes[v].contour_.size()) * ratio -
-                                static_cast<float>(perimeter);
-                        if (distance < best && distance > 0.0F) {
-                            best = distance;
-                            level = p;
-                        }
-                    }
-                    candidate_scale = static_cast<float>(this->pyramid_sizes_[level].width) /
-                                      static_cast<float>(segmentation_size.width);
-                }
-
-                levels_for_node[v] = level;
-                scales_for_node[v] = candidate_scale;
-                maximum_level = std::max(maximum_level, level);
-            }
-            // No worker may mutate the shared pyramid. Generate pixels before publishing
-            // the immutable level views, then join the batch before suppression advances.
-            if (!this->sparse_active_) {
-                this->ensure_level(maximum_level);
-            }
-            const bool parallel_decode =
-                    this->options_.parallel_decode_ && cv::getNumThreads() > 1 &&
-                    batch.size() > 1U &&
-                    batch.size() >=
-                            static_cast<std::size_t>(this->options_.min_parallel_candidates_);
-            const auto decode_batch = [&](const cv::Range& range) {
-                DecodeWorkspace& workspace = parallel_decode ? this->parallel_workspaces_.getRef()
-                                                             : this->serial_workspace_;
-                for (int index = range.start; index < range.end; ++index) {
-                    const std::size_t v = batch[static_cast<std::size_t>(index)];
-                    const cv::Mat& level_image = this->pyramid_[levels_for_node[v]];
-                    const float candidate_scale = scales_for_node[v];
-                    if (this->identify_one(nodes[v].corners_, level_image, candidate_scale, &ids[v],
-                                           &rotations[v], workspace,
-                                           static_cast<int>(levels_for_node[v]))) {
-                        valid[v] = 1U;
-                        continue;
-                    }
-                    for (const MarkerCandidate& close : nodes[v].close_contours_) {
-                        if (this->identify_one(close.corners_, level_image, candidate_scale,
-                                               &ids[v], &rotations[v], workspace,
-                                               static_cast<int>(levels_for_node[v]))) {
-                            nodes[v].corners_ = close.corners_;
-                            nodes[v].contour_ = close.contour_;
-                            valid[v] = 1U;
-                            break;
-                        }
-                    }
-                    if (!valid[v] && this->small_code_error_limit_ >= 0) {
-                        const auto word = detail::read_small_tag36h11(
-                                image, nodes[v].corners_,
-                                *this->options_.exposure_bracket_->native_tiles_,
-                                this->small_border_error_limit_);
-                        if (word &&
-                            this->match_word(*word, this->valid_code_bits_,
-                                             this->small_code_error_limit_, &ids[v], &rotations[v]))
-                            valid[v] = 1U;
-                    }
-                }
-            };
-            const cv::Range batch_range(0, static_cast<int>(batch.size()));
-            if (parallel_decode) {
-                cv::parallel_for_(batch_range, decode_batch, cv::getNumThreads());
-            } else {
-                decode_batch(batch_range);
-            }
-            for (const std::size_t v : by_depth[depth]) {
-                if (valid[v] != 0U) {
-                    int parent = nodes[v].parent_;
-                    while (parent != -1) {
-                        const std::size_t index = static_cast<std::size_t>(parent);
-                        if (visited[index] == 0U) {
-                            visited[index] = 1U;
-                            ++counter;
-                        }
-                        parent = nodes[index].parent_;
-                    }
-                }
-                ++counter;
-            }
-            ++depth;
-        }
-        if (profile) {
-            result.stage_times_.decode_ms_ = elapsed_ms(start);
-            start = Clock::now();
-        }
-        auto& accepted = scratch.accepted_;
-        accepted.clear();
-        accepted.reserve(count);
-        for (std::size_t v = 0; v < count; ++v) {
-            if (valid[v] != 0U) {
-                accepted.push_back(v);
-            }
-        }
-        result.ids_.resize(accepted.size());
-        result.corners_.resize(accepted.size());
-        if (!accepted.empty() && this->config_.use_aruco3_detection_ && !this->sparse_active_) {
-            this->ensure_level(static_cast<std::size_t>(closest));
-        }
-        const bool parallel_refine =
-                this->options_.parallel_decode_ && cv::getNumThreads() > 1 &&
-                accepted.size() > 1U &&
-                accepted.size() >=
-                        static_cast<std::size_t>(this->options_.min_parallel_candidates_);
-        const auto refine_batch = [&](const cv::Range& range) {
-            DecodeWorkspace& workspace =
-                    parallel_refine ? this->parallel_workspaces_.getRef() : this->serial_workspace_;
-            for (int index = range.start; index < range.end; ++index) {
-                const std::size_t destination = static_cast<std::size_t>(index);
-                const std::size_t v = accepted[destination];
-                std::vector<cv::Point2f> corners = nodes[v].corners_;
-                std::rotate(corners.begin(), corners.begin() + (4 - rotations[v]), corners.end());
-                if (this->config_.use_aruco3_detection_) {
-                    if (this->sparse_active_ && workspace.sparse_epoch_ != this->frame_epoch_) {
-                        workspace.sparse_.reset(this->options_.sparse_tile_side_px_,
-                                                this->options_.sparse_full_level_ratio_);
-                        workspace.sparse_epoch_ = this->frame_epoch_;
-                    }
-                    const float initial =
-                            static_cast<float>(
-                                    this->pyramid_sizes_[static_cast<std::size_t>(closest)].width) /
-                            static_cast<float>(segmentation_size.width);
-                    cv::Mat matrix(corners);
-                    if (initial != 1.0F) {
-                        matrix *= static_cast<double>(initial);
-                    }
-                    for (int p = closest - 1; p >= 0; --p) {
-                        matrix *= 2.0;
-                        const cv::Size level_size =
-                                this->pyramid_sizes_[static_cast<std::size_t>(p)];
-                        const int window =
-                                std::max(level_size.width, level_size.height) > 1080 ? 5 : 3;
-                        if (this->sparse_active_) {
-                            workspace.sparse_.refine(
-                                    this->pyramid_[0], this->pyramid_sizes_, p, &corners, window,
-                                    this->config_.corner_refinement_max_iterations_,
-                                    this->config_.corner_refinement_min_accuracy_px_);
-                        } else if (this->options_.cached_refinement_) {
-                            const cv::Mat& level = this->pyramid_[static_cast<std::size_t>(p)];
-                            workspace.full_refinement_sizes_[0] = level_size;
-                            workspace.sparse_.refine(
-                                    level, workspace.full_refinement_sizes_, 0, &corners, window,
-                                    this->config_.corner_refinement_max_iterations_,
-                                    this->config_.corner_refinement_min_accuracy_px_);
-                        } else {
-                            const cv::Mat& level = this->pyramid_[static_cast<std::size_t>(p)];
-                            cv::cornerSubPix(
-                                    level, matrix, cv::Size(window, window), cv::Size(-1, -1),
-                                    cv::TermCriteria(
-                                            cv::TermCriteria::MAX_ITER | cv::TermCriteria::EPS,
-                                            this->config_.corner_refinement_max_iterations_,
-                                            this->config_.corner_refinement_min_accuracy_px_));
-                        }
-                    }
-                } else if (this->config_.corner_refine_method_ == CornerRefineMethod::kSubpix) {
-                    const float module = average_module_size(corners, this->dictionary_.markerSize,
-                                                             this->config_.marker_border_bits_);
-                    const int window = std::min(
-                            this->config_.corner_refinement_win_size_px_,
-                            std::max(
-                                    1,
-                                    cvRound(static_cast<float>(
-                                                    this->config_
-                                                            .relative_corner_refinement_win_size_) *
-                                            module)));
-                    if (this->options_.cached_refinement_) {
-                        workspace.full_refinement_sizes_[0] = image.size();
-                        workspace.sparse_.refine(image, workspace.full_refinement_sizes_, 0,
-                                                 &corners, window,
-                                                 this->config_.corner_refinement_max_iterations_,
-                                                 this->config_.corner_refinement_min_accuracy_px_);
-                    } else {
-                        cv::cornerSubPix(
-                                image, corners, cv::Size(window, window), cv::Size(-1, -1),
-                                cv::TermCriteria(cv::TermCriteria::MAX_ITER | cv::TermCriteria::EPS,
-                                                 this->config_.corner_refinement_max_iterations_,
-                                                 this->config_.corner_refinement_min_accuracy_px_));
-                    }
-                }
-
-                const auto needs_grid_fit = [&] {
-                    if (rim_fit_side_px == 0)
-                        return true;
-                    for (int i = 0; i < 4; ++i) {
-                        const auto edge = corners[i] - corners[(i + 1) % 4];
-                        if (edge.dot(edge) > rim_fit_side_px * rim_fit_side_px)
-                            return true;
-                    }
-                    return false;
-                };
-                if (this->options_.decoded_grid_radius_px_ != 0 && needs_grid_fit()) {
-                    auto fitted = corners;
-                    int verified_id = -1, rotation = -1;
-                    const auto grid_fit = this->options_.dense_decoded_grid_
-                                                  ? detail::fit_dense_decoded_grid
-                                                  : detail::fit_decoded_grid;
-                    if (grid_fit(image, this->decoded_grids_[ids[v]],
-                                 this->options_.decoded_grid_radius_px_, fitted) &&
-                        this->identify_one(fitted, image, 1.0F, &verified_id, &rotation, workspace,
-                                           0) &&
-                        verified_id == ids[v] && rotation == 0) {
-                        corners.swap(fitted);
-                    }
-                }
-                result.ids_[destination] = ids[v];
-                result.corners_[destination] = std::move(corners);
-            }
-        };
-        const cv::Range refine_range(0, static_cast<int>(accepted.size()));
-        if (parallel_refine) {
-            cv::parallel_for_(refine_range, refine_batch, cv::getNumThreads());
-        } else {
-            refine_batch(refine_range);
-        }
-        result.rejected_count_ = count - result.ids_.size();
-        if (profile) {
-            result.stage_times_.refine_ms_ = elapsed_ms(start);
-        }
+        auto nodes = this->group_candidate_nodes(frame, candidates, contours, result.stage_times_,
+                                                 start);
+        finish_stage(result.stage_times_.candidates_ms_, profile, start, &start);
+        align_candidate_coordinates(frame, image.cols, nodes);
+        this->decode_candidates(nodes, image, frame.unpadded_size_.width);
+        finish_stage(result.stage_times_.decode_ms_, profile, start, &start);
+        this->refine_detections(image, frame, nodes, rim_fit_side_px, result);
+        finish_stage(result.stage_times_.refine_ms_, profile, start);
         this->pyramid_[0].release();
         *out = std::move(result);
         return Status::kOk;

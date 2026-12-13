@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dense_board_search.hpp"
+#include "cpu_gray_bits.hpp"
 #include "edge_curvature.hpp"
 #include "gray_view.hpp"
-#include "packed_gray_bits.hpp"
 #include "planar_lattice.hpp"
 #include "planar_tag_shapes.hpp"
+#include "square_tag_sampling.hpp"
 
+#include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -36,11 +38,6 @@ bool has_candidate_rim(const cv::Mat& gray, const Quad& quad) {
     }
     return positive >= 8 && contrast >= 128;
 }
-
-struct EdgeLine {
-    Point point;
-    Point direction;
-};
 
 constexpr float kMinimumEdgeLengthPx = 6.5F;
 constexpr int kMinimumEdgeSupport = 3;
@@ -142,8 +139,8 @@ struct BorderScan {
 };
 
 template <bool Curved>
-bool fit_edge(const cv::Mat& image, Point a, Point b, float dark, float white, EdgeLine& line,
-              EdgeCurvatureEvidence* evidence) {
+bool fit_edge(const cv::Mat& image, Point a, Point b, float dark, float white,
+              square_tag::Line& line, EdgeCurvatureEvidence* evidence) {
     const bool transpose = std::abs(b.y - a.y) > std::abs(b.x - a.x);
     const auto axes = [transpose](Point p) { return transpose ? Point(p.y, p.x) : p; };
     a = axes(a);
@@ -231,31 +228,19 @@ bool read_border_levels(const cv::Mat& gray, const Quad& quad, float& dark, floa
     return !(dark < 0 || white - dark < 18);
 }
 
-bool intersect_outer_edges(const Quad& quad, const std::array<EdgeLine, 4>& lines, Quad& fitted) {
-    for (int j = 0; j < 4; ++j) {
-        const auto& a = lines[(j + 3) % 4];
-        const auto& b = lines[j];
-        const float determinant = cross(a.direction, b.direction);
-        if (std::abs(determinant) < 1e-3F)
-            return false;
-        fitted[j] = a.point + a.direction * (cross(b.point - a.point, b.direction) / determinant);
-        if (length(fitted[j] - quad[j]) > 1.8F)
-            return false;
-    }
-    return true;
-}
-
 template <bool Curved = false>
 bool fit_outer_border(const cv::Mat& gray, Quad& quad, EdgeCurvatureEvidence* evidence = nullptr) {
     float dark, white;
     if (!read_border_levels(gray, quad, dark, white))
         return false;
-    std::array<EdgeLine, 4> lines;
+    std::array<square_tag::Line, 4> lines;
     for (int j = 0; j < 4; ++j)
         if (!fit_edge<Curved>(gray, quad[j], quad[(j + 1) % 4], dark, white, lines[j], evidence))
             return false;
     Quad fitted;
-    if (!intersect_outer_edges(quad, lines, fitted))
+    if (!square_tag::intersect_quad_edges(lines, 1e-3F, fitted, [&](int i, Point corner) {
+            return !(length(corner - quad[i]) > 1.8F);
+        }))
         return false;
     quad = fitted;
     return true;
@@ -335,7 +320,37 @@ void mark_print_tiles(const cv::Mat& guide, cv::Mat& tiles, int minimum_contrast
         const auto* up = guide.ptr<std::uint8_t>(y - 2);
         const auto* down = guide.ptr<std::uint8_t>(y + 2);
         auto* keep = tiles.ptr<std::uint8_t>(y / 4);
-        for (int x = 2; x < guide.cols - 2; x += 2) {
+        int x = 2;
+#if CV_SIMD128
+        if (x < guide.cols - 2) {
+            const int across = isolated_contrast(row[x], row[x - 2], row[x + 2]);
+            const int along = isolated_contrast(row[x], up[x], down[x]);
+            keep[0] |= std::max(across, along) > minimum_contrast ? 255 : 0;
+            x += 2;
+        }
+        const auto threshold = cv::v_setall_u8(static_cast<std::uint8_t>(minimum_contrast));
+        // The deinterleave also reads the odd pixel after the last right neighbor.
+        for (; x + 34 <= guide.cols; x += 32) {
+            const auto even = [](const std::uint8_t* source) {
+                cv::v_uint8x16 pixels, unused;
+                cv::v_load_deinterleave(source, pixels, unused);
+                return pixels;
+            };
+            const auto center = even(row + x);
+            const auto compare = [&](auto a, auto b) {
+                const auto dark = cv::v_sub(cv::v_min(a, b), center);
+                const auto light = cv::v_sub(center, cv::v_max(a, b));
+                return cv::v_lt(threshold, cv::v_max(dark, light));
+            };
+            const auto across = compare(even(row + x - 2), even(row + x + 2));
+            const auto along = compare(even(up + x), even(down + x));
+            std::uint8_t selected[16];
+            cv::v_store(selected, cv::v_or(across, along));
+            for (int cell = 0; cell < 8; ++cell)
+                keep[x / 4 + cell] |= selected[2 * cell] | selected[2 * cell + 1];
+        }
+#endif
+        for (; x < guide.cols - 2; x += 2) {
             const int across = isolated_contrast(row[x], row[x - 2], row[x + 2]);
             const int along = isolated_contrast(row[x], up[x], down[x]);
             if (std::max(across, along) > minimum_contrast)
@@ -343,6 +358,41 @@ void mark_print_tiles(const cv::Mat& guide, cv::Mat& tiles, int minimum_contrast
         }
     }
 }
+
+#if CV_SIMD128
+class DenseThresholdWord {
+public:
+    std::uint64_t operator()(const std::uint8_t* pixels, const std::uint8_t* levels) const {
+        const auto midpoints = cv::v_load(levels);
+        // Two interleaves broadcast each midpoint to its four native columns.
+        cv::v_uint8x16 lo, hi;
+        cv::v_zip(midpoints, midpoints, lo, hi);
+        cv::v_uint16x8 a, b, c, d;
+        const auto left = cv::v_reinterpret_as_u16(lo), right = cv::v_reinterpret_as_u16(hi);
+        cv::v_zip(left, left, a, b);
+        cv::v_zip(right, right, c, d);
+        const auto first = below(pixels, a), second = below(pixels + 16, b);
+        const auto third = below(pixels + 32, c), fourth = below(pixels + 48, d);
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        return this->bits_.pack(first.val, second.val, third.val, fourth.val);
+#else
+        return std::uint64_t(cv::v_signmask(first)) |
+               (std::uint64_t(cv::v_signmask(second)) << 16) |
+               (std::uint64_t(cv::v_signmask(third)) << 32) |
+               (std::uint64_t(cv::v_signmask(fourth)) << 48);
+#endif
+    }
+
+private:
+    static cv::v_uint8x16 below(const std::uint8_t* pixels, cv::v_uint16x8 levels) {
+        return cv::v_lt(cv::v_load(pixels), cv::v_reinterpret_as_u8(levels));
+    }
+
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    cpu::detail::GrayComparisonBits bits_;
+#endif
+};
+#endif
 
 }  // namespace
 
@@ -355,13 +405,39 @@ void dense_midrange_mask(const cv::Mat& gray, cv::Mat& low, const cv::Mat& high,
 
 void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
                      std::vector<std::uint64_t>& packed) {
-    cv::Mat storage;
-    pack_gray_mask(expanded_dense_mask(gray, thresholds, storage), packed);
+    const int words = (gray.cols + 63) / 64;
+    packed.resize(static_cast<std::size_t>(words) * gray.rows);
+#if CV_SIMD128
+    const int full_words = gray.cols / 64;
+    const DenseThresholdWord pack;
+#endif
+    for (int y = 0; y < gray.rows; ++y) {
+        const auto* row = gray.ptr<std::uint8_t>(y);
+        const auto* levels = thresholds.ptr<std::uint8_t>(y / 4);
+        auto* bits = packed.data() + static_cast<std::size_t>(y) * words;
+        int j = 0;
+#if CV_SIMD128
+        for (; j < full_words; ++j)
+            bits[j] = pack(row + 64 * j, levels + 16 * j);
+#endif
+        for (; j < words; ++j) {
+            const int start = 64 * j;
+            const int width = std::min(64, gray.cols - start);
+            const auto* tail = levels + start / 4;
+            std::uint64_t word = 0;
+            for (int x = 0; x < width; ++x)
+                word |= std::uint64_t(row[start + x] < tail[x / 4]) << x;
+            bits[j] = word;
+        }
+    }
 }
 
 void DenseBoardSearch::make_mask(const cv::Mat& gray) {
     const cv::Size size((gray.cols + 3) / 4, (gray.rows + 3) / 4);
-    cv::resize(gray, this->sampled_, size, 0, 0, cv::INTER_NEAREST);
+    if (gray.cols % 4 == 0 && gray.rows % 4 == 0)
+        square_tag::sample_motion_plane(gray, {}, this->sampled_);
+    else
+        cv::resize(gray, this->sampled_, size, 0, 0, cv::INTER_NEAREST);
     const auto window = cv::getStructuringElement(cv::MORPH_RECT, {9, 9});
     cv::dilate(this->sampled_, this->high_, window);
     cv::erode(this->sampled_, this->low_, window);
@@ -369,7 +445,7 @@ void DenseBoardSearch::make_mask(const cv::Mat& gray) {
     cv::dilate(this->tiles_, this->tiles_, window);
     make_dense_threshold(this->low_, this->high_, this->tiles_,
                          this->config_.minimum_tile_contrast_);
-    pack_gray_mask(expanded_dense_mask(gray, this->low_, this->mask_), this->packed_mask_);
+    pack_dense_mask(gray, this->low_, this->packed_mask_);
 }
 
 namespace {

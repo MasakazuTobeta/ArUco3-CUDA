@@ -224,7 +224,8 @@ void LargeBoardSearch::search_mask(const cv::Mat& gray) {
     for (const auto& contour : contours_) {
         CandidateQuad quad;
         if (sampled_quad(contour, geometry, polygon_, quad))
-            accept_contour(gray, source_corners(quad, gray.size(), {}, stride, stride / 2));
+            accept_contour(gray,
+                           source_corners(quad, gray.size(), {}, {stride, stride}, stride / 2));
     }
 }
 

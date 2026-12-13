@@ -3,6 +3,7 @@
 
 #include "cpu_video_sampling.hpp"
 #include "luma_distribution.hpp"
+#include "square_tag_geometry.hpp"
 
 #include <algorithm>
 #include <opencv2/imgproc.hpp>
@@ -99,8 +100,7 @@ bool CpuFineBoundarySearch::detect(const cv::Mat& gray, CpuVideoResult& value) {
     border_.append(guide_, tags_);
     const float sx = float(gray.cols) / size.width, sy = float(gray.rows) / size.height;
     for (auto& tag : tags_)
-        for (auto& p : tag.corners_px_)
-            p = {(p.x + .5F) * sx - .5F, (p.y + .5F) * sy - .5F};
+        tag.corners_px_ = square_tag::source_quad(tag.corners_px_, {sx, sy});
     if (!uniform) {
         border_.align_visible(gray, tags_);
         tags_.erase(std::remove_if(tags_.begin(), tags_.end(),

@@ -5,8 +5,10 @@
 #include "edge_intervals.hpp"
 
 #include "cpu_grid_refine.hpp"
+#include "geometry.hpp"
+#include "square_tag_optical_fit.hpp"
+#include "square_tag_projective_fit.hpp"
 #include "tag_codebook.hpp"
-#include "tag_decode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +36,7 @@ struct EdgeOffset {
 };
 using Offsets = std::array<EdgeOffset, 2 * kGridSide*(kGridSide + 1)>;
 using Grid = cv::Matx<std::uint8_t, kGridSide, kGridSide>;
-using Parameters = cv::Vec<double, 8>;
+using square_tag::ProjectiveParameters;
 
 Point coordinate(const Projection& p, float u, float v) {
     return (p.initial + u * p.x + v * p.y) / (1 + u * p.z_x + v * p.z_y);
@@ -122,52 +124,20 @@ int observe(const cv::Mat& gray, const Grid& cells, const Projection& p, Point c
     return count;
 }
 
-Parameters edge_jacobian(const EdgeOffset& edge) {
-    const auto p = edge.position;
-    const auto n = edge.normal;
-    const double projection = static_cast<double>(n.dot(p));
-    return {double(n.x * p.x),
-            double(n.x * p.y),
-            double(n.x),
-            double(n.y * p.x),
-            double(n.y * p.y),
-            double(n.y),
-            -static_cast<double>(p.x) * projection,
-            -static_cast<double>(p.y) * projection};
-}
-
-bool solve_offsets(const Offsets& offsets, int count, Parameters& solution, int passes) {
+bool solve_offsets(const Offsets& offsets, int count, ProjectiveParameters& solution, int passes) {
     // Reweight once to limit the influence of gradients belonging to a neighboring edge.
     for (int pass = 0; pass < passes; ++pass) {
-        auto system = cv::Matx<double, 8, 8>::zeros();
-        auto rhs = Parameters::all(0);
+        square_tag::ProjectiveNormalEquations system;
         for (int i = 0; i < count; ++i) {
             const auto& m = offsets[i];
-            const Parameters jacobian = edge_jacobian(m);
+            const auto jacobian = square_tag::projective_jacobian(m.position, m.normal);
             const double error = std::abs(double(m.offset) - jacobian.dot(solution));
             const double weight = double(m.weight) / (pass ? std::max(1.0, error / 0.65) : 1.0);
-            const auto weighted = weight * jacobian;
-            rhs += weighted * double(m.offset);
-            system += weighted * jacobian.t();
+            system.add<square_tag::ProjectiveWeightOrder::kRow>(jacobian, weight, double(m.offset));
         }
-        if (!cv::solve(system, rhs, solution, cv::DECOMP_CHOLESKY))
+        if (!system.solve(solution))
             return false;
     }
-    return true;
-}
-
-bool apply_solution(Quad& quad, Point center, float side, const Parameters& solution, float limit) {
-    auto trial = quad;
-    for (Point& corner : trial) {
-        const cv::Point2d p = (corner - center) * (1 / side);
-        const double scale = solution[6] * p.x + solution[7] * p.y;
-        const Point move(solution[0] * p.x + solution[1] * p.y + solution[2] - p.x * scale,
-                         solution[3] * p.x + solution[4] * p.y + solution[5] - p.y * scale);
-        if (!(length(move) < limit))
-            return false;
-        corner += move;
-    }
-    quad = trial;
     return true;
 }
 
@@ -179,10 +149,11 @@ bool fit(const cv::Mat& gray, const Grid& cells, float radius_ratio, Quad& quad)
     const Point center = coordinate(projection, 0.5F, 0.5F);
     Offsets measurements;
     const int count = observe(gray, cells, projection, center, side, radius_ratio, measurements);
-    auto solution = Parameters::all(0);
+    auto solution = ProjectiveParameters::all(0);
     if (count < 16 || !solve_offsets(measurements, count, solution, 2))
         return false;
-    return apply_solution(quad, center, side, solution, std::max(2.0F, 0.14F * side));
+    return square_tag::apply_projective_fit(quad, center, side, solution,
+                                            std::max(2.0F, 0.14F * side));
 }
 
 bool verify(const cv::Mat& gray, const Grid& cells, const Quad& quad, int payload_budget,
@@ -599,27 +570,6 @@ int binary_levels(const cv::Mat& gray, const Projection& p, const Grid& cells,
     return levels[0] >= 0 && levels[1] - levels[0] >= 15 && errors <= maximum_errors ? errors : -1;
 }
 
-struct BorderLine {
-    Point point;
-    Point direction;
-};
-
-bool intersect_borders(const std::array<BorderLine, 4>& edges, const Quad& corners, float limit,
-                       Quad& trial) {
-    for (int i = 0; i < 4; ++i) {
-        const auto& a = edges[(i + 3) % 4];
-        const auto& b = edges[i];
-        const float det = cross(a.direction, b.direction);
-        if (std::abs(det) < 0.3F)
-            return false;
-        const float t = cross(b.point - a.point, b.direction) / det;
-        trial[i] = a.point + t * a.direction;
-        if (!(length(trial[i] - corners[i]) < limit))
-            return false;
-    }
-    return true;
-}
-
 // For an edge spanning at most 96 scanlines, the feasible polygon starts with
 // four vertices and gains at most one vertex per intermediate sample.
 constexpr int kBinaryMaxSpan = 96;
@@ -681,7 +631,7 @@ int collect_binary_samples(const cv::Mat& gray, Point start, float slope, int be
 }
 
 bool binary_line(const cv::Mat& gray, Point start, Point end, const std::array<int, 2>& levels,
-                 bool rough_seed, BorderLine& line) {
+                 bool rough_seed, square_tag::Line& line) {
     const bool horizontal = axis_point(start, end);
     const ScanAxes axes(gray, horizontal);
     const float dx = end.x - start.x, length = std::abs(dx);
@@ -702,18 +652,20 @@ bool binary_line(const cv::Mat& gray, Point start, Point end, const std::array<i
     if (!fit_binary_offsets(samples, count, rough_seed, offset, fitted_slope))
         return false;
     const Point first = samples[0];
-    line = horizontal ? BorderLine{{first.x, offset}, {1, fitted_slope}}
-                      : BorderLine{{offset, first.x}, {fitted_slope, 1}};
+    line = horizontal ? square_tag::Line{{first.x, offset}, {1, fitted_slope}}
+                      : square_tag::Line{{offset, first.x}, {fitted_slope, 1}};
     return true;
 }
 
 template <typename FitLine>
 bool fit_border_edges(const Quad& corners, float limit, Quad& trial, FitLine fit_line) {
-    std::array<BorderLine, 4> edges;
+    std::array<square_tag::Line, 4> edges;
     for (int i = 0; i < 4; ++i)
         if (!fit_line(corners[i], corners[(i + 1) % 4], edges[i]))
             return false;
-    return intersect_borders(edges, corners, limit, trial);
+    return square_tag::intersect_quad_edges(edges, .3F, trial, [&](int i, Point corner) {
+        return length(corner - corners[i]) < limit;
+    });
 }
 
 bool preserves_binary_levels(const cv::Mat& gray, const Grid& cells, const Quad& trial,
@@ -734,7 +686,7 @@ bool fit_binary_raster(const cv::Mat& gray, const Grid& cells, const Projection&
     Quad trial;
     auto fit_edges = [&](bool rough) {
         return fit_border_edges(corners, rough ? 5.F : 2.5F, trial,
-                                [&](Point start, Point end, BorderLine& line) {
+                                [&](Point start, Point end, square_tag::Line& line) {
                                     return binary_line(gray, start, end, levels, rough, line);
                                 });
     };
@@ -820,9 +772,10 @@ struct GridStrips {
                         measure(axis, i, j, (before > after) != bool(axis), offsets[count]))
                         ++count;
                 }
-        auto solution = Parameters::all(0);
+        auto solution = ProjectiveParameters::all(0);
         return count >= 14 && supported() && solve_offsets(offsets, count, solution, 1) &&
-               apply_solution(trial, center, side, solution, faint_contrast ? .5F : 1.5F);
+               square_tag::apply_projective_fit(trial, center, side, solution,
+                                                faint_contrast ? .5F : 1.5F);
     }
 };
 
@@ -936,7 +889,7 @@ bool fit_sharp_border_samples(const cv::Mat& gray, const ScanAxes& axes, Point s
     return true;
 }
 
-bool sharp_border_line(const cv::Mat& gray, Point start, Point end, BorderLine& line) {
+bool sharp_border_line(const cv::Mat& gray, Point start, Point end, square_tag::Line& line) {
     const bool horizontal = axis_point(start, end);
     const ScanAxes axes(gray, horizontal);
     const float extent = end.x - start.x;
@@ -958,8 +911,8 @@ bool sharp_border_line(const cv::Mat& gray, Point start, Point end, BorderLine& 
                                   possible, sign, correction, offset))
         return false;
     const float height = start.y + (mid - start.x) * slope + offset;
-    line = horizontal ? BorderLine{{mid, height}, {1, slope + correction}}
-                      : BorderLine{{height, mid}, {slope + correction, 1}};
+    line = horizontal ? square_tag::Line{{mid, height}, {1, slope + correction}}
+                      : square_tag::Line{{height, mid}, {slope + correction, 1}};
     return true;
 }
 
@@ -1039,9 +992,10 @@ bool prefers_grid_transition_fit(const cv::Mat& gray, const Detection& candidate
 
 bool try_fit_sharp_border(const cv::Mat& gray, Quad& corners) {
     Quad trial;
-    if (!fit_border_edges(corners, 4.5F, trial, [&](Point start, Point end, BorderLine& line) {
-            return sharp_border_line(gray, start, end, line);
-        }))
+    if (!fit_border_edges(corners, 4.5F, trial,
+                          [&](Point start, Point end, square_tag::Line& line) {
+                              return sharp_border_line(gray, start, end, line);
+                          }))
         return false;
     corners = trial;
     return true;
@@ -1059,6 +1013,21 @@ bool align_smooth_grid(const cv::Mat& gray, Detection& tag, int contrast, int mi
         !fit_strip_grid(gray, cells, contrast, EdgeProfile::smooth, trial))
         return false;
     return commit_verified_refit(gray, trial, contrast, tag);
+}
+
+bool try_align_optical_grid(const cv::Mat& gray, Detection& tag) {
+    Grid cells{};
+    if (!canonical_grid(tag.id_, cells))
+        return false;
+    auto corners = tag.corners_px_;
+    if (!square_tag::fit_optical_grid(gray, cv::Mat(cells, false), corners))
+        return false;
+    const auto bits = verify_payload<true>(gray, corners, tag.id_, 16, 5, tag.corrected_bits_);
+    if (!bits)
+        return false;
+    tag.corners_px_ = corners;
+    tag.corrected_bits_ = *bits;
+    return true;
 }
 
 bool propose_diffuse_grid(const cv::Mat& gray, int id, int contrast, Quad& quad) {

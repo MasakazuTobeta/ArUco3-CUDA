@@ -84,6 +84,7 @@ When a failure that could recur or an environment-specific caveat comes to light
 ### Container scripts supplied on standard input
 
 - Use `docker exec -i` or `docker run -i` when passing a Python or shell script through a heredoc. Without `-i`, the interpreter can receive empty input and exit successfully without executing the checks. Verify expected output files or record counts as well as the exit status.
+- When overlaying source files in an incremental container build, refresh their modification times or use a fresh build directory. `docker cp` and archive extraction can preserve timestamps older than the object files. Confirm that the changed sources were recompiled before benchmarking.
 
 ### CUDA benchmark input ordering
 

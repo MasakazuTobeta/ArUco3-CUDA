@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "coarse_mask.hpp"
+#include "../../cpu/square_tag_sampling.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -35,9 +36,45 @@ struct SampleGrid {
     const cv::Size size_;
 };
 
+template <int Stride, bool DarkMask>
+void sample_interleaved(const cv::Mat& gray, cv::Mat& sampled, int level) {
+    constexpr int center = (Stride - 1) / 2;
+#if CV_SIMD128
+    const auto threshold = cv::v_setall_u8(static_cast<Byte>(level));
+    constexpr int lanes = 16;
+    // Read only complete interleaved groups, including for pitched ROIs.
+    const int vector_end = gray.cols / Stride;
+#endif
+    for (int y = 0; y < sampled.rows; ++y) {
+        const auto* source = gray.ptr<Byte>(std::min(Stride * y + center, gray.rows - 1));
+        auto* output = sampled.ptr<Byte>(y);
+        int x = 0;
+#if CV_SIMD128
+        for (; x + lanes <= vector_end; x += lanes) {
+            auto samples = square_tag::sample_center_lanes<Stride>(source + Stride * x);
+            if constexpr (DarkMask)
+                samples = cv::v_le(samples, threshold);
+            cv::v_store(output + x, samples);
+        }
+#endif
+        for (; x < sampled.cols; ++x) {
+            const Byte value = source[std::min(Stride * x + center, gray.cols - 1)];
+            output[x] = DarkMask ? (value <= level ? 255 : 0) : value;
+        }
+    }
+}
+
 template <bool DarkMask = false>
 void sample_gray(const SampleGrid& grid, cv::Mat& sampled, int level = 0) {
     sampled.create(grid.size_, CV_8UC1);
+    if (grid.stride_ == 2) {
+        sample_interleaved<2, DarkMask>(grid.source_, sampled, level);
+        return;
+    }
+    if (grid.stride_ == 3) {
+        sample_interleaved<3, DarkMask>(grid.source_, sampled, level);
+        return;
+    }
     for (int y = 0; y < grid.size_.height; ++y) {
         const Byte* source = grid.row(y);
         Byte* output = sampled.ptr<Byte>(y);
@@ -137,7 +174,7 @@ cv::Rect fixed_region(const SampleGrid& grid, int level) {
 
 }  // namespace
 
-int component_threshold(const cv::Mat& gray, const ComponentConfig& config) {
+int CoarseMask::component_threshold(const cv::Mat& gray, const ComponentConfig& config) {
     if (!config.exposure_)
         return config.threshold_;
 
@@ -285,13 +322,7 @@ const cv::Mat& CoarseMask::build_components(const cv::Mat& gray, const Component
     const int side = config.local_midrange_side_samples_;
     if (side != 0) {
         sample_gray(grid, this->sampled_);
-        if (this->local_kernel_.cols != side)
-            this->local_kernel_ = cv::getStructuringElement(cv::MORPH_RECT, {side, side});
-        cv::erode(this->sampled_, this->local_low_, this->local_kernel_);
-        cv::dilate(this->sampled_, this->local_high_, this->local_kernel_);
-        cv::addWeighted(this->local_low_, 0.5, this->local_high_, 0.5,
-                        -config.local_midrange_offset_, this->local_low_);
-        cv::compare(this->sampled_, this->local_low_, this->binary_, cv::CMP_LT);
+        this->local_mask_.apply(this->sampled_, side, config.local_midrange_offset_, this->binary_);
         return this->binary_;
     }
     const int level = component_threshold(gray, config);

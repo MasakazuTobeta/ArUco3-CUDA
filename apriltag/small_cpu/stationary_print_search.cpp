@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "stationary_print_search.hpp"
 
+#include "square_tag_raster_bounds.hpp"
+
 #include "faint_guide.hpp"
 #include "geometry.hpp"
 #include "grid_alignment.hpp"
 #include "isolated_ink.hpp"
 #include "regional_detection.hpp"
+#include "square_tag_contour.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -14,15 +17,12 @@
 #include <stdexcept>
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
+using square_tag::padded_region;
 namespace {
 constexpr int kScale = 4;
 constexpr int kTileRows = 4;
 constexpr int kTileCols = 6;
 constexpr int kTextureStep = 3;
-cv::Rect padded(cv::Rect box, int padding, cv::Size size) {
-    return (box + cv::Size(2 * padding, 2 * padding) - cv::Point(padding, padding)) &
-           cv::Rect({}, size);
-}
 cv::Rect native_region(cv::Rect guide) {
     return cv::Rect(guide.tl() * kScale, guide.size() * kScale);
 }
@@ -30,12 +30,8 @@ cv::Rect native_region(cv::Rect guide) {
 bool guide_quad(const std::vector<cv::Point>& contour, cv::Point origin, double tolerance,
                 Quad& quad) {
     std::vector<cv::Point> hull, polygon;
-    cv::convexHull(contour, hull);
-    cv::approxPolyDP(hull, polygon, tolerance * cv::arcLength(hull, true), true);
-    if (polygon.size() != 4)
+    if (!square_tag::fit_hull_quad(contour, tolerance, 0, hull, polygon))
         return false;
-    if (cv::contourArea(polygon, true) < 0)
-        std::reverse(polygon.begin(), polygon.end());
     for (int i = 0; i < 4; ++i)
         quad[i] = cv::Point2f(polygon[i] + origin) * float(kScale) + cv::Point2f(1.5F, 1.5F);
     return true;
@@ -76,42 +72,21 @@ int phase_sample(const std::uint8_t* row, int x) {
     return (cell[0] + cell[1] + cell[2] + cell[3] + 2) / 4;
 }
 
-bool scan_smooth_tail(const std::uint8_t* reference, const std::uint8_t* source, int first,
-                      int columns, int threshold, int& left, int& right, bool& changed) {
-    for (int x = first; x < columns; x += 2) {
-        const int delta = reference[x] - source[kScale * x + 1];
-        if (delta < -threshold)
-            return false;
-        if (delta > threshold) {
-            left = std::min(left, x);
-            right = std::max(right, x + 1);
-            changed = true;
-        }
-    }
-    return true;
-}
-
-cv::Rect enclosed_changes(int left, int top, int right, int bottom) {
-    if (right <= left)
-        return {};
-    return cv::Rect(left, top, right - left, bottom - top);
-}
-
 std::optional<cv::Rect> smooth_change_bounds(const cv::Mat& gray, const cv::Mat& base,
                                              int threshold) {
-    int left = base.cols, right = 0, top = base.rows, bottom = 0;
+    square_tag::RasterBounds changes(base.size());
     for (int y = 0; y < base.rows; y += 2) {
         const auto* reference = base.ptr<std::uint8_t>(y);
         const auto* source = gray.ptr<std::uint8_t>(kScale * y + 1);
-        bool changed = false;
-        if (!scan_smooth_tail(reference, source, 0, base.cols, threshold, left, right, changed))
-            return std::nullopt;
-        if (changed) {
-            top = std::min(top, y);
-            bottom = y + 1;
+        for (int x = 0; x < base.cols; x += 2) {
+            const int delta = reference[x] - source[kScale * x + 1];
+            if (delta < -threshold)
+                return std::nullopt;
+            if (delta > threshold)
+                changes.include(x, y);
         }
     }
-    return enclosed_changes(left, top, right, bottom);
+    return changes.rect();
 }
 
 struct PhaseBounds {
@@ -215,7 +190,8 @@ cv::Rect StationaryPrintSearch::sample_change_masks(const cv::Mat& gray, cv::Rec
                                                     const VideoConfig& config) {
     if (guide_box.empty())
         return {};
-    const auto support = padded(guide_box, config.faint_background_window_, base_.size());
+    const auto support =
+            padded_region(guide_box, config.faint_background_window_, {{}, base_.size()});
     const auto threshold = settings_.difference_levels_;
     current_.create(base_.size(), CV_8U);
     changed_.create(base_.size(), CV_8U);
@@ -283,7 +259,8 @@ bool StationaryPrintSearch::read_region(cv::Rect box, const cv::Mat& gray,
     if (read_mask(mask, box.tl(), cv::RETR_EXTERNAL))
         return true;
     const cv::Rect region =
-            padded(box, config.faint_background_window_ + 1, current_.size()) & sampled_region_;
+            padded_region(box, config.faint_background_window_ + 1, {{}, current_.size()}) &
+            sampled_region_;
     local_ink_mask(current_(region), config.faint_background_window_,
                    config.faint_background_difference_, columns_, local_);
     return read_mask(local_, region.tl(), cv::RETR_LIST);
@@ -399,7 +376,7 @@ bool StationaryPrintSearch::read_paper_matte(const cv::Mat& gray, cv::Rect card,
 
 bool StationaryPrintSearch::paper_covers_dark_ink(cv::Rect card, cv::Rect dark) const {
     return !((card & dark) != dark ||
-             padded(card, settings_.edge_padding_cells_, base_.size()).area() >
+             padded_region(card, settings_.edge_padding_cells_, {{}, base_.size()}).area() >
                      settings_.maximum_edge_search_fraction_ * base_.total());
 }
 
@@ -462,10 +439,10 @@ void StationaryPrintSearch::clear_verified_print(cv::Rect box) {
         // The white paper can extend beyond the verified print. Keep dark changes
         // in its surround visible so an adjacent print still triggers
         // acquisition.
-        const auto surround = padded(box, margin, changed_.size());
+        const auto surround = padded_region(box, margin, {{}, changed_.size()});
         cv::bitwise_and(changed_(surround), darker_(surround), changed_(surround));
     }
-    changed_(padded(box, kScale, changed_.size())).setTo(0);
+    changed_(padded_region(box, kScale, {{}, changed_.size()})).setTo(0);
 }
 
 bool StationaryPrintSearch::verify_paper_region(const cv::Mat& gray, const VideoConfig& config,
@@ -499,7 +476,7 @@ StationaryPrintSearch::RegionRecovery StationaryPrintSearch::recover_region(
     if (!paper_first && verify_paper_region(gray, config, box, true, tag, state))
         return RegionRecovery::recorded;
     if (retry_frame_edge(gray, box, config, state)) {
-        changed_(padded(box, kScale, changed_.size())).setTo(0);
+        changed_(padded_region(box, kScale, {{}, changed_.size()})).setTo(0);
         return RegionRecovery::recorded;
     }
     if (paper_first && verify_paper_region(gray, config, box, true, tag, state))
@@ -629,7 +606,7 @@ bool StationaryPrintSearch::retry_frame_edge(const cv::Mat& gray, cv::Rect box,
     if (!settings_.regional_texture_search_ ||
         (box.x && box.y && box.br().x != base_.cols && box.br().y != base_.rows))
         return false;
-    const auto window = padded(box, settings_.edge_padding_cells_, base_.size());
+    const auto window = padded_region(box, settings_.edge_padding_cells_, {{}, base_.size()});
     const auto region = native_region(window);
     if (region.area() > settings_.maximum_edge_search_fraction_ * gray.total())
         return false;

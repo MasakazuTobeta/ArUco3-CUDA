@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_coarse_component_search.hpp"
 #include "cpu_box_sample.hpp"
-#include "tag_decode.hpp"
+#include "geometry.hpp"
+#include "square_tag_decode.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -29,7 +30,7 @@ void CoarseComponentSearch::append(const cv::Mat& source, const cv::Mat& fine, i
         components_.extract(mask_, bounds, quads_);
     }
     for (const auto& coarse : quads_) {
-        photo::Quad native;
+        square_tag::Quad native;
         std::vector<cv::Point> contour;
         contour.reserve(4);
         for (std::size_t i = 0; i < 4; ++i) {
@@ -41,10 +42,11 @@ void CoarseComponentSearch::append(const cv::Mat& source, const cv::Mat& fine, i
             std::reverse(native.begin(), native.end());
             std::reverse(contour.begin(), contour.end());
         }
-        photo::Projection projection;
-        photo::Plane dark, light;
-        if (!photo::sample_border_planes(source, native, .5F / 8, options.minimum_ring_matches_,
-                                         options.minimum_ring_contrast_, projection, dark, light))
+        square_tag::Projection projection;
+        square_tag::Plane dark, light;
+        if (!square_tag::sample_border_planes(
+                    source, native, .5F / 8, options.minimum_ring_matches_,
+                    options.minimum_ring_contrast_, projection, dark, light))
             continue;
         photo::refine_quad(source, native, false);
         std::vector<cv::Point2f> measured;

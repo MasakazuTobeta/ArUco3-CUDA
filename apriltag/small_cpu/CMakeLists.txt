@@ -18,6 +18,7 @@ add_library(aruco3_apriltag_small_cpu STATIC
   geometry.cpp
   small_tag_refinement.cpp
   "${repository_root}/cpu/cpu_grid_refine.cpp"
+  "${repository_root}/cpu/square_tag_optical_fit.cpp"
   "${repository_root}/src/dictionary/generated/dict_apriltag_36h11.cpp")
 add_library(aruco3cuda::apriltag_small_cpu ALIAS aruco3_apriltag_small_cpu)
 target_compile_features(aruco3_apriltag_small_cpu PUBLIC cxx_std_17)

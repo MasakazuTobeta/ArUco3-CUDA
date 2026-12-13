@@ -13,7 +13,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'evaluation'))
-from score import rmse, score
+from score import has_reference_labels, rmse, score
 
 
 # ArUco modes use dedicated replay flags. The base mode needs no flag.
@@ -146,10 +146,12 @@ def main():
                                          args.grid_radius not in (0, *range(2, 33))):
         parser.error('grid radius requires component search and must be 0 or 2 through 32')
     manifest = args.manifest.read_bytes()
-    scenes = json.loads(manifest)['scenes']
-    annotated = all('markers' in scene for scene in scenes)
-    if not annotated and any('markers' in scene for scene in scenes):
-        parser.error('mixed annotated and unannotated frames')
+    reference = json.loads(manifest)
+    scenes = reference['scenes']
+    try:
+        annotated = has_reference_labels(scenes, reference.get('label_status'))
+    except ValueError as error:
+        parser.error(str(error))
     names = [scene['name'] for scene in scenes]
     if not names or len(set(names)) != len(names):
         parser.error('expected nonempty manifest with unique scene names')

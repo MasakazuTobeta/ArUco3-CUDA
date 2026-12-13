@@ -6,6 +6,7 @@
 #include "cpu_stationary_field_options.hpp"
 #include "geometry.hpp"
 #include "guide_average.hpp"
+#include "square_tag_contour.hpp"
 #include "tag_codebook.hpp"
 
 namespace aruco3cuda::cpu::detail::edge_geometry {
@@ -232,14 +233,10 @@ inline std::optional<Quad> contour_seed(const std::vector<cv::Point>& path, cv::
         touches_frame(region, frame, bounds, region.size()))
         return {};
     std::vector<cv::Point> hull, polygon;
-    cv::convexHull(path, hull);
-    cv::approxPolyDP(hull, polygon, .05 * cv::arcLength(hull, true), true);
-    if (polygon.size() != 4 ||
-        cv::contourArea(polygon) <
-                .8 * options.edge_minimum_print_side_px_ * options.edge_minimum_print_side_px_)
+    const double minimum_area =
+            .8 * options.edge_minimum_print_side_px_ * options.edge_minimum_print_side_px_;
+    if (!square_tag::fit_hull_quad(path, .05, minimum_area, hull, polygon))
         return {};
-    if (cv::contourArea(polygon, true) < 0)
-        std::reverse(polygon.begin(), polygon.end());
     Quad corners;
     std::copy(polygon.begin(), polygon.end(), corners.begin());
     return corners;
@@ -257,7 +254,7 @@ inline std::optional<family::Detection> read_seed(const cv::Mat& gray, const cv:
         const auto code = family::detail::decode<true>(gray, corners, 26, contrast, 2);
         if (code.id < 0)
             continue;
-        std::rotate(corners.begin(), corners.begin() + (4 - code.rotation) % 4, corners.end());
+        square_tag::orient_decoded_corners(corners, code.rotation);
         family::Detection tag{code.id, corners, code.distance};
         if (verify(tag))
             return tag;

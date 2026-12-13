@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "motion_regions.hpp"
+#include "../../cpu/square_tag_sampling.hpp"
 
-#include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -13,27 +13,22 @@
 namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
 
-constexpr int kStride = 4;
+constexpr int kStride = square_tag::kMotionSampleStride;
 constexpr int kTile = 8;
 constexpr int kMinimumChangedSamples = 3;
 constexpr int kSearchRadius = 14;
 
-void sample(const cv::Mat& frame, cv::Mat& thumbnail, cv::Point phase) {
-    thumbnail.create(frame.rows / kStride, frame.cols / kStride, CV_8UC1);
-    for (int y = 0; y < thumbnail.rows; ++y) {
-        const auto* src = frame.ptr<std::uint8_t>(kStride * y + phase.y);
-        auto* dst = thumbnail.ptr<std::uint8_t>(y);
-        int x = 0;
-#if CV_SIMD128
-        for (; x + 16 <= thumbnail.cols; x += 16) {
-            cv::v_uint8x16 lanes[4];
-            cv::v_load_deinterleave(src + kStride * x, lanes[0], lanes[1], lanes[2], lanes[3]);
-            cv::v_store(dst + x, lanes[phase.x]);
-        }
-#endif
-        for (; x < thumbnail.cols; ++x)
-            dst[x] = src[kStride * x + phase.x];
+bool tile_has_change(const cv::Mat& mask, cv::Rect tile) {
+    const auto end = tile.br();
+    int count = 0;
+    for (int y = tile.y; y < end.y; ++y) {
+        const auto* row = mask.ptr<std::uint8_t>(y);
+        for (int x = tile.x; x < end.x; ++x)
+            count += row[x] != 0;
+        if (count >= kMinimumChangedSamples)
+            return true;
     }
+    return false;
 }
 
 // Tiles remain anchored to the current thumbnail. Only samples in the overlap can
@@ -50,10 +45,12 @@ int count_active_tiles(const cv::Mat& mask, cv::Rect overlap, cv::Size size, cv:
         auto* row = tiles.ptr<std::uint8_t>(y);
         for (int x = changed.x / kTile; x * kTile < changed.br().x; ++x) {
             const auto tile = cv::Rect(x * kTile, y * kTile, kTile, kTile) & overlap;
-            const bool enough = !tile.empty() && cv::countNonZero(mask(tile - overlap.tl())) >=
-                                                         kMinimumChangedSamples;
+            const bool enough = tile_has_change(mask, tile - overlap.tl());
             row[x] = enough ? 255 : 0;
             active += enough;
+            // Once the frame requires full discovery, the remaining tile votes are unused.
+            if (static_cast<std::size_t>(active) * 5 > tiles.total())
+                return active;
         }
     }
     return active;
@@ -221,7 +218,7 @@ bool MotionRegions::locate(const cv::Mat& gray, const Alignment& alignment, cv::
     cv::Point offset = phase_ + alignment.shift;
     phase = {(offset.x % kStride + kStride) % kStride, (offset.y % kStride + kStride) % kStride};
     cv::Point shift{(offset.x - phase.x) / kStride, (offset.y - phase.y) / kStride};
-    sample(gray, current_, phase);
+    square_tag::sample_motion_plane(gray, phase, current_);
     const cv::Rect whole({}, current_.size());
     const cv::Rect overlap = whole & (whole + shift);
     if (!overlap.empty()) {
@@ -297,7 +294,7 @@ bool MotionRegions::update(const cv::Mat& gray, bool force_full, cv::Point& tran
         use_regions = this->locate_with_retry(gray, alignment, phase, changed, reliable_overlap);
         translation = alignment.shift;
     } else {
-        sample(gray, current_, phase);
+        square_tag::sample_motion_plane(gray, phase, current_);
     }
     if (!use_regions)
         changed.clear();

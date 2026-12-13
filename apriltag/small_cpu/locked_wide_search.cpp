@@ -3,18 +3,26 @@
 #include "regional_detection.hpp"
 
 #include "geometry.hpp"
+#include "grid_alignment.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 namespace {
 
 constexpr int kTileSide = 32;
+constexpr int kEnlarge = 2;
+
+void map_to_source(Detection& tag, cv::Point offset = {}) {
+    for (auto& corner : tag.corners_px_)
+        corner = square_tag::source_pixel(corner, kEnlarge) + cv::Point2f(offset);
+}
 
 bool valid_regions(const LockedWideConfig& cfg) {
     return cfg.maximum_changed_tiles_ >= 1 && cfg.maximum_changed_tiles_ <= 1024 &&
@@ -43,6 +51,19 @@ void merge_intersecting_regions(cv::Rect& gathered, std::vector<cv::Rect>& regio
         gathered |= *overlap;
         regions.erase(overlap);
     }
+}
+
+std::optional<float> short_side(const Quad& corners, float maximum_ratio) {
+    float shortest = std::numeric_limits<float>::infinity();
+    for (int i = 0; i < 2; ++i) {
+        const float a = length(corners[i] - corners[i + 1]);
+        const float b = length(corners[i + 2] - corners[(i + 3) % 4]);
+        const float shorter = std::min(a, b);
+        if (!(std::max(a, b) <= shorter * maximum_ratio))
+            return std::nullopt;
+        shortest = std::min(shortest, shorter);
+    }
+    return shortest;
 }
 
 bool new_tile_change(bool was_changed, const std::uint8_t* current, const std::uint8_t* old,
@@ -141,21 +162,53 @@ bool LockedWideSearch::covered(const cv::Mat& gray, cv::Rect region,
     return true;
 }
 
+void LockedWideSearch::refit_small_print(const cv::Mat& pixels, Detection& tag, float side_px) {
+    const cv::Rect frame({}, pixels.size());
+    const auto bounds = cv::boundingRect(cv::Mat(tag.corners_px_, false));
+    const auto crop = square_tag::padded_region(bounds, settings_.region_padding_px_, frame);
+    cv::resize(pixels(crop), enlarged_, {}, kEnlarge, kEnlarge, cv::INTER_CUBIC);
+
+    for (auto fitted : native_.detect(enlarged_)) {
+        if (fitted.id_ != tag.id_)
+            continue;
+        map_to_source(fitted, crop.tl());
+        if (!square_tag::within_corner_rms(tag.corners_px_, fitted.corners_px_,
+                                           side_px / kBorderSide) ||
+            !short_side(fitted.corners_px_, settings_.maximum_opposite_side_ratio_) ||
+            !prefers_grid_transition_fit(pixels, fitted, tag))
+            continue;
+        // Interpolation improves the contour geometry, but payload evidence must come from
+        // original pixels. Preserve the observed orientation and correction budget.
+        if (const auto bits = verify_payload<true>(pixels, fitted.corners_px_, tag.id_, 16, 5,
+                                                   tag.corrected_bits_)) {
+            fitted.corrected_bits_ = *bits;
+            tag = fitted;
+            return;
+        }
+    }
+}
+
 std::vector<Detection> LockedWideSearch::read(const cv::Mat& pixels) {
     auto tags = this->native_.detect(pixels);
+    const bool native = !tags.empty();
+    if (!native) {
+        cv::resize(pixels, enlarged_, {}, kEnlarge, kEnlarge, cv::INTER_CUBIC);
+        tags = this->native_.detect(enlarged_);
+        for (auto& tag : tags)
+            map_to_source(tag);
+    }
     for (auto& tag : tags) {
         // A strongly asymmetric small footprint needs the full-frame geometry path.
-        const auto& q = tag.corners_px_;
-        for (int i = 0; i < 2; ++i) {
-            const float a = length(q[i] - q[i + 1]), b = length(q[i + 2] - q[(i + 3) % 4]);
-            if (!(std::max(a, b) <= std::min(a, b) * settings_.maximum_opposite_side_ratio_))
-                return {};
-        }
+        const auto side = short_side(tag.corners_px_, settings_.maximum_opposite_side_ratio_);
+        if (!side)
+            return {};
         const auto bits = verify_payload<true>(pixels, tag.corners_px_, tag.id_, 16, 5,
-                                               std::max(1, tag.corrected_bits_));
+                                               native ? std::max(1, tag.corrected_bits_) : 1);
         if (!bits)
             return {};
         tag.corrected_bits_ = *bits;
+        if (native && *side <= settings_.optical_short_side_px_)
+            this->refit_small_print(pixels, tag, *side);
     }
     return tags;
 }

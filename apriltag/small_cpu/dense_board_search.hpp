@@ -11,7 +11,8 @@ namespace aruco3cuda::apriltag_small_cpu::detail {
 void dense_midrange_mask(const cv::Mat& gray, cv::Mat& low, const cv::Mat& high,
                          const cv::Mat& tiles, int minimum_contrast, cv::Mat& mask);
 
-// One bit per native pixel, least significant first. The final word is zero-padded.
+// Compare with the midpoint of each 4 x 4 cell and pack the selections in row order.
+// The least significant bit represents the first pixel. Partial words are zero-padded.
 void pack_dense_mask(const cv::Mat& gray, const cv::Mat& thresholds,
                      std::vector<std::uint64_t>& packed);
 
@@ -65,7 +66,7 @@ private:
     ComponentConfig components_;
     ComponentCandidates search_;
     SupplementalComponents supplemental_;
-    cv::Mat sampled_, high_, low_, tiles_, mask_;
+    cv::Mat sampled_, high_, low_, tiles_;
     std::vector<std::uint64_t> packed_mask_;
     std::vector<std::vector<cv::Point>> polygons_;
     std::vector<Detection> detections_, independently_decoded_;

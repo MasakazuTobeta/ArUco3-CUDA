@@ -49,6 +49,91 @@ class AugmentationTest(unittest.TestCase):
         self.assertNotEqual(derived['gray_sha256'], scene['gray_sha256'])
         aug.checked_frame(self.root / 'derived', derived)
 
+    def test_mixed_dictionaries_keep_labels_and_negative_roi(self):
+        aruco = {**self.scene, 'markers': [{**self.scene['markers'][0], 'id': 1023}],
+                 'partial_markers': [{'id': 586, 'dictionary': 'tag36h11',
+                                      'corners_px': [-1, -1, 1, -1, 1, 1, -1, 1]}]}
+        april = {**self.scene, 'name': 'second', 'dictionary': 'DICT_APRILTAG_16h5',
+                 'markers': [{**self.scene['markers'][0], 'id': 29}]}
+        negative = {**self.scene, 'name': 'negative-roi', 'markers': [], 'width_px': 2,
+                    'height_px': 2, 'roi': [4, 8, 2, 2]}
+        scenes = [aruco, april, negative]
+        self.manifest.write_text(json.dumps({'dictionary': 'DICT_ARUCO_ORIGINAL',
+                                             'partition': 'dev', 'scenes': scenes}))
+        first = aug.derive(self.manifest, self.root / 'a', seed=77)
+        aug.derive(self.manifest, self.root / 'b', seed=77)
+        self.assertEqual({path.name: path.read_bytes() for path in (self.root / 'a').iterdir()},
+                         {path.name: path.read_bytes() for path in (self.root / 'b').iterdir()})
+        for source, derived in zip(scenes, first['scenes']):
+            self.assertEqual(source['markers'], derived['markers'])
+        self.assertEqual(aruco['partial_markers'], first['scenes'][0]['partial_markers'])
+        self.assertEqual(negative['roi'], first['scenes'][2]['roi'])
+
+    def test_multiple_variants_preserve_order_and_vary_pixels(self):
+        aruco = {**self.scene, 'name': 'variant-2:aruco', 'dictionary': 'DICT_ARUCO_ORIGINAL'}
+        april = {**self.scene, 'name': 'april', 'dictionary': 'tag36h11'}
+        self.write_manifest([aruco, april])
+        a, b, single = (self.root / name for name in ('a', 'b', 'single'))
+        result = aug.derive(self.manifest, a, seed=77, variants=3)
+        aug.derive(self.manifest, b, seed=77, variants=3)
+        aug.derive(self.manifest, single, seed=77)
+        self.assertEqual({p.name: p.read_bytes() for p in a.iterdir()},
+                         {p.name: p.read_bytes() for p in b.iterdir()})
+        self.assertEqual(result['augmentation']['variants'], 3)
+        expected = [f'variant-{variant}:{scene["name"]}'
+                    for variant in range(1, 4) for scene in (aruco, april)]
+        self.assertEqual([scene['name'] for scene in result['scenes']], expected)
+        for i, source in enumerate((aruco, april)):
+            scenes = result['scenes'][i::2]
+            self.assertTrue(all(scene['dictionary'] == source['dictionary'] and
+                                scene['markers'] == source['markers'] for scene in scenes))
+            self.assertEqual(len({scene['sha256'] for scene in scenes}), 3)
+            first = a / scenes[0]['path']
+            self.assertEqual(first.read_bytes(), (single / first.name).read_bytes())
+
+    def test_png_gray8_identity_and_color_rejection(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('PNG input requires Pillow')
+        png = self.root / 'source.png'
+        pixels = aug.read_gray8(self.original)[2]
+        Image.frombytes('L', (2, 2), pixels).save(png)
+        scene = {**self.scene, 'path': png.name, 'sha256': aug.digest(png.read_bytes()),
+                 'gray_sha256': aug.digest(pixels), 'width_px': 2, 'height_px': 2}
+        self.write_manifest([scene])
+        result = aug.derive(self.manifest, self.root / 'png', exposure=0, noise=0)
+        output = self.root / 'png' / result['scenes'][0]['path']
+        self.assertEqual(aug.read_gray8(output.read_bytes())[2], pixels)
+        with self.assertRaisesRegex(ValueError, 'PNG dimensions outside limits'):
+            aug.derive(self.manifest, self.root / 'too-small', max_pixels=3)
+        Image.new('RGB', (2, 2)).save(png)
+        self.write_manifest([{**scene, 'sha256': aug.digest(png.read_bytes())}])
+        with self.assertRaisesRegex(ValueError, 'expected grayscale 8-bit PNG'):
+            aug.derive(self.manifest, self.root / 'color')
+
+    def test_rejects_reserved_manifest_and_scene_partitions(self):
+        for key, value in (('split', 'held-out'), ('partition', 'assembly-validation'),
+                           ('partition', 'full'), ('split', 'test')):
+            cases = [{key: value, 'scenes': [self.scene]},
+                     {'scenes': [{**self.scene, key: value}]}]
+            for data in cases:
+                with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'development'):
+                    self.manifest.write_text(json.dumps({'dictionary': 'tag36h11', **data}))
+                    aug.derive(self.manifest, self.root / 'reserved')
+        self.assertFalse((self.root / 'reserved').exists())
+
+    def test_rejects_out_of_range_mixed_dictionary_id_and_raster_size(self):
+        for family, first_invalid in (('DICT_4X4_50', 50), ('DICT_ARUCO_ORIGINAL', 1024)):
+            marker = {**self.scene['markers'][0], 'id': first_invalid}
+            manifest = {'dictionary': family, 'scenes': [{**self.scene, 'markers': [marker]}]}
+            self.manifest.write_text(json.dumps(manifest))
+            with self.subTest(family=family), self.assertRaisesRegex(ValueError, 'ID outside dictionary'):
+                aug.derive(self.manifest, self.root / 'invalid')
+        self.write_manifest([{**self.scene, 'width_px': 3}])
+        with self.assertRaisesRegex(ValueError, 'width_px mismatch'):
+            aug.derive(self.manifest, self.root / 'invalid')
+
     def test_rejects_stale_source_gray_hash(self):
         self.write_manifest([{**self.scene, 'gray_sha256': '0' * 64}])
         with self.assertRaisesRegex(ValueError, 'Gray8 checksum mismatch'):
@@ -81,7 +166,8 @@ class AugmentationTest(unittest.TestCase):
                 aug.read_gray8(data)
 
     def test_rejects_bad_parameters_and_existing_output(self):
-        for options in ({'seed': -1}, {'seed': 2**64}, {'noise': 256}, {'exposure': -1}):
+        for options in ({'seed': -1}, {'seed': 2**64}, {'noise': 256}, {'exposure': -1},
+                        {'variants': 0}, {'variants': -1}, {'variants': 1.5}, {'variants': True}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 aug.derive(self.manifest, self.root / 'out', **options)
         with self.assertRaises(FileExistsError):

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/intrin.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -46,25 +48,86 @@ inline int farthest_point(const std::vector<cv::Point>& contour, int origin, int
     return maximum_distance;
 }
 
+#if CV_SIMD128
+inline int farthest_point_simd(const std::vector<cv::Point>& contour, int origin, int& opposite) {
+    static_assert(sizeof(cv::Point) == 2 * sizeof(std::int32_t));
+    const auto first = contour[origin];
+    const int count = static_cast<int>(contour.size());
+    const auto fx = cv::v_setall_s32(first.x);
+    const auto fy = cv::v_setall_s32(first.y);
+    const auto absent = cv::v_setall_s32(count);
+    const cv::v_int32x4 lanes(0, 1, 2, 3);
+    auto best = cv::v_setall_s32(0);
+    auto offsets = absent;
+    int maximum = 0;
+    int earliest = count;
+    const auto record = [&](int distance, int offset) {
+        if (distance > maximum || (distance == maximum && distance > 0 && offset < earliest)) {
+            maximum = distance;
+            earliest = offset;
+        }
+    };
+    const auto visit = [&](int begin, int end, int offset_base) {
+        int at = begin;
+        auto lane_offsets = cv::v_add(lanes, cv::v_setall_s32(begin + offset_base));
+        for (; at + 4 <= end; at += 4) {
+            cv::v_uint32x4 x, y;
+            cv::v_load_deinterleave(reinterpret_cast<const std::uint32_t*>(contour.data() + at), x,
+                                    y);
+            const auto dx = cv::v_sub(cv::v_reinterpret_as_s32(x), fx);
+            const auto dy = cv::v_sub(cv::v_reinterpret_as_s32(y), fy);
+            const auto distance = cv::v_muladd(dy, dy, cv::v_mul(dx, dx));
+            // Both spans are visited in cyclic order. Keep the first tie per lane.
+            offsets = cv::v_select(cv::v_gt(distance, best), lane_offsets, offsets);
+            best = cv::v_max(best, distance);
+            lane_offsets = cv::v_add(lane_offsets, cv::v_setall_s32(4));
+        }
+        for (; at < end; ++at)
+            record(squared(contour[at] - first), at + offset_base);
+    };
+    visit(origin + 1, count, -origin);
+    visit(0, origin, count - origin);
+    const int largest = cv::v_reduce_max(best);
+    const auto winner = cv::v_eq(best, cv::v_setall_s32(largest));
+    record(largest, cv::v_reduce_min(cv::v_select(winner, offsets, absent)));
+    if (maximum > 0)
+        opposite = wrap(origin + earliest, count);
+    return maximum;
+}
+#endif
+
+// Only rotated path points written below are consumed by the splitter.
+struct ContourPoint {
+    int x;
+    int y;
+
+    ContourPoint& operator=(cv::Point p) {
+        x = p.x;
+        y = p.y;
+        return *this;
+    }
+    operator cv::Point() const { return {x, y}; }
+};
+
 struct Arc {
     int begin, end;
 };
 
-inline int find_arc_pivot(const cv::Point* ordered, Arc arc, double threshold) {
-    const auto first = ordered[arc.begin];
-    const auto last = ordered[arc.end];
+inline int find_arc_pivot(const ContourPoint* ordered, Arc arc, double threshold) {
+    const cv::Point first = ordered[arc.begin], last = ordered[arc.end];
     const auto direction = last - first;
     const int span = squared(direction);
     std::int64_t maximum = 0;
     int pivot = arc.begin;
     for (int i = arc.begin + 1; i < arc.end; ++i) {
-        const auto offset = ordered[i] - first;
+        const auto point = cv::Point(ordered[i]);
+        const auto offset = point - first;
         const int projection = dot(offset, direction);
         std::int64_t metric;
         if (projection < 0) {
             metric = std::int64_t{squared(offset)} * span;
         } else if (projection > span) {
-            metric = std::int64_t{squared(ordered[i] - last)} * span;
+            metric = std::int64_t{squared(point - last)} * span;
         } else {
             const std::int64_t normal = cross(direction, offset);
             metric = normal * normal;
@@ -78,7 +141,7 @@ inline int find_arc_pivot(const cv::Point* ordered, Arc arc, double threshold) {
 }
 
 template <bool full_contour, std::size_t ContourCapacity, std::size_t Size>
-int split_contour_arcs(const cv::Point* ordered, int split, int count, double threshold,
+int split_contour_arcs(const ContourPoint* ordered, int split, int count, double threshold,
                        std::array<cv::Point, Size>& output) {
     std::array<Arc, ContourCapacity - 1> arcs;
     int pending = 0;
@@ -146,11 +209,16 @@ inline bool approximate_closed_bounded(const std::vector<cv::Point>& contour, do
     const double threshold = epsilon * epsilon;
     for (int round = 0; round < 3; ++round) {
         origin = opposite;
-        maximum_distance = farthest_point(contour, origin, opposite);
+#if CV_SIMD128
+        if constexpr (full_contour)
+            maximum_distance = farthest_point_simd(contour, origin, opposite);
+        else
+#endif
+            maximum_distance = farthest_point(contour, origin, opposite);
     }
     if (maximum_distance <= threshold)
         return false;
-    std::array<cv::Point, ContourCapacity + 1> ordered;
+    std::array<ContourPoint, ContourCapacity + 1> ordered;
     std::copy(contour.begin() + origin, contour.end(), ordered.begin());
     std::copy(contour.begin(), contour.begin() + origin + 1, ordered.begin() + count - origin);
     const int split = opposite > origin ? opposite - origin : opposite - origin + count;
@@ -169,6 +237,16 @@ inline bool approximate_closed_bounded(const std::vector<cv::Point>& contour, do
 inline bool approximate_closed_quad(const std::vector<cv::Point>& contour, double epsilon,
                                     std::vector<cv::Point>& corners) {
     return approximate_closed_bounded<4, 4>(contour, epsilon, corners);
+}
+
+// Select the bounded path only within its integer extent and vertex capacity.
+template <int Maximum = 4, int Capacity = kClosedPathMaximumVertices>
+inline bool approximate_closed_polygon(const std::vector<cv::Point>& contour, double epsilon,
+                                       bool bounded, std::vector<cv::Point>& polygon) {
+    if (bounded)
+        return approximate_closed_bounded<4, Maximum, Capacity>(contour, epsilon, polygon);
+    cv::approxPolyDP(contour, polygon, epsilon, true);
+    return polygon.size() >= 4 && polygon.size() <= Maximum;
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../../cpu/square_tag_decode.hpp"
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
 #include "code_index.hpp"
-#include "tag_decode.hpp"
+#include "geometry.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -14,6 +15,8 @@ extern const DictionaryTable kDictApriltag36h11Table;
 }
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
+using square_tag::bit_count;
+
 constexpr int kPayloadSide = 6;
 constexpr int kBorderSide = kPayloadSide + 2;
 constexpr int kRingSamples = 4 * kBorderSide;
@@ -21,17 +24,11 @@ constexpr int kRadius = 5;
 constexpr int kNoMatchDistance = kPayloadSide * kPayloadSide + 1;
 constexpr MarkerCode kPayloadMask = (MarkerCode{1} << (kPayloadSide * kPayloadSide)) - 1;
 
-struct Decode {
-    int id = -1;
-    int rotation = 0;
-    int distance = kNoMatchDistance;
-    bool supported = false;
-};
+using Decode = square_tag::SquareCandidateDecode<kPayloadSide * kPayloadSide>;
 
 inline Detection ordered_detection(const Quad& quad, const Decode& vote) {
-    Quad corners;
-    for (int j = 0; j < 4; ++j)
-        corners[j] = quad[(j + 4 - vote.rotation) % 4];
+    Quad corners = quad;
+    square_tag::orient_decoded_corners(corners, vote.rotation);
     return {vote.id, corners, vote.distance};
 }
 
@@ -44,8 +41,10 @@ public:
         const auto& dictionary = generated::kDictApriltag36h11Table;
         const int keys[] = {code_index_word(code, 0), code_index_word(code, 1),
                             code_index_word(code, 2)};
+        // With fewer errors than groups, one of the first radius + 1 words is exact.
+        const int groups = std::min(radius, kCodeIndexGroupCount - 1) + 1;
         for (int pass = 0; pass < (radius > 2 ? 2 : 1); ++pass) {
-            for (int i = 0; i < kCodeIndexGroupCount; ++i) {
+            for (int i = 0; i < groups; ++i) {
                 const auto& group = kCodeIndexGroups[i];
                 const int key = keys[i];
                 const auto first = pass ? group.exact_end_[key] : group.offsets_[key];
@@ -65,61 +64,30 @@ public:
 template <bool kAllowPartial = false>
 inline std::pair<MarkerCode, MarkerCode> read_payload_cells(const cv::Mat& gray,
                                                             const Projection& projection,
-                                                            const Plane& dark, const Plane& light) {
-    MarkerCode known = 0, code = 0;
-    for (int y = 0; y < kPayloadSide; ++y) {
-        for (int x = 0; x < kPayloadSide; ++x) {
-            const float u = (x + 1.5F) / kBorderSide;
-            const float v = (y + 1.5F) / kBorderSide;
-            const float intensity = projection.sample(gray, u, v);
-            if (intensity < 0) {
-                if constexpr (!kAllowPartial)
-                    return {};
-                continue;
-            }
-            const int bit = y * kPayloadSide + x;
-            if constexpr (kAllowPartial)
-                known |= MarkerCode{1} << bit;
-            const float threshold =
-                    0.5F * (dark.at(u - 0.5F, v - 0.5F) + light.at(u - 0.5F, v - 0.5F));
-            code |= static_cast<MarkerCode>(intensity > threshold) << bit;
-        }
-    }
-    return {kAllowPartial ? known : kPayloadMask, code};
+                                                            const square_tag::Plane& dark,
+                                                            const square_tag::Plane& light) {
+    return square_tag::read_square_cells<kAllowPartial>(gray, projection, dark, light, kPayloadSide,
+                                                        1);
 }
 
-struct SampledPayload {
-    std::optional<MarkerCode> bits;
-    // A visible ring can justify refining a quad even when a payload cell falls outside the image.
-    bool ring_supported = false;
-};
-
-template <bool kVisibleExterior = false>
-inline SampledPayload sample_payload(const cv::Mat& gray, const Quad& corners,
-                                     int minimum_ring_matches, float minimum_contrast) {
+inline bool supports_payload_border(const cv::Mat& gray, const Quad& corners,
+                                    int minimum_ring_matches, float minimum_contrast) {
     Projection projection;
-    Plane dark;
-    Plane light;
-    if (!sample_border_planes<kVisibleExterior>(gray, corners, 0.5F / kBorderSide,
-                                                minimum_ring_matches, minimum_contrast, projection,
-                                                dark, light))
-        return {};
-    const auto [known, code] = read_payload_cells(gray, projection, dark, light);
-    return {known == kPayloadMask ? std::optional<MarkerCode>{code} : std::nullopt, true};
+    square_tag::Plane dark, light;
+    return square_tag::sample_border_planes(gray, corners, .5F / kBorderSide, minimum_ring_matches,
+                                            minimum_contrast, projection, dark, light);
 }
 
 template <bool kVisibleExterior = false>
 inline Decode decode(const cv::Mat& gray, const Quad& corners, int minimum_ring_matches,
                      float minimum_contrast, int maximum_corrected_bits) {
-    const auto payload =
-            sample_payload<kVisibleExterior>(gray, corners, minimum_ring_matches, minimum_contrast);
-    if (!payload.bits)
-        return {-1, 0, kNoMatchDistance, payload.ring_supported};
-    const auto [matched, distance] = CodeIndex::match(*payload.bits);
-    if (matched >= 0 && distance <= maximum_corrected_bits) {
-        return {matched / 4, matched % 4, distance, true};
-    }
-    return {-1, 0, distance, true};
+    return square_tag::decode_square_candidate<kVisibleExterior>(
+            gray, corners,
+            {kPayloadSide, 1, minimum_ring_matches, minimum_contrast, maximum_corrected_bits},
+            [](MarkerCode bits) -> Decode {
+                const auto [index, distance] = CodeIndex::match(bits);
+                return index >= 0 ? Decode{index / 4, index % 4, distance} : Decode{};
+            });
 }
 
 // At distance five or less, a 36h11 word identifies a unique ID and rotation. A refit
@@ -131,19 +99,18 @@ inline std::optional<int> verify_payload(const cv::Mat& gray, const Quad& corner
     const auto& dictionary = generated::kDictApriltag36h11Table;
     if (id < 0 || id >= dictionary.code_count_ || rotation < 0 || rotation >= 4)
         return std::nullopt;
-    const auto payload =
-            sample_payload<kVisibleExterior>(gray, corners, minimum_ring_matches, minimum_contrast);
-    if (!payload.bits)
-        return std::nullopt;
-    const int errors = bit_count(*payload.bits ^ dictionary.codes_[4 * id + rotation]);
-    if (errors > std::min(kRadius, maximum_corrected_bits))
-        return std::nullopt;
-    return errors;
+    const auto expected = dictionary.codes_[4 * id + rotation];
+    const auto result = square_tag::decode_square_candidate<kVisibleExterior>(
+            gray, corners,
+            {kPayloadSide, 1, minimum_ring_matches, minimum_contrast,
+             std::min(kRadius, maximum_corrected_bits)},
+            [&](MarkerCode bits) -> Decode { return {id, rotation, bit_count(bits ^ expected)}; });
+    return result.id < 0 ? std::nullopt : std::optional<int>{result.distance};
 }
 
 inline bool commit_verified_refit(const cv::Mat& gray, const Quad& fit, float contrast,
-                                  Detection& tag) {
-    const auto errors = verify_payload(gray, fit, tag.id_, 26, contrast, 1);
+                                  Detection& tag, int minimum_ring_matches = 26) {
+    const auto errors = verify_payload(gray, fit, tag.id_, minimum_ring_matches, contrast, 1);
     if (!errors)
         return false;
     tag = {tag.id_, fit, *errors};

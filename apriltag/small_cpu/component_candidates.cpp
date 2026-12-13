@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "component_candidates.hpp"
 #include "bounded_quad_approximation.hpp"
+#include "coarse_mask.hpp"
+#include "cpu_gray_bits.hpp"
+#include "square_tag_sampling.hpp"
+
+#include <opencv2/core/hal/intrin.hpp>
 
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -155,7 +161,8 @@ void ComponentCandidates::extract(const cv::Mat& mask, const ComponentConfig& co
     this->extract_impl(mask.size(), mask, nullptr, config, candidates, supplemental);
 }
 
-bool ComponentCandidates::native_stride2_available([[maybe_unused]] int width) {
+namespace {
+bool can_pack_samples([[maybe_unused]] int width) {
 #if defined(__aarch64__) && defined(__AARCH64EL__)
     return true;
 #elif defined(__x86_64__) && defined(__GNUC__)
@@ -166,33 +173,109 @@ bool ComponentCandidates::native_stride2_available([[maybe_unused]] int width) {
 #endif
 }
 
-static void pack_grid(const cv::Mat& gray, int threshold, int stride,
-                      std::vector<std::uint64_t>& packed) {
-    const int center = (stride - 1) / 2;
-    const int width = (gray.cols + stride - 1) / stride;
-    const int height = (gray.rows + stride - 1) / stride;
+#if CV_SIMD128
+struct PackedSampleWord {
+    std::uint64_t operator()(const std::array<cv::v_uint8x16, 4>& samples,
+                             cv::v_uint8x16 limit) const {
+        const auto compare = [&](int lane) { return cv::v_le(samples[lane], limit); };
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        return this->bits_.pack(compare(0).val, compare(1).val, compare(2).val, compare(3).val);
+#else
+        std::uint64_t word = 0;
+        for (int lane = 0; lane < 4; ++lane)
+            word |= std::uint64_t(cv::v_signmask(compare(lane))) << (16 * lane);
+        return word;
+#endif
+    }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    cpu::detail::GrayComparisonBits bits_;
+#endif
+};
+#endif
+
+using Words = std::vector<std::uint64_t>;
+
+template <int Stride, std::size_t Outputs>
+std::array<std::uint64_t, Outputs> pack_last_sample_word(
+        const std::uint8_t* row, int cols, int offset, int count,
+        const std::array<int, Outputs>& thresholds) {
+    constexpr int center = (Stride - 1) / 2;
+    std::array<std::uint64_t, Outputs> result{};
+    for (int k = 0; k < count; ++k) {
+        const auto pixel = row[std::min(Stride * (offset + k) + center, cols - 1)];
+        for (std::size_t i = 0; i < Outputs; ++i)
+            result[i] |= std::uint64_t(pixel <= thresholds[i]) << k;
+    }
+    return result;
+}
+
+template <int Stride, std::size_t Outputs>
+void pack_sampled_grid(const cv::Mat& gray, const std::array<int, Outputs>& thresholds,
+                       const std::array<Words*, Outputs>& destination) {
+    constexpr int center = (Stride - 1) / 2;
+    const int width = (gray.cols + Stride - 1) / Stride;
+    const int height = (gray.rows + Stride - 1) / Stride;
     const int words = (width + 63) / 64;
-    packed.resize(std::size_t(words) * height);
+    for (auto* packed : destination)
+        packed->resize(static_cast<std::size_t>(words) * height);
+#if CV_SIMD128
+    const int complete_words = gray.cols / (64 * Stride);
+    std::array<cv::v_uint8x16, Outputs> limits;
+    for (std::size_t i = 0; i < Outputs; ++i)
+        limits[i] = cv::v_setall_u8(static_cast<std::uint8_t>(thresholds[i]));
+    const PackedSampleWord pack;
+#endif
     for (int y = 0; y < height; ++y) {
-        const auto* row = gray.ptr<std::uint8_t>(std::min(stride * y + center, gray.rows - 1));
-        auto* bits = packed.data() + std::size_t(y) * words;
-        for (int w = 0; w < words; ++w) {
-            std::uint64_t word = 0;
+        const auto* row = gray.ptr<std::uint8_t>(std::min(Stride * y + center, gray.rows - 1));
+        const auto begin = static_cast<std::size_t>(words) * y;
+        int w = 0;
+#if CV_SIMD128
+        for (; w < complete_words; ++w) {
+            const auto* input = row + w * 64 * Stride;
+            const std::array<cv::v_uint8x16, 4> samples{
+                    square_tag::sample_center_lanes<Stride>(input),
+                    square_tag::sample_center_lanes<Stride>(input + 16 * Stride),
+                    square_tag::sample_center_lanes<Stride>(input + 32 * Stride),
+                    square_tag::sample_center_lanes<Stride>(input + 48 * Stride)};
+            for (std::size_t i = 0; i < Outputs; ++i)
+                (*destination[i])[begin + w] = pack(samples, limits[i]);
+        }
+#endif
+        for (; w < words; ++w) {
             const int offset = 64 * w;
-            const int count = std::min(64, width - offset);
-            for (int k = 0; k < count; ++k) {
-                const int column = std::min(stride * (offset + k) + center, gray.cols - 1);
-                word |= std::uint64_t(row[column] <= threshold) << k;
-            }
-            bits[w] = word;
+            const auto result = pack_last_sample_word<Stride>(
+                    row, gray.cols, offset, std::min(64, width - offset), thresholds);
+            for (std::size_t i = 0; i < Outputs; ++i)
+                (*destination[i])[begin + w] = result[i];
         }
     }
 }
 
+void pack_grid(const cv::Mat& gray, int threshold, int stride, Words& packed) {
+    const std::array thresholds{threshold};
+    const std::array destination{&packed};
+    switch (stride) {
+        case 1:
+            pack_sampled_grid<1>(gray, thresholds, destination);
+            break;
+        case 2:
+            pack_sampled_grid<2>(gray, thresholds, destination);
+            break;
+        case 3:
+            pack_sampled_grid<3>(gray, thresholds, destination);
+            break;
+        case 4:
+            pack_sampled_grid<4>(gray, thresholds, destination);
+            break;
+    }
+}
+
+}  // namespace
+
 bool ComponentCandidates::pack_trace_samples(const cv::Mat& gray, int threshold, int stride,
                                              std::vector<std::uint64_t>& packed) {
     if (gray.dims != 2 || gray.type() != CV_8UC1 || gray.empty() || threshold < 0 ||
-        threshold > 255 || !native_stride2_available(gray.cols))
+        threshold > 255 || !can_pack_samples(gray.cols))
         return false;
     if (stride < 1 || stride > 4)
         return false;
@@ -200,13 +283,27 @@ bool ComponentCandidates::pack_trace_samples(const cv::Mat& gray, int threshold,
     return true;
 }
 
-void ComponentCandidates::extract_native_stride2(const cv::Mat& gray, int threshold,
-                                                 const ComponentConfig& config,
-                                                 std::vector<std::vector<cv::Point>>& candidates) {
-    const cv::Size extent((gray.cols + 1) / 2, (gray.rows + 1) / 2);
-    CV_Assert(gray.dims == 2 && gray.type() == CV_8UC1 && threshold >= 0 && threshold <= 255);
-    pack_grid(gray, threshold, 2, this->packed_rows_);
-    this->extract_impl(extent, {}, this->packed_rows_.data(), config, candidates, nullptr);
+bool ComponentCandidates::pack_exposure_pair(const cv::Mat& gray, int low, int high, Words& first,
+                                             Words& second) {
+    if (gray.cols < 256 || gray.dims != 2 || gray.type() != CV_8UC1 || gray.empty() || low < 0 ||
+        high > 255 || low >= high || !can_pack_samples(gray.cols))
+        return false;
+    pack_sampled_grid<4>(gray, std::array{low, high}, std::array{&first, &second});
+    return true;
+}
+
+void ComponentCandidates::extract_sampled(const cv::Mat& gray, const ComponentConfig& config,
+                                          CoarseMask& mask,
+                                          std::vector<std::vector<cv::Point>>& candidates) {
+    const int stride = config.sample_stride_px_;
+    if (config.local_midrange_side_samples_ == 0 && stride <= 4 && can_pack_samples(gray.cols)) {
+        const int threshold = CoarseMask::component_threshold(gray, config);
+        const cv::Size extent((gray.cols + stride - 1) / stride, (gray.rows + stride - 1) / stride);
+        pack_grid(gray, threshold, stride, this->packed_rows_);
+        this->extract_packed(extent, this->packed_rows_, config, candidates, nullptr);
+        return;
+    }
+    this->extract(mask.build_components(gray, config), config, candidates);
 }
 
 void ComponentCandidates::extract_dark_cross(const cv::Mat& gray, int threshold,
@@ -222,10 +319,11 @@ void ComponentCandidates::extract_dark_cross(const cv::Mat& gray, int threshold,
 void ComponentCandidates::extract_packed(cv::Size size, const std::vector<std::uint64_t>& bits,
                                          const ComponentConfig& config,
                                          std::vector<std::vector<cv::Point>>& candidates,
-                                         SupplementalComponents* supplemental) {
+                                         SupplementalComponents* supplemental,
+                                         const ComponentBounds* bounds) {
     CV_Assert(size.width > 0 && size.height > 0 &&
               bits.size() == static_cast<std::size_t>((size.width + 63) / 64) * size.height);
-    this->extract_impl(size, {}, bits.data(), config, candidates, supplemental);
+    this->extract_impl(size, {}, bits.data(), config, candidates, supplemental, bounds);
 }
 
 int ComponentCandidates::connect_run(int x, int end, int& previous, int previous_end) {
@@ -302,8 +400,7 @@ bool ComponentCandidates::accept_stats(const Stats& stats, const ComponentConfig
            stats.area_ <= config.maximum_fill_ratio_ * width * height;
 }
 
-int ComponentCandidates::select_envelopes(const ComponentConfig& config,
-                                          SupplementalComponents* supplemental) {
+void ComponentCandidates::merge_connected_stats() {
     // Runs accumulate statistics on their provisional label. Merge each label's
     // contribution once, after all connections between adjacent rows are known.
     for (int i = 0; i < static_cast<int>(this->parents_.size()); ++i) {
@@ -313,6 +410,12 @@ int ComponentCandidates::select_envelopes(const ComponentConfig& config,
             this->stats_[root].merge(this->stats_[i]);
         }
     }
+}
+
+int ComponentCandidates::select_envelopes(const ComponentConfig& config,
+                                          SupplementalComponents* supplemental,
+                                          const ComponentBounds* bounds) {
+    this->merge_connected_stats();
     if (supplemental) {
         supplemental->polygons_.clear();
         supplemental_envelopes_.clear();
@@ -324,6 +427,9 @@ int ComponentCandidates::select_envelopes(const ComponentConfig& config,
     for (int i = 0; i < static_cast<int>(this->stats_.size()); ++i) {
         auto& stats = this->stats_[i];
         if (i != this->parents_[i])
+            continue;
+        if (bounds && !bounds->accept(cv::Rect(cv::Point(stats.left_, stats.top_),
+                                               cv::Point(stats.right_, stats.bottom_))))
             continue;
         if (accept_stats(stats, config, minimum_box_area, minimum_fill)) {
             stats.envelope_ = count++;
@@ -337,13 +443,15 @@ int ComponentCandidates::select_envelopes(const ComponentConfig& config,
 }
 
 void ComponentCandidates::build_envelopes(int count) {
+    // Connectivity is resolved. Each run now needs its selected output envelope.
+    for (int& parent : this->parents_)
+        parent = this->stats_[parent].envelope_;
     if (this->envelopes_.size() < static_cast<std::size_t>(count))
         this->envelopes_.resize(count);
     for (int i = 0; i < count; ++i)
         this->envelopes_[i].clear();
     for (const Run& run : this->runs_) {
-        const int parent = this->parents_[run.label_];
-        const int envelope = this->stats_[parent].envelope_;
+        const int envelope = this->parents_[run.label_];
         if (envelope >= 0)
             this->envelopes_[envelope].append(run);
     }
@@ -419,10 +527,11 @@ void ComponentCandidates::validate_input(cv::Size size, const ComponentConfig& c
 void ComponentCandidates::extract_impl(cv::Size size, const cv::Mat& mask,
                                        const std::uint64_t* bits, const ComponentConfig& config,
                                        std::vector<std::vector<cv::Point>>& candidates,
-                                       SupplementalComponents* supplemental) {
+                                       SupplementalComponents* supplemental,
+                                       const ComponentBounds* bounds) {
     validate_input(size, config);
     this->scan_runs(size, mask, bits);
-    const int count = this->select_envelopes(config, supplemental);
+    const int count = this->select_envelopes(config, supplemental, bounds);
     candidates.clear();
     if (count == 0)
         return;

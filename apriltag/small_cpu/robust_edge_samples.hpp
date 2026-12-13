@@ -50,7 +50,7 @@ void sample_side(const cv::Mat& gray, Point initial, Point delta, Point normal, 
             const Point p = initial + t * delta;
             x[lane] = p.x;
             y[lane] = p.y;
-            samples[base + lane].t = t;
+            samples[base + lane].position_ = t;
         }
         const auto px = load_edge_values(x.data()), py = load_edge_values(y.data());
         const auto sample = [&](EdgeVector offset) {
@@ -103,8 +103,8 @@ void sample_side(const cv::Mat& gray, Point initial, Point delta, Point normal, 
         cv::v_store(displacements.data(),
                     cv::v_select(has_weight, cv::v_div(position, denominator), best));
         for (int lane = 0; lane < lanes; ++lane) {
-            samples[base + lane].strength = strengths[lane];
-            samples[base + lane].displacement = displacements[lane];
+            samples[base + lane].strength_ = strengths[lane];
+            samples[base + lane].offset_px_ = displacements[lane];
         }
     }
 }

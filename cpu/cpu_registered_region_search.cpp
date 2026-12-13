@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_registered_region_search.hpp"
+#include "square_tag_geometry.hpp"
+#include "square_tag_midrange.hpp"
 
 #include <opencv2/imgproc.hpp>
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -8,6 +10,7 @@
 #include <emmintrin.h>
 #endif
 #include "cpu_exposure_bracket.hpp"
+#include "cpu_option_bounds.hpp"
 #include "cpu_registered_print.hpp"
 #include "grid_alignment.hpp"
 #include "small_tag_refinement.hpp"
@@ -71,8 +74,7 @@ void sample_guide(const cv::Mat& image, cv::Point phase, int step, cv::Mat& stor
 }
 cv::Rect padded(cv::Rect region, cv::Size size, int minimum, int maximum) {
     const int padding = std::clamp(std::max(region.width, region.height) / 2, minimum, maximum);
-    return (region + cv::Size(2 * padding, 2 * padding) - cv::Point(padding, padding)) &
-           cv::Rect({}, size);
+    return square_tag::padded_region(region, padding, {{}, size});
 }
 void detect_crop(CpuDetector& detector, const cv::Mat& crop, CpuResult& result, CpuResult& totals) {
     std::string error;
@@ -85,29 +87,28 @@ void detect_crop(CpuDetector& detector, const cv::Mat& crop, CpuResult& result, 
 
 CpuRegisteredRegionSearch::CpuRegisteredRegionSearch(const CpuRegisteredRegionOptions& options)
     : options_(options) {
-    if (!(options.empty_reference_maximum_changed_fraction_ > 0 &&
-          options.empty_reference_maximum_changed_fraction_ <= 1) ||
-        !(options.empty_reference_confirmation_score_ > 0 &&
-          options.empty_reference_confirmation_score_ <= 64) ||
-        options.empty_reference_padding_limit_px_ < 0 ||
-        options.empty_reference_padding_limit_px_ > 2048 ||
-        options.empty_reference_normalization_area_ < 0 ||
-        options.maximum_reacquisition_side_px_ < 0 || options.guide_stride_px_ < 1 ||
-        options.guide_stride_px_ > 16 || options.search_radius_px_ < 1 ||
-        options.search_radius_px_ > 16 || options.maximum_shift_px_ < options.search_radius_px_ ||
-        options.maximum_shift_px_ > 64 || options.anchor_interval_ < 1 ||
-        options.anchor_interval_ > 1024 || options.minimum_textured_samples_ < 1 ||
-        options.minimum_textured_samples_ > 368 || options.minimum_local_change_ < 0 ||
-        options.minimum_local_change_ > 510 || options.maximum_mean_registration_error_ < 0 ||
-        options.maximum_mean_registration_error_ > 15 ||
-        !(options.minimum_motion_support_ >= 0 && options.minimum_motion_support_ <= 1) ||
-        options.residual_threshold_ < 1 || options.residual_threshold_ > 255 ||
-        !(options.maximum_changed_fraction_ > 0 && options.maximum_changed_fraction_ <= 1) ||
-        options.maximum_regions_ < 1 || options.maximum_regions_ > 1024 ||
-        options.minimum_padding_px_ < 0 ||
-        options.maximum_padding_px_ < options.minimum_padding_px_ ||
-        options.maximum_padding_px_ > 2048 || options.local_normalization_area_ < 0 ||
-        options.upsample_area_ < 0)
+    const bool valid_integers = within_bounds(
+            {{{options.empty_reference_padding_limit_px_}, 0, 2048},
+             {{options.empty_reference_normalization_area_, options.maximum_reacquisition_side_px_,
+               options.local_normalization_area_, options.upsample_area_},
+              0},
+             {{options.guide_stride_px_, options.search_radius_px_}, 1, 16},
+             {{options.maximum_shift_px_}, options.search_radius_px_, 64},
+             {{options.anchor_interval_, options.maximum_regions_}, 1, 1024},
+             {{options.minimum_textured_samples_}, 1, 368},
+             {{options.minimum_local_change_}, 0, 510},
+             {{options.maximum_mean_registration_error_}, 0, 15},
+             {{options.residual_threshold_}, 1, 255},
+             {{options.minimum_padding_px_}, 0, options.maximum_padding_px_},
+             {{options.maximum_padding_px_}, 0, 2048}});
+    const auto positive_at_most = [](double value, double maximum) {
+        return value > 0 && value <= maximum;
+    };
+    if (!valid_integers ||
+        !positive_at_most(options.empty_reference_maximum_changed_fraction_, 1) ||
+        !positive_at_most(options.maximum_changed_fraction_, 1) ||
+        !positive_at_most(options.empty_reference_confirmation_score_, 64) ||
+        !(options.minimum_motion_support_ >= 0 && options.minimum_motion_support_ <= 1))
         throw std::invalid_argument("invalid registered region search settings");
     DetectorConfig config;
     CpuOptions scan;
@@ -407,8 +408,7 @@ bool CpuRegisteredRegionSearch::propose(const cv::Mat& image, cv::Point offset) 
     return true;
 }
 void CpuRegisteredRegionSearch::normalize_crop(const cv::Mat& crop) {
-    cv::erode(crop, low_, cv::Mat(), {-1, -1}, 1, cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
-    cv::dilate(crop, high_, cv::Mat(), {-1, -1}, 1, cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+    square_tag::local_gray_extrema(crop, {}, {-1, -1}, low_, high_);
     normalized_.create(crop.size(), CV_8U);
     for (int y = 0; y < crop.rows; ++y) {
         const auto* lo = low_.ptr<uchar>(y);

@@ -45,7 +45,8 @@ int fit_offset_intervals(int count, Value half_width, Value tolerance, Sample sa
     auto* output = &scratch;
     int vertices = 4;
     for (int i = 1; i + 1 < count; ++i) {
-        const auto [phase, residual] = sample(i);
+        const auto observation = sample(i);
+        const auto phase = observation.first, residual = observation.second;
         if (std::abs(residual) < tolerance)
             continue;
         const auto sign = residual > 0 ? Value{1} : Value{-1};

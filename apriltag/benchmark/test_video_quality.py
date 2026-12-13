@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -56,6 +57,28 @@ class QualityReplayTest(unittest.TestCase):
                                  {'opencv': {'f': []}, 'cuapriltags': {'f': []}})
                 with self.assertRaises(ValueError):
                     replay.collect(root / 'manifest.json', [{**scene, 'sha256': 'changed'}], args)
+
+    def test_unreviewed_frames_cannot_supply_expected_empty_or_complete_labels(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            manifest = root / 'manifest.json'
+            out = root / 'out'
+            for labels, status, markers in (('expected-empty', 'unannotated', []),
+                                            ('expected-empty', None, [{'id': 1}]),
+                                            ('complete', None, None)):
+                with self.subTest(labels=labels, status=status, markers=markers):
+                    manifest.write_text(json.dumps(dict(label_status=status,
+                                                        scenes=[dict(name='f', markers=markers)])))
+                    (root / 'summary.json').write_text(json.dumps(dict(
+                        manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())))
+                    argv = ['compare_video_quality', str(manifest), str(root), '--labels', labels,
+                            '--opencv', 'unused', '--nvidia', 'unused', '--scorer', 'unused',
+                            '--out', str(out)]
+                    with patch.object(sys, 'argv', argv), patch.object(replay, 'collect') as collect:
+                        with self.assertRaises(ValueError):
+                            replay.main()
+                        collect.assert_not_called()
+                    self.assertFalse(out.exists())
 
     def test_only_correctly_oriented_required_locations_count(self):
         scenes = [dict(name='f', markers=[dict(id=3, field_angle_deg=60)],

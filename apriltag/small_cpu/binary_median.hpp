@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "packed_gray_bits.hpp"
+
 #include <opencv2/core/hal/intrin.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -64,6 +66,68 @@ inline void median_binary3(const cv::Mat& input, cv::Mat& output) {
 #else
     cv::medianBlur(input, output, 3);
 #endif
+}
+
+using PackedMedianWord = std::uint64_t;
+
+inline PackedMedianWord majority_bits(PackedMedianWord a, PackedMedianWord b, PackedMedianWord c) {
+    return (a & b) | (c & (a ^ b));
+}
+
+inline void median_packed_row(const PackedMedianWord* above, const PackedMedianWord* row,
+                              const PackedMedianWord* below, int words, PackedMedianWord* output) {
+    const auto columns = [&](int i) {
+        // The vertical count is encoded in two bits, using parity and majority.
+        return std::array{above[i] ^ row[i] ^ below[i], majority_bits(above[i], row[i], below[i])};
+    };
+    auto center = columns(0);
+    std::array<PackedMedianWord, 2> previous{center[0] << 63, center[1] << 63};
+    for (int i = 0; i < words; ++i) {
+        const auto next =
+                i + 1 < words ? columns(i + 1) : std::array{center[0] >> 63, center[1] >> 63};
+        const auto left_low = (center[0] << 1) | (previous[0] >> 63);
+        const auto right_low = (center[0] >> 1) | (next[0] << 63);
+        const auto left_high = (center[1] << 1) | (previous[1] >> 63);
+        const auto right_high = (center[1] >> 1) | (next[1] << 63);
+        // Five votes require three pairs, two pairs and an odd vote, or one
+        // pair and three odd votes.
+        output[i] = (left_high & center[1] & right_high) |
+                    (majority_bits(left_high, center[1], right_high) &
+                     (left_low | center[0] | right_low)) |
+                    ((left_high | center[1] | right_high) & (left_low & center[0] & right_low));
+        previous = center;
+        center = next;
+    }
+}
+
+// The input and output words use separate storage. Temporary input padding
+// can change while replicating the rightmost column for the median.
+inline void median_packed3(cv::Size size, std::vector<PackedMedianWord>& scratch,
+                           std::vector<PackedMedianWord>& output) {
+    output.resize(scratch.size());
+    const int words = (size.width + 63) / 64, tail = size.width % 64;
+    const auto active = tail ? (PackedMedianWord{1} << tail) - 1 : ~PackedMedianWord{0};
+    if (tail) {
+        // Replicate the crop's final column in the temporary input padding.
+        const auto edge = PackedMedianWord{1} << (tail - 1);
+        for (std::size_t i = words - 1; i < scratch.size(); i += words)
+            if (scratch[i] & edge)
+                scratch[i] |= ~active;
+    }
+    const auto line = [&](int y) { return scratch.data() + std::size_t(y) * words; };
+    for (int y = 0; y < size.height; ++y) {
+        auto* row = output.data() + std::size_t(y) * words;
+        median_packed_row(line(std::max(0, y - 1)), line(y), line(std::min(y + 1, size.height - 1)),
+                          words, row);
+        row[words - 1] &= active;
+    }
+}
+
+// The input mask is 0/255 and nonempty.
+inline void median_binary_packed3(const cv::Mat& input, std::vector<PackedMedianWord>& scratch,
+                                  std::vector<PackedMedianWord>& output) {
+    pack_gray_mask(input, scratch);
+    median_packed3(input.size(), scratch, output);
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

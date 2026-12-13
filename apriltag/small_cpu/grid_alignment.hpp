@@ -29,6 +29,9 @@ bool try_align_curved_grid(const cv::Mat& gray, Detection& detection);
 // The returned geometry requires a current oriented payload and sufficiently long sides.
 bool align_smooth_grid(const cv::Mat& gray, Detection& tag, int contrast, int minimum_side_px);
 
+// Refit native pixel coverage and verify the same oriented payload at the resulting corners.
+bool try_align_optical_grid(const cv::Mat& gray, Detection& tag);
+
 // Fits a diffuse optical transition on the native oriented grid. The caller verifies the payload.
 bool propose_diffuse_grid(const cv::Mat& gray, int id, int contrast,
                           std::array<cv::Point2f, 4>& corners);

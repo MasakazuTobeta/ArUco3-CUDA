@@ -7,8 +7,10 @@
 #include "binary_median.hpp"
 #include "component_candidates.hpp"
 #include "cpu_compact_change_bounds.hpp"
+#include "cpu_gray8_input.hpp"
 
 #include "cpu_gray_bits.hpp"
+#include "cpu_option_bounds.hpp"
 #include "cpu_returning_view_windows.hpp"
 #include "geometry.hpp"
 #include "grid_alignment.hpp"
@@ -25,59 +27,69 @@ namespace aruco3cuda::cpu::detail {
 namespace family = aruco3cuda::apriltag_small_cpu;
 namespace tag = family::detail;
 
-bool valid_returning_view_search(const CpuReturningViewSearchOptions& options) noexcept {
-    const auto byte = [](int v) { return v > 0 && v <= 255; };
-    if (options.current_guide_word_) {
-        const auto& word = *options.current_guide_word_;
-        if (word.maximum_edge_radius_px_ < 2 || word.maximum_edge_radius_px_ > 32 ||
-            !(word.maximum_corner_shift_px_ > 0.F && word.maximum_corner_shift_px_ <= 32.F) ||
-            !byte(word.minimum_payload_contrast_) || !byte(word.minimum_edge_contrast_) ||
-            !(word.near_edge_sample_px_ >= .5F && word.near_edge_sample_px_ <= 4.F) ||
-            !(word.minimum_sharp_edge_fraction_ > 0.F &&
-              word.minimum_sharp_edge_fraction_ <= 1.F) ||
-            word.required_samples_per_edge_ < 1 || word.required_samples_per_edge_ > 6)
-            return false;
-    }
-    if (options.windows_) {
-        const auto& w = *options.windows_;
-        if (!byte(w.change_levels_) || !byte(w.contrast_growth_) || w.changed_samples_ < 1 ||
-            w.changed_samples_ > 64 || w.padding_px_ < 0 || w.padding_px_ > 65536 ||
-            w.maximum_regions_ < 1 || w.maximum_gradual_crop_side_px_ < 0 ||
-            !(w.maximum_frame_fraction_ > 0 && w.maximum_frame_fraction_ <= 1))
-            return false;
-    }
-    return options.minimum_frame_pixels_ > 0 &&
-           options.maximum_frame_pixels_ >= options.minimum_frame_pixels_ &&
-           options.maximum_quads_ > 0 && options.maximum_unread_crops_ > 0 &&
-           options.maximum_bright_crops_ > 0 && options.maximum_word_crop_pixels_ > 0 &&
-           options.maximum_matte_crop_pixels_ > 0 && options.maximum_matte_contours_ > 0 &&
-           options.maximum_crop_side_px_ >= 14 && options.maximum_crop_side_px_ <= 65536 &&
-           byte(options.guide_shade_margin_) && byte(options.matte_shade_margin_) &&
-           byte(options.novel_contrast_) && byte(options.native_crop_contrast_) &&
-           byte(options.matte_crop_contrast_) && byte(options.minimum_word_span_) &&
-           byte(options.residual_edge_contrast_) && options.matte_noise_step_ > 0 &&
-           options.matte_noise_step_ <= 510 && options.minimum_noisy_patches_ >= 1 &&
-           options.minimum_noisy_patches_ <= 64 && byte(options.changed_guide_luma_) &&
-           options.maximum_changed_guide_side_ >= 3 && options.maximum_changed_guide_side_ <= 256 &&
-           options.maximum_novel_guide_side_ >= 0 && options.maximum_novel_guide_side_ <= 256 &&
-           options.unresolved_small_side_guide_px_ >= 0 &&
-           options.unresolved_small_side_guide_px_ <= 256 &&
-           options.maximum_novel_zoom_pixels_ > 0 && options.preliminary_edge_samples_ >= 0 &&
-           options.preliminary_edge_samples_ <= 300 &&
-           options.maximum_native_edge_shift_px_ >= 0.F &&
-           options.maximum_native_edge_shift_px_ <= 4.F;
+namespace {
+bool valid_guide_word(const CpuCurrentGuideWordOptions& word) noexcept {
+    return within_bounds({{{word.maximum_edge_radius_px_}, 2, 32}}) &&
+           word.maximum_corner_shift_px_ > 0.F && word.maximum_corner_shift_px_ <= 32.F &&
+           within_bounds(
+                   {{{word.minimum_payload_contrast_, word.minimum_edge_contrast_}, 1, 255}}) &&
+           word.near_edge_sample_px_ >= .5F && word.near_edge_sample_px_ <= 4.F &&
+           word.minimum_sharp_edge_fraction_ > 0.F && word.minimum_sharp_edge_fraction_ <= 1.F &&
+           within_bounds({{{word.required_samples_per_edge_}, 1, 6}});
+}
+
+bool valid_returning_windows(const CpuReturningWindowOptions& w) noexcept {
+    return within_bounds({{{w.change_levels_, w.contrast_growth_}, 1, 255},
+                          {{w.changed_samples_}, 1, 64},
+                          {{w.padding_px_}, 0, 65536},
+                          {{w.maximum_regions_}, 1},
+                          {{w.maximum_gradual_crop_side_px_}, 0}}) &&
+           w.maximum_frame_fraction_ > 0 && w.maximum_frame_fraction_ <= 1;
+}
+}  // namespace
+
+bool valid_returning_view_search(const CpuReturningViewSearchOptions& o) noexcept {
+    return (!o.current_guide_word_ || valid_guide_word(*o.current_guide_word_)) &&
+           (!o.windows_ || valid_returning_windows(*o.windows_)) &&
+           within_bounds(
+                   {{{o.minimum_frame_pixels_}, 1, o.maximum_frame_pixels_},
+                    {{o.maximum_quads_, o.maximum_unread_crops_, o.maximum_bright_crops_,
+                      o.maximum_word_crop_pixels_, o.maximum_matte_crop_pixels_,
+                      o.maximum_matte_contours_, o.maximum_novel_zoom_pixels_},
+                     1},
+                    {{o.guide_shade_margin_, o.matte_shade_margin_, o.novel_contrast_,
+                      o.native_crop_contrast_, o.matte_crop_contrast_, o.minimum_word_span_,
+                      o.residual_edge_contrast_, o.changed_guide_luma_},
+                     1,
+                     255},
+                    {{o.maximum_crop_side_px_}, 14, 65536},
+                    {{o.matte_noise_step_}, 1, 510},
+                    {{o.minimum_noisy_patches_}, 1, 64},
+                    {{o.maximum_changed_guide_side_}, 3, 256},
+                    {{o.maximum_novel_guide_side_, o.unresolved_small_side_guide_px_}, 0, 256},
+                    {{o.preliminary_edge_samples_}, 0, 300}}) &&
+           o.maximum_native_edge_shift_px_ >= 0.F && o.maximum_native_edge_shift_px_ <= 4.F;
 }
 
 struct ReturningViewGuide::Impl {
+    struct Reference {
+        ReturningWindowReference windows;
+        bool matte_limit_reached = false;
+        cv::Mat guide;
+        std::uint64_t generation = 0;
+    };
+
     Impl(const CpuReturningViewSearchOptions& options, CropReader reader)
         : options_(options), crop_reader_(std::move(reader)) {
         if (!valid_returning_view_search(options))
             throw std::invalid_argument("invalid returning view search options");
     }
     bool supports(const cv::Mat& frame) const noexcept {
-        return frame.dims == 2 && frame.type() == CV_8UC1 && !frame.empty() &&
-               frame.cols <= 65536 && frame.rows <= 65536 && frame.rows % 4 == 0 &&
-               frame.cols % 4 == 0 && std::min(frame.cols, frame.rows) == 720 &&
+        const int short_guide_side = std::min(frame.cols, frame.rows) / 4;
+        // Use the same guide limits as the ordinary noisy-ink search.
+        return detail::has_gray8_rows(frame) && detail::has_complete_gray8_storage(frame) &&
+               frame.rows % 4 == 0 && frame.cols % 4 == 0 && short_guide_side >= 32 &&
+               short_guide_side <= 1024 &&
                frame.total() >= static_cast<std::size_t>(options_.minimum_frame_pixels_) &&
                frame.total() <= static_cast<std::size_t>(options_.maximum_frame_pixels_);
     }
@@ -87,66 +99,87 @@ struct ReturningViewGuide::Impl {
             return false;
         matte_contours_ready_ = false;
         family::VideoConfig config;
+        config.faint_guide_side_px_ = std::min(frame.cols, frame.rows) / 4;
         const auto levels = inspect_luma(frame);
         const bool bright = levels[0] >= 200 && levels[2] - levels[0] <= 33;
         config.refine_diffuse_edges_ = levels[1] >= 129 && levels[1] <= 167;
         tag::average_gray4x4(frame, guide_);
         const bool matte = recognized_matte(guide_);
-        Reference* reference = slot >= 0 && slot < static_cast<int>(references_.size())
-                                       ? &references_[slot]
-                                       : nullptr;
-        const bool returning = reference && !first_view && reference->generation == generation &&
-                               reference->guide.size() == guide_.size();
-        const bool use_windows = returning && options_.windows_ && reference->windows.complete;
-        const bool retry_matte = returning && reference->matte_limit_reached;
-        if (reference) {
-            reference->windows.complete = false;
-            reference->matte_limit_reached = false;
+        const auto [reference, returning, use_windows] =
+                select_reference(slot, generation, first_view);
+        if (!preflight_returning_matte(frame, reference, returning, matte) ||
+            (first_view && !check_new_view(frame)))
+            return false;
+        if (use_windows && acquire_regions(frame, config, bright, matte, *reference)) {
+            finish_acquisition(frame, reference, generation, false);
+            std::swap(guide_, reference->guide);
+            return true;
         }
-        if (returning && (retry_matte || this->options_.preflight_noisy_matte_budget_) && matte) {
-            bool fits = true;
-            if (retry_matte) {
-                Detections preview;
-                fits = this->read_quads(frame, this->guide_, preview, nullptr) &&
-                       this->prepare_matte_windows(frame, preview);
-            } else if (this->noisy_matte(frame)) {
-                fits = this->matte_budget_fits(frame, reference->windows.prior_bounds);
-            }
-            if (!fits) {
-                this->guide_.copyTo(reference->guide);
-                reference->matte_limit_reached = true;
-                return false;
-            }
-        }
-        if (first_view) {
+        return acquire_full(frame, config, bright, matte, reference, returning, generation);
+    }
+
+    struct ReferenceUse {
+        Reference* reference;
+        bool returning;
+        bool use_windows;
+    };
+
+    ReferenceUse select_reference(int slot, std::uint64_t generation, bool first_view) {
+        if (slot < 0 || slot >= static_cast<int>(references_.size()))
+            return {};
+        auto& reference = references_[slot];
+        const bool returning = !first_view && reference.generation == generation &&
+                               reference.guide.size() == guide_.size();
+        return {&reference, returning,
+                returning && options_.windows_ && reference.windows.complete};
+    }
+
+    bool preflight_returning_matte(const cv::Mat& frame, Reference* reference, bool returning,
+                                   bool matte) {
+        if (!reference)
+            return true;
+        const bool retry = reference->matte_limit_reached;
+        reference->windows.complete = false;
+        reference->matte_limit_reached = false;
+        if (!returning || !matte || fits_matte_budget(frame, *reference, retry))
+            return true;
+        guide_.copyTo(reference->guide);
+        reference->matte_limit_reached = true;
+        return false;
+    }
+
+    bool fits_matte_budget(const cv::Mat& frame, const Reference& reference, bool retry) {
+        if (retry) {
             Detections preview;
-            cv::Rect unexplained;
-            if (!read_quads(frame, guide_, preview, nullptr) ||
-                novel_ink_exceeds_limit(guide_, preview, unexplained) ||
-                (!unexplained.empty() && !read_novel_region(frame, unexplained)))
-                return false;
+            return read_quads(frame, guide_, preview, nullptr) &&
+                   prepare_matte_windows(frame, preview);
         }
-        const auto record = [&] {
-            if (reference && options_.windows_) {
-                bounds_.clear();
-                for (const auto& detection : result_)
-                    bounds_.push_back(cv::boundingRect(detection.corners_px_));
-                reference->windows.update(guide_, bounds_, generation, !returning);
-            }
-        };
-        if (use_windows && region_search_.locate(guide_, reference->guide, reference->windows,
-                                                 *options_.windows_, frame.size(), regions_)) {
-            if (read_regions(frame, config, bright, reference->guide, reference->windows) &&
-                recover_changed_print(frame, reference->guide) &&
-                (!matte ||
-                 (prepare_matte_windows(frame, result_) && read_windows(frame, result_)))) {
-                selective_edge(frame);
-                record();
-                std::swap(guide_, reference->guide);
-                return true;
-            }
-            result_ = {};
-        }
+        return !options_.preflight_noisy_matte_budget_ || !noisy_matte(frame) ||
+               matte_budget_fits(frame, reference.windows.prior_bounds);
+    }
+
+    bool check_new_view(const cv::Mat& frame) {
+        Detections preview;
+        cv::Rect unexplained;
+        return read_quads(frame, guide_, preview, nullptr) &&
+               !novel_ink_exceeds_limit(guide_, preview, unexplained) &&
+               (unexplained.empty() || read_novel_region(frame, unexplained));
+    }
+
+    bool acquire_regions(const cv::Mat& frame, const family::VideoConfig& config, bool bright,
+                         bool matte, Reference& reference) {
+        if (!region_search_.locate(guide_, reference.guide, reference.windows, *options_.windows_,
+                                   frame.size(), regions_))
+            return false;
+        if (read_regions(frame, config, bright, reference.guide, reference.windows) &&
+            recover_changed_print(frame, reference.guide) && read_matte(frame, matte, nullptr))
+            return true;
+        result_ = {};
+        return false;
+    }
+
+    bool acquire_full(const cv::Mat& frame, const family::VideoConfig& config, bool bright,
+                      bool matte, Reference* reference, bool returning, std::uint64_t generation) {
         ReadBudget budget;
         if (!read_current(frame, guide_, noisy_, config, bright, budget))
             return false;
@@ -157,19 +190,33 @@ struct ReturningViewGuide::Impl {
             if (!complete)
                 return false;
         }
-        if (matte) {
-            if (!prepare_matte_windows(frame, result_)) {
-                if (reference)
-                    reference->matte_limit_reached = true;
-                return false;
-            }
-            if (!read_windows(frame, result_))
-                return false;
-        }
-        selective_edge(frame);
-        record();
+        if (!read_matte(frame, matte, reference))
+            return false;
+        finish_acquisition(frame, reference, generation, !returning);
         return true;
     }
+
+    bool read_matte(const cv::Mat& frame, bool matte, Reference* reference) {
+        if (!matte)
+            return true;
+        if (prepare_matte_windows(frame, result_))
+            return read_windows(frame, result_);
+        if (reference)
+            reference->matte_limit_reached = true;
+        return false;
+    }
+
+    void finish_acquisition(const cv::Mat& frame, Reference* reference, std::uint64_t generation,
+                            bool new_reference) {
+        selective_edge(frame);
+        if (!reference || !options_.windows_)
+            return;
+        bounds_.clear();
+        for (const auto& detection : result_)
+            bounds_.push_back(cv::boundingRect(detection.corners_px_));
+        reference->windows.update(guide_, bounds_, generation, new_reference);
+    }
+
     struct ReadBudget {
         std::size_t quads = 0;
         std::size_t crops = 0;
@@ -242,56 +289,56 @@ struct ReturningViewGuide::Impl {
         if (quads_.size() > static_cast<std::size_t>(options_.maximum_quads_))
             return false;
         for (const auto& geometry : quads_) {
-            if (geometry.size() != 4)
-                continue;
             tag::Quad quad;
             for (std::size_t j = 0; j < quad.size(); ++j)
                 quad[j] = cv::Point2f(geometry[j] * 4) + cv::Point2f(2.F, 2.F);
             if (cv::contourArea(quad, true) < 0)
                 std::reverse(quad.begin(), quad.end());
             const auto center = (quad[0] + quad[1] + quad[2] + quad[3]) * .25F;
-            const auto first_side = tag::length(quad[1] - quad[0]);
-            const auto second_side = tag::length(quad[2] - quad[1]);
-            const auto min_side = std::min(first_side, second_side);
-            if (min_side < 8.F)
+            const float side =
+                    std::min(tag::length(quad[1] - quad[0]), tag::length(quad[2] - quad[1]));
+            if (side < 8.F || covered(output, center, side))
                 continue;
-            if (covered(output, center, min_side))
-                continue;
-            const float factor = 1 + 3.2F / min_side;
-            for (auto& p : quad)
-                p = center + (p - center) * factor;
-            auto read = tag::decode(gray, quad, 22, 8, 1);
-            if (read.id < 0 && read.supported && tag::try_fit_sharp_border(gray, quad))
-                read = tag::decode(gray, quad, 22, 8, 1);
-            if (read.id < 0) {
-                if (unexplained) {
-                    auto patch = cv::boundingRect(quad);
-                    if (std::max(patch.width, patch.height) <= options_.maximum_crop_side_px_ &&
-                        std::min(patch.width, patch.height) >= 14) {
-                        if (unexplained->size() >=
-                            static_cast<std::size_t>(options_.maximum_unread_crops_))
-                            return false;
-                        unexplained->push_back(patch);
-                    }
-                }
-                continue;
-            }
-            tag::Quad oriented;
-            for (int j = 0; j < 4; ++j)
-                oriented[j] = quad[(j + 4 - read.rotation) % 4];
-            family::Detection current{read.id, oriented, read.distance};
-            auto candidate = current;
-            if (tag::align_decoded_grid(gray, candidate)) {
-                if (const auto distance =
-                            tag::verify_payload(gray, candidate.corners_px_, read.id, 22, 8, 1)) {
-                    candidate.corrected_bits_ = *distance;
-                    current = candidate;
-                }
-            }
-            output.push_back(current);
+            const float factor = 1 + 3.2F / side;
+            for (auto& point : quad)
+                point = center + (point - center) * factor;
+            if (const auto detection = read_native_quad(gray, quad))
+                output.push_back(*detection);
+            else if (!record_unread_quad(quad, unexplained))
+                return false;
         }
         return true;
     }
+
+    static std::optional<family::Detection> read_native_quad(const cv::Mat& gray, tag::Quad& quad) {
+        constexpr int kRingMatches = 22;
+        constexpr int kContrast = 8;
+        auto read = tag::decode(gray, quad, kRingMatches, kContrast, 1);
+        if (read.id < 0 && read.supported && tag::try_fit_sharp_border(gray, quad))
+            read = tag::decode(gray, quad, kRingMatches, kContrast, 1);
+        if (read.id < 0)
+            return std::nullopt;
+        auto current = tag::ordered_detection(quad, read);
+        auto candidate = current;
+        if (tag::align_decoded_grid(gray, candidate))
+            tag::commit_verified_refit(gray, candidate.corners_px_, kContrast, current,
+                                       kRingMatches);
+        return current;
+    }
+
+    bool record_unread_quad(const tag::Quad& quad, std::vector<cv::Rect>* unexplained) const {
+        if (!unexplained)
+            return true;
+        const auto patch = cv::boundingRect(quad);
+        if (std::max(patch.width, patch.height) > options_.maximum_crop_side_px_ ||
+            std::min(patch.width, patch.height) < 14)
+            return true;
+        if (unexplained->size() >= static_cast<std::size_t>(options_.maximum_unread_crops_))
+            return false;
+        unexplained->push_back(patch);
+        return true;
+    }
+
     static bool covered(const Detections& out, const cv::Point2f& middle, float side) {
         for (const auto& detection : out) {
             const auto& other = detection.corners_px_;
@@ -934,10 +981,7 @@ struct ReturningViewGuide::Impl {
                     std::reverse(q.begin(), q.end());
                 const auto id = tag::decode(frame, q, 25, 8, 0);
                 if (id.id >= 0) {
-                    tag::Quad rotated;
-                    for (int j = 0; j < 4; ++j)
-                        rotated[j] = q[(j + 4 - id.rotation) % 4];
-                    family::Detection fit{id.id, rotated, id.distance};
+                    auto fit = tag::ordered_detection(q, id);
                     if (tag::align_decoded_grid(frame, fit) &&
                         tag::verify_payload(frame, fit.corners_px_, id.id, 26, 8, 0)) {
                         append_one(fit);
@@ -1070,12 +1114,6 @@ struct ReturningViewGuide::Impl {
             append_one(current);
     }
 
-    struct Reference {
-        ReturningWindowReference windows;
-        bool matte_limit_reached = false;
-        cv::Mat guide;
-        std::uint64_t generation = 0;
-    };
     std::array<Reference, 4> references_;
     ReturningViewWindows region_search_;
     std::vector<cv::Rect> regions_;

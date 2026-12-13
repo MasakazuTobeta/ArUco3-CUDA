@@ -293,6 +293,97 @@ TEST_F(CpuDetectorTest, changing_size_stride_and_pixels_never_reuses_stale_data)
     }
 }
 
+TEST_F(CpuDetectorTest, shared_square_payload_reads_native_centers_on_pitched_images) {
+    struct Family {
+        const char* name;
+        cv::aruco::PredefinedDictionaryType dictionary;
+        int border;
+    };
+    const Family families[] = {
+            {"DICT_ARUCO_MIP_36h12", cv::aruco::DICT_ARUCO_MIP_36h12, 1},
+            {"DICT_5X5_50", cv::aruco::DICT_5X5_50, 2},
+            {"DICT_APRILTAG_36h11", cv::aruco::DICT_APRILTAG_36h11, 1},
+    };
+    constexpr int cell_px = 20;
+    constexpr int id = 24;
+    for (const auto& family : families) {
+        SCOPED_TRACE(family.name);
+        DetectorConfig config;
+        config.corner_refine_method_ = CornerRefineMethod::kNone;
+        config.marker_border_bits_ = family.border;
+        config.error_correction_rate_ = 0;
+        config.max_erroneous_bits_in_border_rate_ = 0;
+        auto dictionary = cv::aruco::getPredefinedDictionary(family.dictionary);
+        const int grid_side = dictionary.markerSize + 2 * family.border;
+        cv::Mat bits;
+        dictionary.generateImageMarker(id, grid_side, bits, family.border);
+        cv::Mat inverted, rotated;
+        cv::bitwise_not(bits, inverted);
+        cv::rotate(bits, rotated, cv::ROTATE_180);
+        auto render = [&](const cv::Mat& surroundings, const cv::Mat& centers) {
+            cv::Mat marker;
+            cv::resize(bits, marker, {}, cell_px, cell_px, cv::INTER_NEAREST);
+            for (int y = family.border; !centers.empty() && y < grid_side - family.border; ++y) {
+                for (int x = family.border; x < grid_side - family.border; ++x) {
+                    marker(cv::Rect(x * cell_px, y * cell_px, cell_px, cell_px))
+                            .setTo(surroundings.at<std::uint8_t>(y, x));
+                    marker(cv::Rect(x * cell_px + 7, y * cell_px + 7, 6, 6))
+                            .setTo(centers.at<std::uint8_t>(y, x));
+                }
+            }
+            cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+            cv::Mat storage(340, 360, CV_8UC1, cv::Scalar(255));
+            cv::Mat view = storage(cv::Rect(3, 5, 320, 320));
+            marker.copyTo(view(cv::Rect(48, 52, marker.cols, marker.rows)));
+            return view;
+        };
+        for (const bool resize : {false, true}) {
+            SCOPED_TRACE(resize);
+            config.use_aruco3_detection_ = resize;
+            config.min_marker_length_ratio_original_img_ = 0.03F;
+            CpuDetector baseline, shared;
+            CpuOptions options;
+            options.shared_square_payload_ = true;
+            ASSERT_EQ(baseline.initialize(family.name, config), Status::kOk);
+            ASSERT_EQ(shared.initialize(family.name, config, nullptr, options), Status::kOk);
+
+            const auto clean = render(bits, {});
+            ASSERT_FALSE(clean.isContinuous());
+            CpuResult expected, actual;
+            ASSERT_EQ(baseline.detect(clean, &expected), Status::kOk);
+            ASSERT_EQ(shared.detect(clean, &actual), Status::kOk);
+            ASSERT_EQ(expected.ids_, std::vector<int>{id});
+            expect_same_detections(actual, expected);
+
+            // The center samples independently encode the same ID in the opposite
+            // orientation. Use the canonical decision when it reads the cell majority.
+            const auto conflict = render(bits, rotated);
+            ASSERT_EQ(baseline.detect(conflict, &expected), Status::kOk);
+            ASSERT_EQ(shared.detect(conflict, &actual), Status::kOk);
+            ASSERT_EQ(expected.ids_, std::vector<int>{id});
+            expect_same_detections(actual, expected);
+
+            // The noncentral majority in every payload cell is inverted. The canonical
+            // reader fails, while the shared native sampler reads the unchanged centers.
+            auto mixed = render(inverted, bits);
+            ASSERT_EQ(baseline.detect(mixed, &expected), Status::kOk);
+            ASSERT_EQ(shared.detect(mixed, &actual), Status::kOk);
+            EXPECT_TRUE(expected.ids_.empty());
+            EXPECT_EQ(actual.ids_, std::vector<int>{id});
+            if (family.border == 2) {
+                // Keep the outer ring intact and corrupt the inner border.
+                mixed(cv::Rect(48 + cell_px, 52 + cell_px, (grid_side - 2) * cell_px, cell_px))
+                        .setTo(255);
+                ASSERT_EQ(shared.detect(mixed, &actual), Status::kOk);
+                EXPECT_TRUE(actual.ids_.empty());
+            }
+            mixed.setTo(255);
+            ASSERT_EQ(shared.detect(mixed, &actual), Status::kOk);
+            EXPECT_TRUE(actual.ids_.empty());
+        }
+    }
+}
+
 TEST_F(CpuDetectorTest, alternate_detection_settings_match_and_profile_is_optional) {
     const cv::Mat image = marker_scene(cv::aruco::DICT_ARUCO_MIP_36h12, 24, 2, 2);
     DetectorConfig config;

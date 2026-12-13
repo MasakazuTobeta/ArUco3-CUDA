@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_video_alignment.hpp"
-#include "luma_distribution.hpp"
+#include "cpu_field_samples.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,17 +27,12 @@ bool CameraTexture::supports_exposure_drop(const CpuCameraTextureOptions& option
 
 CameraTexture sample_camera_texture(const cv::Mat& image) {
     apriltag_small_cpu::detail::LumaDistribution::Bins histogram{};
-    int edges = 0, count = 0;
-    const int dx = std::max(13, image.cols / 32), dy = std::max(11, image.rows / 24);
-    for (int y = 5; y + 4 < image.rows; y += dy) {
-        const auto* a = image.ptr<std::uint8_t>(y);
-        const auto* b = image.ptr<std::uint8_t>(y + 3);
-        for (int x = 5; x + 4 < image.cols; x += dx) {
-            ++histogram[a[x]];
-            edges += std::max(std::abs(a[x + 3] - a[x]), std::abs(b[x] - a[x])) >= 16;
-            ++count;
-        }
-    }
+    int edges = 0;
+    const int count = visit_camera_samples(image, camera_sample_step(image.size()),
+                                           [&](int, int, int, int value, int contrast) {
+                                               ++histogram[value];
+                                               edges += contrast >= 16;
+                                           });
     if (count < 60)
         return {};
     const apriltag_small_cpu::detail::LumaDistribution luma(histogram);
