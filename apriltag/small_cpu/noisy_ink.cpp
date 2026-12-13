@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "noisy_ink.hpp"
-#include "noisy_seed_hull.hpp"
 
 #include "binary_median.hpp"
 #include "diffuse_crop_blur.hpp"
@@ -9,7 +8,7 @@
 #include "guide_contours.hpp"
 #include "isolated_ink.hpp"
 #include "luma_distribution.hpp"
-#include "packed_median_contours.hpp"
+#include "noisy_crop_filter.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -21,16 +20,27 @@ namespace {
 cv::Rect expand(cv::Rect box, int pad, cv::Size size) {
     return (box + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) & cv::Rect({}, size);
 }
-Point quad_center(const Quad& quad) {
-    return .25F * (quad[0] + quad[1] + quad[2] + quad[3]);
+std::size_t smallest_noisy_triangle(const std::vector<cv::Point>& polygon) {
+    std::size_t smallest = 0;
+    double minimum = std::numeric_limits<double>::max();
+    for (std::size_t j = 0; j < polygon.size(); ++j) {
+        const auto a = polygon[(j + polygon.size() - 1) % polygon.size()];
+        const auto b = polygon[j], c = polygon[(j + 1) % polygon.size()];
+        const double twice_area = std::abs((b - a).cross(c - a));
+        if (twice_area < minimum) {
+            smallest = j;
+            minimum = twice_area;
+        }
+    }
+    return smallest;
 }
-Decode noisy_seed(const cv::Mat& guide, const std::vector<cv::Point>& contour,
-                  const ReadNoiseConfig& noise, Quad& seed, cv::Rect bounds,
-                  std::vector<cv::Point>& hull, std::vector<cv::Point>& polygon) {
-    if (contour.size() < 4)
+
+Decode noisy_seed(const cv::Mat& guide, const std::vector<cv::Point>& contour, cv::Rect bounds,
+                  const ReadNoiseConfig& noise, Quad& seed, std::vector<cv::Point>& hull,
+                  std::vector<cv::Point>& polygon) {
+    if (contour.size() < 4 || std::min(bounds.width, bounds.height) < kMinimumGuideContourSide)
         return {};
-    if (!try_noisy_seed_hull(contour, bounds, hull))
-        cv::convexHull(contour, hull);
+    cv::convexHull(contour, hull);
     if (hull.size() < 4)
         return {};
     cv::approxPolyDP(hull, polygon, .025 * cv::arcLength(hull, true), true);
@@ -40,18 +50,7 @@ Decode noisy_seed(const cv::Mat& guide, const std::vector<cv::Point>& contour,
     // smallest convex triangles only when four vertices still explain the area.
     const double initial_area = cv::contourArea(polygon);
     while (polygon.size() > 4) {
-        std::size_t smallest = 0;
-        double minimum = std::numeric_limits<double>::max();
-        for (std::size_t j = 0; j < polygon.size(); ++j) {
-            const auto a = polygon[(j + polygon.size() - 1) % polygon.size()];
-            const auto b = polygon[j], c = polygon[(j + 1) % polygon.size()];
-            const double twice_area = std::abs((b - a).cross(c - a));
-            if (twice_area < minimum) {
-                smallest = j;
-                minimum = twice_area;
-            }
-        }
-        polygon.erase(polygon.begin() + smallest);
+        polygon.erase(polygon.begin() + smallest_noisy_triangle(polygon));
     }
     const double area = cv::contourArea(polygon, true);
     if (std::abs(area) < noise.minimum_hull_retention_ * initial_area)
@@ -60,6 +59,19 @@ Decode noisy_seed(const cv::Mat& guide, const std::vector<cv::Point>& contour,
         std::reverse(polygon.begin(), polygon.end());
     std::copy(polygon.begin(), polygon.end(), seed.begin());
     return decode(guide, seed, 16, noise.guide_difference_, 1);
+}
+
+bool focused_crossing(const cv::Mat& gray, Point point, Point near, Point far,
+                      const cpu::CpuCurrentGuideWordOptions& options) {
+    const float inside = bilinear(gray, point - near);
+    const float narrow = bilinear(gray, point + near) - inside;
+    if (inside < 0.F || narrow < options.minimum_edge_contrast_)
+        return false;
+    const float far_inside = bilinear(gray, point - far);
+    const float far_outside = bilinear(gray, point + far);
+    const float wide = far_outside - far_inside;
+    return far_inside >= 0.F && far_outside >= 0.F && wide > 0.F &&
+           narrow >= options.minimum_sharp_edge_fraction_ * wide;
 }
 
 bool focused_native_edges(const cv::Mat& gray, const Quad& corners,
@@ -76,15 +88,7 @@ bool focused_native_edges(const cv::Mat& gray, const Quad& corners,
         int votes = 0;
         for (float position : positions) {
             const auto point = start + position * tangent;
-            const float inside = bilinear(gray, point - near);
-            const float narrow = bilinear(gray, point + near) - inside;
-            if (inside < 0.F || narrow < options.minimum_edge_contrast_)
-                continue;
-            const float far_inside = bilinear(gray, point - far);
-            const float far_outside = bilinear(gray, point + far);
-            const float wide = far_outside - far_inside;
-            if (far_inside >= 0.F && far_outside >= 0.F && wide > 0.F &&
-                narrow >= options.minimum_sharp_edge_fraction_ * wide &&
+            if (focused_crossing(gray, point, near, far, options) &&
                 ++votes == options.required_samples_per_edge_)
                 break;
         }
@@ -94,16 +98,18 @@ bool focused_native_edges(const cv::Mat& gray, const Quad& corners,
     return true;
 }
 
+Quad lift_guide_quad(Quad corners, Point scale) {
+    for (auto& p : corners)
+        p = {(p.x + .5F) * scale.x - .5F, (p.y + .5F) * scale.y - .5F};
+    return corners;
+}
+
 bool read_current_guide_word(const cv::Mat& gray, const Quad& seed, Point scale,
                              const Decode& guide_code,
                              const cpu::CpuCurrentGuideWordOptions& options, Detection& tag) {
     if (guide_code.id < 0 || guide_code.distance != 0)
         return false;
-    Quad original;
-    for (int i = 0; i < 4; ++i) {
-        const auto& p = seed[(i + 4 - guide_code.rotation) % 4];
-        original[i] = {(p.x + .5F) * scale.x - .5F, (p.y + .5F) * scale.y - .5F};
-    }
+    const auto original = lift_guide_quad(ordered_detection(seed, guide_code).corners_px_, scale);
     auto corners = original;
     if (!refine_current_guide_quad(gray, corners, options.maximum_edge_radius_px_))
         return false;
@@ -120,48 +126,65 @@ bool read_current_guide_word(const cv::Mat& gray, const Quad& seed, Point scale,
     return true;
 }
 
-bool read_noisy_crop(const cv::Mat& gray, Quad seed, cv::Rect box, Point scale, int radius,
-                     const Decode& guide_code, float guide_step, const ReadNoiseConfig& noise,
-                     NoisyCropFilter& crop_filter, cv::Mat& filtered, Detection& tag,
-                     std::optional<Quad>& retry_guide, int preliminary_samples) {
+bool can_fit_noisy_crop(const Quad& corners, cv::Rect roi) {
+    for (int i = 0; i < 4; ++i) {
+        const Point a = corners[i], b = corners[(i + 1) % 4];
+        const bool horizontal = std::abs(b.x - a.x) >= std::abs(b.y - a.y);
+        if (!(horizontal ? faint_line_interval(a.x, b.x, roi.width / 2)
+                         : faint_line_interval(a.y, b.y, roi.height / 2)))
+            return false;
+    }
+    return true;
+}
+
+Quad expand_noisy_seed(Quad seed) {
+    // The reduced mask can place the outline inside the printed edge. Try
+    // moving the seed half a guide pixel outwards using the same source crop.
+    const auto centroid = center(seed);
+    const float radius_samples = std::max(1.F, .5F * length(seed[2] - seed[0]));
+    for (auto& corner : seed)
+        corner = centroid + (1.F + .5F / radius_samples) * (corner - centroid);
+    return seed;
+}
+
+// Each half-size sample covers two native pixels per axis. Transform both
+// directions at pixel centers, including when the crop touches a frame edge.
+Quad noisy_crop_coordinates(Quad corners, Point scale, cv::Rect roi) {
+    for (auto& p : corners) {
+        p.x = .5F * ((p.x + .5F) * scale.x - 1.F - roi.x);
+        p.y = .5F * ((p.y + .5F) * scale.y - 1.F - roi.y);
+    }
+    return corners;
+}
+
+cv::Rect noisy_crop_bounds(cv::Size size, cv::Rect box, Point scale, int radius) {
     const int pad =
             2 * radius + 4 + cvCeil(.1F * std::max(box.width * scale.x, box.height * scale.y));
     cv::Rect roi = expand({cvFloor(box.x * scale.x), cvFloor(box.y * scale.y),
                            cvCeil(box.width * scale.x), cvCeil(box.height * scale.y)},
-                          pad, gray.size());
+                          pad, size);
     roi.width -= roi.width % 2;
     roi.height -= roi.height % 2;
+    return roi;
+}
+
+bool read_noisy_crop(const cv::Mat& gray, Quad seed, cv::Rect box, Point scale, int radius,
+                     const Decode& guide_code, float guide_step, const ReadNoiseConfig& noise,
+                     cv::Mat& filtered, Detection& tag, std::optional<Quad>& retry_guide,
+                     int preliminary_samples) {
+    const cv::Rect roi = noisy_crop_bounds(gray.size(), box, scale, radius);
     if (roi.empty())
         return false;
-    // Each half-size sample covers two native pixels per axis. Transform both
-    // directions at pixel centers, including when the crop touches a frame edge.
-    const auto crop_coordinates = [&](Quad corners) {
-        for (auto& p : corners) {
-            p.x = .5F * ((p.x + .5F) * scale.x - 1.F - roi.x);
-            p.y = .5F * ((p.y + .5F) * scale.y - 1.F - roi.y);
-        }
-        return corners;
-    };
     // Every successful seed must subsequently fit four faint edges. A cyclic rotation
     // preserves their scan intervals. Check the expanded retry separately.
-    const auto can_fit = [&](const Quad& corners) {
-        for (int i = 0; i < 4; ++i) {
-            const Point a = corners[i], b = corners[(i + 1) % 4];
-            const bool horizontal = std::abs(b.x - a.x) >= std::abs(b.y - a.y);
-            if (!(horizontal ? faint_line_interval(a.x, b.x, roi.width / 2)
-                             : faint_line_interval(a.y, b.y, roi.height / 2)))
-                return false;
-        }
-        return true;
-    };
     const int half_radius = std::max(3, (radius + 1) / 2);
     bool prepared = false;
     const auto verify = [&](const Quad& guide_seed) {
-        const auto q = crop_coordinates(guide_seed);
-        if (!can_fit(q))
+        const auto q = noisy_crop_coordinates(guide_seed, scale, roi);
+        if (!can_fit_noisy_crop(q, roi))
             return false;
         if (!prepared) {
-            crop_filter.filter(gray(roi), noise.crop_blur_sigma_, filtered);
+            NoisyCropFilter::filter(gray(roi), noise.crop_blur_sigma_, filtered);
             prepared = true;
         }
         return verify_faint_source(filtered, q, tag, noise.minimum_contrast_, half_radius,
@@ -171,20 +194,11 @@ bool read_noisy_crop(const cv::Mat& gray, Quad seed, cv::Rect box, Point scale, 
     if (!verify(seed)) {
         if (guide_code.id < 0)
             return false;
-        // The reduced mask can place the outline inside the printed edge. Try
-        // moving the seed half a guide pixel outwards using the same source crop.
-        const auto center = quad_center(seed);
-        const float radius_samples = std::max(1.F, .5F * length(seed[2] - seed[0]));
-        for (auto& corner : seed)
-            corner = center + (1.F + .5F / radius_samples) * (corner - center);
+        seed = expand_noisy_seed(seed);
         if (!verify(seed) || tag.id_ != guide_code.id)
             return false;
-        for (auto& p : seed) {
-            p.x = (p.x + .5F) * guide_step - .5F;
-            p.y = (p.y + .5F) * guide_step - .5F;
-        }
-        std::rotate(seed.begin(), seed.begin() + (4 - guide_code.rotation) % 4, seed.end());
-        retry_guide = seed;
+        retry_guide = lift_guide_quad(ordered_detection(seed, guide_code).corners_px_,
+                                      {guide_step, guide_step});
     }
     for (auto& p : tag.corners_px_)
         p = 2.F * p + Point(.5F + roi.x, .5F + roi.y);
@@ -198,27 +212,36 @@ struct PrintedCrossing {
 
 constexpr int kMaximumCrossings = 2 * 8 * 9;
 
+bool is_white_printed_cell(MarkerCode word, int x, int y) {
+    if (x < 0 || y < 0 || x >= 8 || y >= 8)
+        return true;
+    if (x == 0 || y == 0 || x == 7 || y == 7)
+        return false;
+    return bool((word >> ((y - 1) * 6 + x - 1)) & 1);
+}
+
+std::optional<PrintedCrossing> printed_crossing(MarkerCode word, int axis, int cell, int border) {
+    const int sign = axis ? int(is_white_printed_cell(word, cell, border)) -
+                                     int(is_white_printed_cell(word, cell, border - 1))
+                          : int(is_white_printed_cell(word, border, cell)) -
+                                     int(is_white_printed_cell(word, border - 1, cell));
+    if (!sign)
+        return std::nullopt;
+    return PrintedCrossing{.125F * (axis ? cell + .5F : border),
+                           .125F * (axis ? border : cell + .5F), axis, sign};
+}
+
 int printed_crossings(int id, std::array<PrintedCrossing, kMaximumCrossings>& crossings) {
     const auto& dictionary = generated::kDictApriltag36h11Table;
     if (id < 0 || id >= dictionary.code_count_)
         return 0;
     const auto word = dictionary.codes_[id * 4];
-    const auto white = [&](int x, int y) {
-        if (x < 0 || y < 0 || x >= 8 || y >= 8)
-            return true;
-        if (x == 0 || y == 0 || x == 7 || y == 7)
-            return false;
-        return bool((word >> ((y - 1) * 6 + x - 1)) & 1);
-    };
     int count = 0;
     for (int axis = 0; axis < 2; ++axis)
         for (int cell = 0; cell < 8; ++cell)
             for (int border = 0; border <= 8; ++border) {
-                const int sign = axis ? int(white(cell, border)) - int(white(cell, border - 1))
-                                      : int(white(border, cell)) - int(white(border - 1, cell));
-                if (sign)
-                    crossings[count++] = {.125F * (axis ? cell + .5F : border),
-                                          .125F * (axis ? border : cell + .5F), axis, sign};
+                if (const auto crossing = printed_crossing(word, axis, cell, border))
+                    crossings[count++] = *crossing;
             }
     return count;
 }
@@ -228,69 +251,54 @@ struct MidpointSample {
     float residual, slope, contrast;
 };
 
-bool noisy_grid_step(const cv::Mat& image,
-                     const std::array<PrintedCrossing, kMaximumCrossings>& sites, int site_count,
-                     int minimum_contrast, Point center, float side, Quad& quad, float& max_step) {
-    Projection projection;
-    if (!project(quad, projection))
-        return false;
-    std::array<MidpointSample, kMaximumCrossings> samples;
-    std::array<float, kMaximumCrossings> contrasts, slopes;
-    int count = 0;
-    for (int i = 0; i < site_count; ++i) {
-        const auto site = sites[i];
-        const float z = 1 + projection.z_x * site.u + projection.z_y * site.v;
-        if (!(z > 0))
-            return false;
-        const Point p = (projection.initial + projection.x * site.u + projection.y * site.v) / z;
-        const Point dx = (projection.x - p * projection.z_x) / z,
-                    dy = (projection.y - p * projection.z_y) / z;
-        const Point tangent = site.axis ? dx : dy;
-        const float extent = length(tangent);
-        if (!(extent >= 1))
-            return false;
-        Point normal{tangent.y / extent, -tangent.x / extent};
-        const float pitch = .125F * normal.dot(site.axis ? dy : dx);
-        if (pitch < 0)
-            normal = -normal;
-        // Stay inside the adjacent cells, even on an oblique projection.
-        const float gap = std::min(3.F, .31F * std::abs(pitch));
-        if (!(gap >= 1))
-            return false;
-        const auto span = normal * gap;
-        const float low = bilinear(image, p - span), high = bilinear(image, p + span);
-        const float mid = bilinear(image, p), inner = bilinear(image, p - .4F * span),
-                    outer = bilinear(image, p + .4F * span);
-        if (std::min({low, high, mid, inner, outer}) < 0)
-            continue;
-        const auto local = (p - center) / side;
-        const float projective = -local.dot(normal);
-        auto& sample = samples[count];
-        // Project the eight homography derivatives onto the observed edge normal.
-        sample.jacobian = {local.x * normal.x,   local.y * normal.x,  normal.x,
-                           local.x * normal.y,   local.y * normal.y,  normal.y,
-                           projective * local.x, projective * local.y};
-        sample.residual = (.5F * (low + high) - mid) * site.polarity;
-        sample.slope = (outer - inner) * site.polarity / (.8F * gap);
-        sample.contrast = (high - low) * site.polarity;
-        contrasts[count] = sample.contrast;
-        slopes[count] = sample.slope;
-        ++count;
-    }
-    if (count * 5 < site_count * 4)
-        return false;
-    const auto median = [count](auto& values) {
-        const auto middle = values.begin() + count / 2;
-        std::nth_element(values.begin(), middle, values.begin() + count);
-        return *middle;
-    };
-    const float typical_contrast = median(contrasts), typical_slope = median(slopes);
-    if (typical_contrast < .45F * minimum_contrast || typical_slope <= .5F)
-        return false;
+enum class CrossingSample { valid, outside, invalid };
+
+CrossingSample sample_printed_crossing(const cv::Mat& image, const Projection& projection,
+                                       PrintedCrossing site, Point center, float side,
+                                       MidpointSample& sample) {
+    const float z = 1 + projection.z_x * site.u + projection.z_y * site.v;
+    if (!(z > 0))
+        return CrossingSample::invalid;
+    const Point p = (projection.initial + projection.x * site.u + projection.y * site.v) / z;
+    const Point dx = (projection.x - p * projection.z_x) / z,
+                dy = (projection.y - p * projection.z_y) / z;
+    const Point tangent = site.axis ? dx : dy;
+    const float extent = length(tangent);
+    if (!(extent >= 1))
+        return CrossingSample::invalid;
+    Point normal{tangent.y / extent, -tangent.x / extent};
+    const float pitch = .125F * normal.dot(site.axis ? dy : dx);
+    if (pitch < 0)
+        normal = -normal;
+    // Stay inside the adjacent cells, even on an oblique projection.
+    const float gap = std::min(3.F, .31F * std::abs(pitch));
+    if (!(gap >= 1))
+        return CrossingSample::invalid;
+    const auto span = normal * gap;
+    const float low = bilinear(image, p - span), high = bilinear(image, p + span);
+    const float mid = bilinear(image, p), inner = bilinear(image, p - .4F * span),
+                outer = bilinear(image, p + .4F * span);
+    if (std::min({low, high, mid, inner, outer}) < 0)
+        return CrossingSample::outside;
+    const auto local = (p - center) / side;
+    const float projective = -local.dot(normal);
+    // Project the eight homography derivatives onto the observed edge normal.
+    sample.jacobian = {local.x * normal.x,   local.y * normal.x,  normal.x,
+                       local.x * normal.y,   local.y * normal.y,  normal.y,
+                       projective * local.x, projective * local.y};
+    sample.residual = (.5F * (low + high) - mid) * site.polarity;
+    sample.slope = (outer - inner) * site.polarity / (.8F * gap);
+    sample.contrast = (high - low) * site.polarity;
+    return CrossingSample::valid;
+}
+
+bool solve_printed_midpoints(const std::array<MidpointSample, kMaximumCrossings>& samples,
+                             int count, float typical_contrast, float typical_slope,
+                             cv::Vec<float, 8>& update) {
     // Local reflectance and illumination cancel at a symmetric blurred print transition.
     // Limit individual slopes and offsets so a noisy cell cannot determine a corner.
     cv::Matx<float, 8, 8> system = cv::Matx<float, 8, 8>::zeros();
-    cv::Vec<float, 8> rhs = cv::Vec<float, 8>::all(0), update;
+    cv::Vec<float, 8> rhs = cv::Vec<float, 8>::all(0);
     for (int i = 0; i < count; ++i) {
         const auto& sample = samples[i];
         const float weight = std::clamp(sample.contrast, 0.F, 1.8F * typical_contrast);
@@ -308,8 +316,11 @@ bool noisy_grid_step(const cv::Mat& image,
     for (int v = 0; v < 8; ++v)
         for (int j = 0; j < v; ++j)
             system(j, v) = system(v, j);
-    if (!cv::solve(system, rhs, update, cv::DECOMP_CHOLESKY))
-        return false;
+    return cv::solve(system, rhs, update, cv::DECOMP_CHOLESKY);
+}
+
+bool apply_printed_update(Quad& quad, Point center, float side, const cv::Vec<float, 8>& update,
+                          float& max_step) {
     max_step = 0;
     for (auto& p : quad) {
         const auto t = (p - center) / side;
@@ -322,6 +333,44 @@ bool noisy_grid_step(const cv::Mat& image,
         max_step = std::max(max_step, length(step));
     }
     return true;
+}
+
+bool noisy_grid_step(const cv::Mat& image,
+                     const std::array<PrintedCrossing, kMaximumCrossings>& sites, int site_count,
+                     int minimum_contrast, Point center, float side, Quad& quad, float& max_step) {
+    Projection projection;
+    if (!project(quad, projection))
+        return false;
+    std::array<MidpointSample, kMaximumCrossings> samples;
+    std::array<float, kMaximumCrossings> contrasts, slopes;
+    int count = 0;
+    for (int i = 0; i < site_count; ++i) {
+        const auto site = sites[i];
+        const auto state =
+                sample_printed_crossing(image, projection, site, center, side, samples[count]);
+        if (state == CrossingSample::invalid)
+            return false;
+        if (state == CrossingSample::outside)
+            continue;
+        const auto& sample = samples[count];
+        contrasts[count] = sample.contrast;
+        slopes[count] = sample.slope;
+        ++count;
+    }
+    if (count * 5 < site_count * 4)
+        return false;
+    const auto median = [count](auto& values) {
+        const auto middle = values.begin() + count / 2;
+        std::nth_element(values.begin(), middle, values.begin() + count);
+        return *middle;
+    };
+    const float typical_contrast = median(contrasts), typical_slope = median(slopes);
+    if (typical_contrast < .45F * minimum_contrast || typical_slope <= .5F)
+        return false;
+    cv::Vec<float, 8> update;
+    if (!solve_printed_midpoints(samples, count, typical_contrast, typical_slope, update))
+        return false;
+    return apply_printed_update(quad, center, side, update, max_step);
 }
 
 void refine_noisy_geometry(const cv::Mat& gray, Detection& tag, const ReadNoiseConfig& noise,
@@ -355,63 +404,37 @@ void refine_noisy_geometry(const cv::Mat& gray, Detection& tag, const ReadNoiseC
         p += Point(roi.tl());
 }
 
-}  // namespace
+bool noisy_ink_enabled(const VideoConfig& settings, const ReadNoiseConfig& noise) {
+    return noise.enabled_ && settings.maximum_isolated_regions_ && settings.faint_guide_side_px_;
+}
 
-bool fit_noisy_grid(const cv::Mat& filtered, const ReadNoiseConfig& noise, Detection& tag) {
-    if (noise.maximum_grid_shift_cells_ <= 0)
-        return false;
-    std::array<PrintedCrossing, kMaximumCrossings> sites;
-    const int count = printed_crossings(tag.id_, sites);
-    if (!count)
-        return false;
-    auto quad = tag.corners_px_;
-    const auto center = quad_center(quad);
-    float side = 0;
+bool valid_noise_levels(const ReadNoiseConfig& noise) {
+    const auto valid_contrast = [](int value) { return value >= 1 && value <= 255; };
+    return noise.minimum_residual_per_mille_ >= 1 && noise.minimum_residual_per_mille_ <= 1000 &&
+           noise.extra_scene_span_ >= 0 && noise.extra_scene_span_ <= 255 &&
+           valid_contrast(noise.guide_difference_) && valid_contrast(noise.minimum_contrast_);
+}
+
+bool valid_noise_geometry(const ReadNoiseConfig& noise) {
+    return noise.minimum_hull_retention_ > 0 && noise.minimum_hull_retention_ <= 1 &&
+           noise.maximum_grid_shift_cells_ >= 0 && noise.maximum_grid_shift_cells_ <= 1 &&
+           noise.crop_blur_sigma_ > 0 && std::isfinite(noise.crop_blur_sigma_);
+}
+
+bool valid_noisy_side(float side) {
+    return side >= 24 && std::isfinite(side);
+}
+
+bool within_noisy_grid_shift(const Quad& quad, const Quad& original, float limit) {
     for (int j = 0; j < 4; ++j)
-        side += .25F * length(quad[j] - quad[(j + 1) % 4]);
-    if (!(side >= 24 && std::isfinite(side)))
-        return false;
-    for (int iteration = 0; iteration < 2; ++iteration) {
-        float step;
-        if (!noisy_grid_step(filtered, sites, count, noise.minimum_contrast_, center, side, quad,
-                             step))
+        if (length(quad[j] - original[j]) > limit)
             return false;
-        if (step < .08F)
-            break;
-    }
-    const float limit = noise.maximum_grid_shift_cells_ * .125F * side;
-    for (int j = 0; j < 4; ++j)
-        if (length(quad[j] - tag.corners_px_[j]) > limit)
-            return false;
-    const auto errors = verify_payload(filtered, quad, tag.id_, 26, noise.minimum_contrast_,
-                                       std::min(1, tag.corrected_bits_));
-    if (!errors)
-        return false;
-    tag.corners_px_ = quad;
-    tag.corrected_bits_ = *errors;
     return true;
 }
 
-void NoisyInk::validate(const ReadNoiseConfig& noise) {
-    if (noise.minimum_residual_per_mille_ < 1 || noise.minimum_residual_per_mille_ > 1000 ||
-        noise.extra_scene_span_ < 0 || noise.extra_scene_span_ > 255 ||
-        noise.guide_difference_ < 1 || noise.guide_difference_ > 255 ||
-        noise.minimum_contrast_ < 1 || noise.minimum_contrast_ > 255 ||
-        !(noise.minimum_hull_retention_ > 0 && noise.minimum_hull_retention_ <= 1) ||
-        !(noise.maximum_grid_shift_cells_ >= 0 && noise.maximum_grid_shift_cells_ <= 1) ||
-        !(noise.crop_blur_sigma_ > 0 && std::isfinite(noise.crop_blur_sigma_)))
-        throw std::invalid_argument("Invalid read-noise ink search settings");
-}
-
-bool NoisyInk::plausible(const cv::Mat& gray, const VideoConfig& settings,
-                         const ReadNoiseConfig& noise, int row_step, int column_step, int count,
-                         int rough, int raw_span) {
-    if (!noise.enabled_ || !settings.maximum_isolated_regions_ || !settings.faint_guide_side_px_ ||
-        !count ||
-        std::int64_t{rough} * 1000 <
-                std::int64_t{count} * 3 * settings.smooth_max_rough_per_mille_ ||
-        raw_span > settings.border_surround_maximum_span_ + noise.extra_scene_span_)
-        return false;
+bool has_noisy_ink_distribution(const cv::Mat& gray, const VideoConfig& settings,
+                                const ReadNoiseConfig& noise, int row_step, int column_step,
+                                int count) {
     LumaDistribution::Bins histogram{};
     std::array<int, 4> population{}, high_pass{};
     std::int64_t residual = 0;
@@ -444,6 +467,179 @@ bool NoisyInk::plausible(const cv::Mat& gray, const VideoConfig& settings,
            std::int64_t{span} * count > 2 * residual;
 }
 
+bool try_refine_native_noise(const cv::Mat& gray, Detection& tag, const ReadNoiseConfig& noise,
+                             float maximum_native_edge_shift_px) {
+    auto corners = tag.corners_px_;
+    const float limit = maximum_native_edge_shift_px * maximum_native_edge_shift_px;
+    if (refine_quad(gray, corners, false, 0) &&
+        std::equal(corners.begin(), corners.end(), tag.corners_px_.begin(),
+                   [limit](Point a, Point b) { return (a - b).dot(a - b) <= limit; }) &&
+        verify_payload(gray, corners, tag.id_, 26, noise.minimum_contrast_, 0)) {
+        tag.corners_px_ = corners;
+        tag.corrected_bits_ = 0;
+        return true;
+    }
+    return false;
+}
+
+void refine_noisy_detections(const cv::Mat& gray, std::vector<Detection>& tags,
+                             const std::vector<std::size_t>& verified, const ReadNoiseConfig& noise,
+                             float maximum_reseed, float maximum_native_edge_shift_px,
+                             cv::Mat& filtered) {
+    auto next = verified.begin();
+    for (std::size_t i = 0; i < tags.size(); ++i) {
+        if (next != verified.end() && *next == i) {
+            ++next;
+            continue;
+        }
+        auto& tag = tags[i];
+        if (maximum_native_edge_shift_px > 0.F &&
+            try_refine_native_noise(gray, tag, noise, maximum_native_edge_shift_px))
+            continue;
+        refine_noisy_geometry(gray, tag, noise, maximum_reseed, filtered, nullptr);
+    }
+}
+
+NoisyInk::UnreadRim unread_noisy_rim(cv::Rect box, const Quad& seed, Point scale) {
+    return {{cvFloor(box.x * scale.x), cvFloor(box.y * scale.y), cvCeil(box.width * scale.x),
+             cvCeil(box.height * scale.y)},
+            lift_guide_quad(seed, scale)};
+}
+
+void append_noisy_detection(std::vector<Detection>& tags, const Detection& tag, bool native,
+                            bool refine_diffuse, std::vector<std::size_t>& verified) {
+    const auto& quad = tag.corners_px_;
+    const auto centroid = center(quad);
+    const auto limit = .2F * length(quad[2] - quad[0]);
+    if (std::any_of(tags.begin(), tags.end(), [&](const Detection& other) {
+            return length(center(other.corners_px_) - centroid) < limit;
+        }))
+        return;
+    if (native && refine_diffuse)
+        verified.push_back(tags.size());
+    tags.push_back(tag);
+}
+
+}  // namespace
+
+bool fit_noisy_grid(const cv::Mat& filtered, const ReadNoiseConfig& noise, Detection& tag) {
+    if (noise.maximum_grid_shift_cells_ <= 0)
+        return false;
+    std::array<PrintedCrossing, kMaximumCrossings> sites;
+    const int count = printed_crossings(tag.id_, sites);
+    if (!count)
+        return false;
+    auto quad = tag.corners_px_;
+    const auto centroid = center(quad);
+    float side = 0;
+    for (int j = 0; j < 4; ++j)
+        side += .25F * length(quad[j] - quad[(j + 1) % 4]);
+    if (!valid_noisy_side(side))
+        return false;
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        float step;
+        if (!noisy_grid_step(filtered, sites, count, noise.minimum_contrast_, centroid, side, quad,
+                             step))
+            return false;
+        if (step < .08F)
+            break;
+    }
+    const float limit = noise.maximum_grid_shift_cells_ * .125F * side;
+    if (!within_noisy_grid_shift(quad, tag.corners_px_, limit))
+        return false;
+    const auto errors = verify_payload(filtered, quad, tag.id_, 26, noise.minimum_contrast_,
+                                       std::min(1, tag.corrected_bits_));
+    if (!errors)
+        return false;
+    tag.corners_px_ = quad;
+    tag.corrected_bits_ = *errors;
+    return true;
+}
+
+void NoisyInk::validate(const ReadNoiseConfig& noise) {
+    if (!valid_noise_levels(noise) || !valid_noise_geometry(noise))
+        throw std::invalid_argument("Invalid read-noise ink search settings");
+}
+
+bool NoisyInk::plausible(const cv::Mat& gray, const VideoConfig& settings,
+                         const ReadNoiseConfig& noise, int row_step, int column_step, int count,
+                         int rough, int raw_span) {
+    if (!noisy_ink_enabled(settings, noise) || !count ||
+        std::int64_t{rough} * 1000 <
+                std::int64_t{count} * 3 * settings.smooth_max_rough_per_mille_ ||
+        raw_span > settings.border_surround_maximum_span_ + noise.extra_scene_span_)
+        return false;
+    return has_noisy_ink_distribution(gray, settings, noise, row_step, column_step, count);
+}
+
+const cv::Mat& NoisyInk::prepare_guide(const cv::Mat& gray, double reduction, cv::Mat* area4) {
+    if (reduction == .25 && gray.rows % 4 == 0 && gray.cols % 4 == 0) {
+        if (area4 && !area4->empty())
+            return *area4;
+        average_gray4x4(gray, guide_);
+        if (area4)
+            *area4 = guide_;
+    } else {
+        cv::resize(gray, guide_, {}, reduction, reduction, cv::INTER_AREA);
+    }
+    return this->guide_;
+}
+
+void NoisyInk::trace_guide(const cv::Mat& current, const VideoConfig& settings,
+                           const ReadNoiseConfig& noise,
+                           std::vector<std::vector<cv::Point>>& contours) {
+    local_ink_mask(current, settings.faint_background_window_, noise.guide_difference_,
+                   this->local_mean_, this->mask_);
+    median_binary3(this->mask_, this->median_);
+    find_guide_contours(this->median_, this->guide_contours_, contours);
+}
+
+NoisyInk::Proposals NoisyInk::read_guide_contours(
+        const cv::Mat& gray, const cv::Mat& current,
+        const std::vector<std::vector<cv::Point>>& contours, const VideoConfig& settings,
+        const ReadNoiseConfig& noise, float guide_step, int source_samples,
+        const cpu::CpuCurrentGuideWordOptions* current_word, std::vector<UnreadRim>* unread,
+        float maximum_native_edge_shift_px) {
+    Proposals result;
+    std::vector<std::size_t> verified;
+    const Point scale{float(gray.cols) / current.cols, float(gray.rows) / current.rows};
+    const int radius = std::max(3, cvCeil(1.5F * std::max(scale.x, scale.y)));
+    std::vector<cv::Point> seed_hull, seed_polygon;
+    for (const auto& contour : contours) {
+        const auto box = cv::boundingRect(contour);
+        Quad seed;
+        Detection tag;
+        std::optional<Quad> retry;
+        const auto guide_code =
+                noisy_seed(current, contour, box, noise, seed, seed_hull, seed_polygon);
+        if (!guide_code.supported)
+            continue;
+        const bool native = current_word && read_current_guide_word(gray, seed, scale, guide_code,
+                                                                    *current_word, tag);
+        if (!native && !read_noisy_crop(gray, seed, box, scale, radius, guide_code, guide_step,
+                                        noise, this->filtered_, tag, retry, source_samples)) {
+            if (unread)
+                unread->push_back(unread_noisy_rim(box, seed, scale));
+            continue;
+        }
+        if (retry) {
+            // A retry remains additive and retains the expanded guide for its native fit.
+            if (settings.refine_diffuse_edges_)
+                refine_noisy_geometry(gray, tag, noise, settings.maximum_diffuse_reseed_cells_,
+                                      this->filtered_, &*retry);
+            result.outline_retries_.push_back(tag);
+        } else {
+            append_noisy_detection(result.ordinary_, tag, native, settings.refine_diffuse_edges_,
+                                   verified);
+        }
+    }
+    if (settings.refine_diffuse_edges_)
+        refine_noisy_detections(gray, result.ordinary_, verified, noise,
+                                settings.maximum_diffuse_reseed_cells_,
+                                maximum_native_edge_shift_px, this->filtered_);
+    return result;
+}
+
 NoisyInk::Proposals NoisyInk::find(const cv::Mat& gray, const VideoConfig& settings,
                                    const ReadNoiseConfig& noise, cv::Mat* area4,
                                    bool supplied_current) {
@@ -460,143 +656,20 @@ NoisyInk::Proposals NoisyInk::find_with_rims(const cv::Mat& gray, const VideoCon
         unread->clear();
     if (area4 && !supplied_current)
         area4->release();
-    Proposals result;
-    auto& tags = result.ordinary_;
-    if (!noise.enabled_ || !settings.maximum_isolated_regions_ || !settings.faint_guide_side_px_ ||
-        std::min(gray.cols, gray.rows) < 16)
-        return result;
+    if (!noisy_ink_enabled(settings, noise) || std::min(gray.cols, gray.rows) < 16)
+        return {};
     const double reduction =
             std::min(1., double(settings.faint_guide_side_px_) / std::min(gray.cols, gray.rows));
-    const cv::Mat* current = &guide_;
-    if (reduction == .25 && gray.rows % 4 == 0 && gray.cols % 4 == 0) {
-        if (area4 && !area4->empty())
-            current = area4;
-        else {
-            average_gray4x4(gray, guide_);
-            if (area4)
-                *area4 = guide_;
-        }
-    } else {
-        cv::resize(gray, guide_, {}, reduction, reduction, cv::INTER_AREA);
-    }
-    if (std::min(current->cols, current->rows) < 7)
-        return result;
+    const auto& current = prepare_guide(gray, reduction, area4);
+    if (std::min(current.cols, current.rows) < kMinimumGuideContourSide)
+        return {};
     std::vector<std::vector<cv::Point>> contours;
-#if defined(__AVX2__)
-    if (unread && cv::useOptimized() && cv::getNumThreads() == 1 &&
-        uses_local_ink_15(*current, settings.faint_background_window_, noise.guide_difference_)) {
-        // Only the packed median needs these threshold pixels. Pack each row
-        // before reusing its byte buffer for the next one.
-        const int words = current->cols / 64 + (current->cols % 64 != 0);
-        packed_ink_.resize(std::size_t(current->rows) * words);
-        packed_median_.resize(packed_ink_.size());
-        local_ink_rows_15<true>(*current, noise.guide_difference_, local_mean_, mask_,
-                                [&](int row, const std::uint8_t* pixels) {
-                                    pack_guide_row(pixels, current->cols,
-                                                   packed_ink_.data() + std::size_t(row) * words);
-                                });
-        trace_packed_median(current->size(), packed_ink_, packed_median_, guide_contours_,
-                            contours);
-    } else
-#endif
-    {
-        local_ink_mask(*current, settings.faint_background_window_, noise.guide_difference_,
-                       local_mean_, mask_);
-#if defined(__AVX2__)
-        if (!unread || !try_packed_median_contours(mask_, guide_contours_, contours))
-#endif
-        {
-            median_binary3(this->mask_, this->median_);
-            find_guide_contours(this->median_, this->guide_contours_, contours);
-        }
-    }
-    const Point scale{float(gray.cols) / current->cols, float(gray.rows) / current->rows};
-    const int radius = std::max(3, cvCeil(1.5F * std::max(scale.x, scale.y)));
-    struct OutlineRetry {
-        Detection tag;
-        Quad seed;
-    };
-    std::vector<OutlineRetry> retries;
-    std::vector<std::size_t> verified;
-    std::vector<cv::Point> seed_hull, seed_polygon;
-    for (const auto& contour : contours) {
-        const auto box = cv::boundingRect(contour);
-        if (std::min(box.width, box.height) < kMinimumGuideContourSide)
-            continue;
-        Quad seed;
-        Detection tag;
-        std::optional<Quad> retry;
-        const auto guide_code =
-                noisy_seed(*current, contour, noise, seed, box, seed_hull, seed_polygon);
-        if (!guide_code.supported)
-            continue;
-        const bool native = current_word && read_current_guide_word(gray, seed, scale, guide_code,
-                                                                    *current_word, tag);
-        if (!native &&
-            !read_noisy_crop(gray, seed, box, scale, radius, guide_code, float(1. / reduction),
-                             noise, this->crop_filter_, filtered_, tag, retry,
-                             settings.refine_diffuse_edges_ && maximum_native_edge_shift_px > 0.F
-                                     ? preliminary_samples
-                                     : 0)) {
-            if (unread) {
-                UnreadRim rim{{cvFloor(box.x * scale.x), cvFloor(box.y * scale.y),
-                               cvCeil(box.width * scale.x), cvCeil(box.height * scale.y)},
-                              {}};
-                for (std::size_t i = 0; i < seed.size(); ++i)
-                    rim.corners[i] = {(seed[i].x + .5F) * scale.x - .5F,
-                                      (seed[i].y + .5F) * scale.y - .5F};
-                unread->push_back(rim);
-            }
-            continue;
-        }
-        if (retry) {
-            retries.push_back({tag, *retry});
-            continue;
-        }
-        const auto& quad = tag.corners_px_;
-        if (std::none_of(tags.begin(), tags.end(), [&](const Detection& other) {
-                return length(quad_center(other.corners_px_) - quad_center(quad)) <
-                       .2F * length(quad[2] - quad[0]);
-            })) {
-            if (native && settings.refine_diffuse_edges_)
-                verified.push_back(tags.size());
-            tags.push_back(tag);
-        }
-    }
-    if (settings.refine_diffuse_edges_) {
-        auto next = verified.begin();
-        for (std::size_t i = 0; i < tags.size(); ++i) {
-            if (next != verified.end() && *next == i) {
-                ++next;
-                continue;
-            }
-            auto& tag = tags[i];
-            if (maximum_native_edge_shift_px > 0.F) {
-                auto corners = tag.corners_px_;
-                const float limit = maximum_native_edge_shift_px * maximum_native_edge_shift_px;
-                if (refine_quad(gray, corners, false, 0) &&
-                    std::equal(corners.begin(), corners.end(), tag.corners_px_.begin(),
-                               [limit](Point a, Point b) { return (a - b).dot(a - b) <= limit; }) &&
-                    verify_payload(gray, corners, tag.id_, 26, noise.minimum_contrast_, 0)) {
-                    tag.corners_px_ = corners;
-                    tag.corrected_bits_ = 0;
-                    continue;
-                }
-            }
-            refine_noisy_geometry(gray, tag, noise, settings.maximum_diffuse_reseed_cells_,
-                                  filtered_, nullptr);
-        }
-    }
-
-    // Retry proposals are additive. A noisy outline must not displace a source
-    // observation that survived the original search.
-    for (auto& entry : retries) {
-        if (settings.refine_diffuse_edges_)
-            refine_noisy_geometry(gray, entry.tag, noise, settings.maximum_diffuse_reseed_cells_,
-                                  filtered_, &entry.seed);
-        result.outline_retries_.push_back(entry.tag);
-    }
-    return result;
+    trace_guide(current, settings, noise, contours);
+    const int source_samples = settings.refine_diffuse_edges_ && maximum_native_edge_shift_px > 0.F
+                                       ? preliminary_samples
+                                       : 0;
+    return read_guide_contours(gray, current, contours, settings, noise, float(1. / reduction),
+                               source_samples, current_word, unread, maximum_native_edge_shift_px);
 }
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

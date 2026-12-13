@@ -2,8 +2,8 @@
 
 ## Conditions
 
-The December 13 checkpoint measures the experimental `tag36h11` working
-tree based on `055c4e3`. The same predecoded 720p camera-cut and locked 4K
+The December 13 checkpoint measures experimental `tag36h11` source
+`9b0e4dc` against control `055c4e3`. The same predecoded 720p camera-cut and locked 4K
 frames run on one pinned core per host. No-history mode resets the video
 detector before each frame. Ordered mode resets it before each traversal.
 

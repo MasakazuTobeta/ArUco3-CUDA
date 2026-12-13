@@ -47,6 +47,7 @@ add_library(aruco3cuda_cpu STATIC
   cpu_contours.cpp
   cpu_sparse_pyramid.cpp
   cpu_threshold.cpp
+  cpu_prepared_threshold.cpp
   ../hybrid/cpu_candidates.cpp
   ../src/core/config.cpp
   ../src/core/status.cpp)

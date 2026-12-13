@@ -22,6 +22,30 @@ Consumers can use `add_subdirectory` and link
 [Detector API](include/aruco3cuda/apriltag/small_cpu/detector.hpp) ·
 [Video API](include/aruco3cuda/apriltag/small_cpu/video_detector.hpp)
 
+The single-image detector samples brightness before searching. When dark pixels
+and midtones each exceed 10% of the samples, it goes directly to local contours.
+Dark pixels are at or below `dark_threshold_`. Midtones lie between that
+threshold and `bright_sample_floor_`. In other scenes the detector tries native
+thresholding first and retries locally on an empty result. Set `native_maximum_mixed_percent_` to 100 to keep native
+search first, or `native_local_window_samples_` to zero to disable local search.
+With `trim_uniform_surround_` enabled, a proved uniform image skips the local
+retry because its midpoint mask contains no foreground.
+
+Local contours use a 3 × 3 midpoint threshold on a stride-2 grid with a five-level
+offset. Failed proposals with at most two samples per cell can retry a
+source-resolution edge fit from three nearby scales. Configure
+`native_edge_retry_radius_samples_` and
+`native_edge_retry_maximum_cell_samples_`, or set either to zero to disable
+this retry. Source pixels determine the final edges and payload. Set
+`refine_native_grid_` to false to skip the final verified grid fit. Explicit
+search, border and recovery modes retain their own policies.
+
+If ordinary grid fitting fails on a corrected word, the detector can try
+eight nearby corner seeds and retain a fit with stronger source transition
+support. The fitted word must still satisfy the configured correction limit.
+`native_grid_retry_radius_cells_` sets the one-cell seed displacement.
+Set it to zero to disable this recovery.
+
 ### Single-image exposure bracket
 
 `ExposureBracketDetector` searches independent Gray8 images at three thresholds.
@@ -34,24 +58,31 @@ in the NAPA comparison. [API](include/aruco3cuda/apriltag/small_cpu/exposure_bra
 
 ### Ordered video search
 
+Small detections use the shared native edge fit within the configured image
+and tag size limits. The fit must pass the border residual and oriented
+payload checks before the detector publishes the new corners.
+
+Near the image boundary, small prints can use visible payload transitions to
+recover clipped corners. The output fit must pass current-frame verification
+without increasing the corrected bit count. The tracker retains its original
+geometry. Set `clipped_grid_maximum_side_px_` to adjust the 128-pixel side limit
+or to zero to keep only the sharp fit.
+
 Recurring camera views can use a shared guide and native payload decoder. [Returning camera views](returning_views.md)
 
-For changing camera views, the ordered detector can acquire distant and
-shadowed prints with native thresholds and narrow row bands. Clear
-`VideoConfig::camera_prints_` to use ordinary discovery on those frames.
-[Camera print acquisition](camera_print_search.md)
-
-Small repeated fields can search native crops beyond their dominant band and
-inside registered change regions. Clear `VideoConfig::repeated_field_->native_crops_`
-to disable only those crops. [Repeated print detection](repeated_field_search.md)
+Search selection uses current image measurements such as contrast, candidate
+size and frame-to-frame change. The shared decoder verifies each candidate
+from native pixels, including copies of the same ID at different locations.
+The legacy `camera_prints_` and `repeated_field_` settings still accept and
+validate existing configurations.
 
 On a wide fixed-camera view, a fully searched empty frame can bound later
 discovery to exact changed regions. Clear `VideoConfig::locked_wide_` to
 disable it. [Locked wide-frame search](locked_wide_search.md)
 
-For clipped prints, the bright and midtone boundary searches trace packed
-contours by default. They still decode the observed payload and refine the
-visible edges. The rest of the frame remains eligible for ordinary discovery.
+For clipped prints, boundary searches propose contours from current pixels
+and verify the visible payload. The rest of the frame remains eligible for
+ordinary discovery.
 
 By default, the detector can acquire a background reference for noisy stationary
 views when both dimensions are divisible by eight and the configured frame-area
@@ -64,14 +95,13 @@ certify an empty smooth view. Ordinary empty-frame acquisition can also seed
 a textured view. Both routes decode changes in the current image. Reset
 `VideoConfig::gradient_reference_` to disable them.
 
-Motion-aligned searches can retry a compact, otherwise empty region using
-the visible paper outline as a seed for a native payload read. The same
-search can refit a distinct, already decoded print from its current edges.
-Reset `VideoConfig::compact_prints_` to retain ordinary regional alignment.
-
-On textured frames, the video detector can search a row or column of repeated
-tag36h11 words. It decodes each copy from current pixels and fits its corners at
-source resolution. Clear `VideoConfig::repeated_field_` to disable this search.
+Motion-aligned searches use the same regional decoder for changed areas,
+tracked tags and interior searches after a boundary candidate is found.
+Sparse dark areas use a shared proposal route. If an isolated contour cannot
+be verified on the current image, ordinary discovery searches the frame.
+Returning views and locked frames map verified crop detections back to the
+current image. The legacy `compact_prints_` setting still accepts and validates
+existing configurations.
 
 For a fixed camera over a textured background, enable
 `VideoConfig::stationary_print_` with `emplace()`. A searched empty frame

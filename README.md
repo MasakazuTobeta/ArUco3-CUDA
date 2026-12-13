@@ -115,8 +115,7 @@ On camera cuts the project was faster in 217/217 pairs and recovered 286/292 lab
 
 The December 13 experimental `tag36h11` checkpoint used one pinned core on
 seven hosts. NAPA 0.6.1 had higher ordered-video throughput on both inputs
-on every host. The tested source was a local working tree based on
-`055c4e3`.
+on every host. The benchmarked source is `9b0e4dc`.
 
 | DGX Spark input | OpenCV FPS | Single-image FPS | Video without history FPS | Ordered-video FPS | NAPA FPS |
 | --- | ---: | ---: | ---: | ---: | ---: |

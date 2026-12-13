@@ -7,12 +7,10 @@ experimental CPU refactoring.
 
 ## Scope
 
-The candidate was a frozen, unpublished experimental working tree based on
-`055c4e3`. Its source-manifest SHA-256 is
+The experimental candidate is commit `9b0e4dcfaba893032bfafedda599a7758309e9d0`.
+Its frozen source-manifest SHA-256 is
 `e75de777597957292193c8fa7ccd7201161f6fa9063864f0d164a395b982c5a1`.
-A clean checkout of `055c4e3` supplied the live control. The results describe
-the experimental candidate and its same-run control. The measured source
-snapshot is retained with the local benchmark evidence.
+A clean checkout of its parent `055c4e3` supplied the live control.
 
 ## Current state
 
@@ -128,7 +126,7 @@ Clang 18.1.3. Hosts used their existing clock and power settings.
 | Core i9-12900KS | 12, powersave | `-march=x86-64-v3` |
 | Core Ultra 7 265 | 2, powersave | `-march=x86-64-v3` |
 
-With the measured source snapshot available, build with
+Build the candidate commit with
 `ARUCO3_APRILTAG_SMALL_BENCHMARK=ON` and `CMAKE_BUILD_TYPE=Release`. Set
 `core` and `capacity` for the host and workload and supply the same frame
 paths in manifest order as the positional arguments.
@@ -143,8 +141,7 @@ taskset -c "$core" aruco3cuda_apriltag_opencv_sequence 1 1 2 "$@"
 
 The source snapshot, input manifests, raw timings, score details and
 environment logs are retained locally under
-`build/2026-12-13-apriltag-checkpoint/`. Repeating this checkpoint requires
-that snapshot and those data files. [Sequence runner](../../../apriltag/benchmark/small_sequence.cpp) · [Scoring](../../../apriltag/benchmark/compare_video_quality.py) · [Storage policy](../README.md)
+`build/2026-12-13-apriltag-checkpoint/`. Repeating this checkpoint requires the recorded input files. [Sequence runner](../../../apriltag/benchmark/small_sequence.cpp) · [Scoring](../../../apriltag/benchmark/compare_video_quality.py) · [Storage policy](../README.md)
 
 ## Goals
 

@@ -6,7 +6,7 @@ Fit four edge lines to current Gray8 pixels and return their intersections in so
 
 ## Scope
 
-The CPU ArUco library enables SIMD sampling with `ARUCO3CPU_NEON_EDGE_SAMPLES` on little-endian AArch64 and `ARUCO3CPU_X86_EDGE_SAMPLES` on x86. Disable the option for the target architecture to select the scalar sampler. On x86, the compiler target determines whether the binary uses SSE2 or AVX2. The standalone AprilTag library uses `ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES` to control its narrow AArch64 sampler.
+The CPU ArUco library enables SIMD sampling with `ARUCO3CPU_NEON_EDGE_SAMPLES` on little-endian AArch64 and `ARUCO3CPU_X86_EDGE_SAMPLES` on x86. Disable the option for the target architecture to select the scalar sampler. On x86, the compiler target determines whether the binary uses SSE2 or AVX2. The standalone AprilTag library enables the same robust sampler with `ARUCO3APRILTAG_PACKED_EDGE_SAMPLES` and uses `ARUCO3APRILTAG_NEON_NARROW_EDGE_SAMPLES` to control its narrow AArch64 sampler.
 
 ## Current state
 

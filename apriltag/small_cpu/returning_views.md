@@ -12,7 +12,10 @@ The shared [view guard](../../cpu/cpu_returning_view_guard.md) uses 720-pixel-sh
 
 The [shared guide](../../cpu/cpu_returning_view_search.md) proposes windows. AprilTag reads the windows with its native component detector. Each current-frame decode supplies an ID, canonical corners and the number of corrected bits. The guide can verify a word in a filtered crop from the same frame when the raw image is noisy.
 
-A recurring view may also supply change regions against its first ordinary reference. The detector first bounds changes at quarter resolution, then extracts native outlines from the changed areas. The paper margin can extend past the print. A bounded inward fit samples the complete current rim and payload and requires an exact dictionary match. The sharp grid fit refines the corners and is accepted only after the current payload and rotation verify again.
+A recurring view may also supply change regions against its first ordinary reference.
+The detector bounds the differences at quarter resolution and checks that each
+candidate crop contains a native luminance change. The ordinary native detector
+then reads the crop from current pixels and requires an exact dictionary match.
 
 The detector can finish this search from an empty reference if current decoded tags explain all significant change regions. A nonempty reference, dispersed change or unresolved region leaves ordinary search in charge. Repeated guide declines pause guide acquisition on that view for a configurable number of visits.
 

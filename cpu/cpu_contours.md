@@ -59,6 +59,14 @@ read before it is overwritten. Constructor assignment creates and clears the
 replacement before changing the owner, so an allocation failure cannot leave a
 new shape with an uninitialized border.
 
+With `CpuOptions::prepared_threshold_masks_`, an eligible detector threshold producer
+can write directly into each scanner's owned center and publish a one-shot capability.
+The generic `ContourWorkspace::append` contract still normalizes arbitrary nonzero
+borrowed masks. Prepared entry validates owner, generation and header metadata before
+any pixel sampling; frame/configuration boundaries revoke readiness and detach aliases.
+The option defaults to false. See [prepared threshold masks](cpu_prepared_threshold.md)
+for eligibility, publication and failure handling.
+
 Padding is explicitly isolated from any parent ROI. The pinned OpenCV fast
 finder uses `copyMakeBorder(..., BORDER_CONSTANT)` without `BORDER_ISOLATED`;
 therefore a direct ROI can expose its parent's pixels instead of the required

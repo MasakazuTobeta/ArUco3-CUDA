@@ -10,14 +10,40 @@ struct Line {
     cv::Point2d direction;
 };
 
+inline bool measure_crossing(const cv::Mat& gray, bool vertical, int x, float predicted,
+                             double& crossing) {
+    const int y = cvRound(predicted);
+    if (y < 5 || y + 5 >= (vertical ? gray.cols : gray.rows))
+        return false;
+    const auto pixel = [&](int offset) {
+        return vertical ? gray.ptr<uchar>(x)[y + offset] : gray.ptr<uchar>(y + offset)[x];
+    };
+    const double left = .5 * (pixel(-5) + pixel(-4));
+    const double right = .5 * (pixel(4) + pixel(5));
+    if (std::abs(right - left) < 28)
+        return false;
+    int integral = 0;
+    for (int offset = -3; offset <= 3; ++offset)
+        integral += pixel(offset);
+    // The seven central pixels integrate the signed step between its two plateaus.
+    crossing = y + (3.5 * (right + left) - integral) / (right - left);
+    if (std::abs(crossing - static_cast<double>(predicted)) > 2.5)
+        return false;
+    return true;
+}
+
 inline bool measure_edge(const cv::Mat& gray, cv::Point2f a, cv::Point2f b, Line& edge) {
     const bool vertical = std::abs(b.y - a.y) > std::abs(b.x - a.x);
-    const float start = vertical ? a.y : a.x, end = vertical ? b.y : b.x;
+    if (vertical) {
+        std::swap(a.x, a.y);
+        std::swap(b.x, b.y);
+    }
+    const float start = a.x, end = b.x;
     const float span = std::abs(end - start);
     if (span < 50)
         return false;
-    const float first_ordinate = vertical ? a.x : a.y;
-    const float slope = ((vertical ? b.x : b.y) - first_ordinate) / (end - start);
+    const float first_ordinate = a.y;
+    const float slope = (b.y - first_ordinate) / (end - start);
     const int first = cvCeil(std::min(start, end) + .08F * span);
     const int last = cvFloor(std::max(start, end) - .08F * span);
     if (first < 0 || last >= (vertical ? gray.rows : gray.cols))
@@ -28,22 +54,8 @@ inline bool measure_edge(const cv::Mat& gray, cv::Point2f a, cv::Point2f b, Line
     int count = 0;
     for (int x = first; x <= last; ++x) {
         const float predicted = first_ordinate + (x - start) * slope;
-        const int y = cvRound(predicted);
-        if (y < 5 || y + 5 >= (vertical ? gray.cols : gray.rows))
-            continue;
-        const auto pixel = [&](int offset) {
-            return vertical ? gray.ptr<uchar>(x)[y + offset] : gray.ptr<uchar>(y + offset)[x];
-        };
-        const double left = .5 * (pixel(-5) + pixel(-4));
-        const double right = .5 * (pixel(4) + pixel(5));
-        if (std::abs(right - left) < 28)
-            continue;
-        int integral = 0;
-        for (int offset = -3; offset <= 3; ++offset)
-            integral += pixel(offset);
-        // The seven central pixels integrate the signed step between its two plateaus.
-        const double crossing = y + (3.5 * (right + left) - integral) / (right - left);
-        if (std::abs(crossing - static_cast<double>(predicted)) > 2.5)
+        double crossing;
+        if (!measure_crossing(gray, vertical, x, predicted, crossing))
             continue;
         const double dx = x - center;
         sum_x += dx;
@@ -52,12 +64,15 @@ inline bool measure_edge(const cv::Mat& gray, cv::Point2f a, cv::Point2f b, Line
         sum_xy += dx * crossing;
         ++count;
     }
-    if (count < (last - first) / 2 || count < 8)
+    if (count < std::max((last - first) / 2, 8))
         return false;
     const double fitted_slope = (sum_xy - sum_x * sum_y / count) / (sum_xx - sum_x * sum_x / count);
     const double level = (sum_y - fitted_slope * sum_x) / count;
-    edge.point = vertical ? cv::Point2d(level, center) : cv::Point2d(center, level);
-    edge.direction = vertical ? cv::Point2d(fitted_slope, 1) : cv::Point2d(1, fitted_slope);
+    edge = {{center, level}, {1, fitted_slope}};
+    if (vertical) {
+        std::swap(edge.point.x, edge.point.y);
+        std::swap(edge.direction.x, edge.direction.y);
+    }
     return true;
 }
 

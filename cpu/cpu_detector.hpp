@@ -41,6 +41,8 @@ struct CpuOptions {
     bool multiwindow_threshold_ = true;
     bool spatial_grouping_ = false;
     bool filtered_contours_ = true;
+    /// Opt in to complete producer-owned padded threshold masks on the ordinary filtered route.
+    bool prepared_threshold_masks_ = false;
     bool sparse_pyramid_ = true;
     bool cached_refinement_ = true;
     int sparse_tile_side_px_ = 8;

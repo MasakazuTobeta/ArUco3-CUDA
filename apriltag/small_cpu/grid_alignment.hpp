@@ -21,9 +21,6 @@ struct GridBorderConfig {
 bool align_decoded_grid(const cv::Mat& gray, Detection& detection,
                         const GridBorderConfig& border = {});
 
-// A verified rectangular initialization can recover a poorly localized isolated candidate.
-bool align_isolated_grid(const cv::Mat& gray, Detection& detection);
-
 // Uses straight or curved native edge crossings and verifies the oriented payload at the
 // fitted intersections. The input corners are preserved if the measurements fail.
 bool try_align_curved_grid(const cv::Mat& gray, Detection& detection);
@@ -52,6 +49,10 @@ bool propose_affine_clipped_grid(const cv::Mat& gray, const Detection& tag,
 // the returned hypothesis using an erasure-aware decoder before accepting it.
 bool propose_visible_grid(const cv::Mat& gray, const Detection& tag,
                           std::array<cv::Point2f, 4>& hypothesis);
+
+// Check the normalized intensity residual at native quiet-zone transitions.
+bool accepts_grid_border_residual(const cv::Mat& gray, const std::array<cv::Point2f, 4>& quad,
+                                  float minimum_contrast, float maximum_residual);
 
 // Compare two same-ID fits using signed native contrast across the canonical internal edges.
 bool prefers_grid_transition_fit(const cv::Mat& gray, const Detection& candidate,

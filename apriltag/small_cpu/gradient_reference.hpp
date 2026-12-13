@@ -24,10 +24,7 @@ public:
     }
 
     bool eligible(const cv::Mat& gray, const VideoConfig& config) {
-        if (!config.maximum_isolated_regions_ || gray.cols % 4 || gray.rows % 4 ||
-            gray.total() < this->limits_.minimum_frame_pixels_ ||
-            gray.total() > this->limits_.maximum_frame_pixels_ ||
-            std::min(gray.rows, gray.cols) / 4 < config.faint_guide_side_px_)
+        if (!frame_eligible(gray, config))
             return false;
         this->samples_.collect(gray, kField.strong_edge_difference_);
         const int count = this->samples_.size();
@@ -65,6 +62,13 @@ public:
     }
 
 private:
+    bool frame_eligible(const cv::Mat& gray, const VideoConfig& config) const {
+        return !(!config.maximum_isolated_regions_ || gray.cols % 4 || gray.rows % 4 ||
+                 gray.total() < this->limits_.minimum_frame_pixels_ ||
+                 gray.total() > this->limits_.maximum_frame_pixels_ ||
+                 std::min(gray.rows, gray.cols) / 4 < config.faint_guide_side_px_);
+    }
+
     static StationaryPrintConfig stationary_config() {
         StationaryPrintConfig settings;
         settings.regional_texture_search_ = true;

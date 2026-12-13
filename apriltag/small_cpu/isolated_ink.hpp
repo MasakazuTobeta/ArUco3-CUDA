@@ -51,10 +51,12 @@ public:
                                       bool* used_local_mean = nullptr,
                                       cv::Mat* shared_area = nullptr);
     bool quiet_outside(const cv::Mat& gray, const std::vector<Detection>& tags, int maximum_step);
-    bool find(const cv::Mat& gray, int low, const VideoConfig& settings, Detector& native,
-              Detector& patch, std::vector<Detection>& tags);
+    bool find(const cv::Mat& gray, int low, const VideoConfig& settings,
+              std::vector<Detection>& tags);
 
 private:
+    bool read_isolated(const cv::Mat& gray, const std::vector<std::vector<cv::Point>>& contours,
+                       std::vector<Detection>& confirmed);
     aruco3cuda::cpu::detail::ContourScanner guide_contours_;
     OutlineHull outline_hull_;
     cv::Mat guide_, mask_, variation_;

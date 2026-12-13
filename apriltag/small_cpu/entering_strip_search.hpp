@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "aruco3cuda/apriltag/small_cpu/detector.hpp"
-
-#include <array>
-#include <cstdint>
+#include "coarse_mask.hpp"
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 
@@ -16,10 +13,7 @@ public:
                                                     cv::Rect seed);
 
 private:
-    struct Grid;
-    void trace(const Grid& grid, cv::Point start, int background);
-    std::vector<std::uint8_t> visited_;
-    std::vector<cv::Point> chain_;
+    CoarseMask mask_;
     std::vector<std::vector<cv::Point>> contours_;
 };
 
@@ -39,12 +33,11 @@ private:
         int threshold;
     };
     void exposure_ranges(const cv::Mat& gray, int shift, bool vertical);
-    void append(const cv::Mat& gray, int shift, bool vertical, int threshold, cv::Point offset,
-                std::vector<Detection>& result);
+    void search_edge(const cv::Mat& gray, int shift, bool vertical, std::vector<Detection>& result);
     int width_px_;
     int minimum_contrast_;
     std::vector<ExposureRange> ranges_;
-    Config config_;
+    int threshold_;
     Detector decoder_;
     EnteringContours contours_;
 };

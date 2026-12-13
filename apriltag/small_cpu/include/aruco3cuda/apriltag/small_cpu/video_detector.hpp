@@ -64,12 +64,13 @@ struct LargeTagRefinementConfig {
     int board_scanline_spacing_px_ = 6;
 };
 
-/// Native corner refinement of detected small prints on wide-angle footage.
+/// Native corner refinement of detections within configured image and tag sizes.
 struct SmallTagRefinementConfig {
     bool enabled_ = true;
     std::size_t minimum_frame_pixels_ = 6000000;
     float minimum_side_px_ = 10.5F;
     float maximum_side_px_ = 92.F;
+    /// Maximum border midpoint error relative to the measured ink-to-paper contrast.
     float maximum_relative_residual_ = .075F;
 };
 
@@ -114,9 +115,12 @@ struct LockedWideConfig {
     unsigned maximum_reference_age_ = 32;
     int residual_luma_delta_ = 9;
     int maximum_unexplained_px_ = 24;
+    /// Legacy outline-search limit, retained for configuration compatibility.
     float minimum_outline_area_px2_ = 110.F;
+    /// Retained for configuration compatibility with the former optical fit.
     float optical_short_side_px_ = 19.F;
     float maximum_opposite_side_ratio_ = 1.18F;
+    /// Retained for configuration compatibility with the former optical fit.
     int maximum_optical_hypotheses_ = 2;
 };
 
@@ -241,6 +245,7 @@ struct VideoConfig {
     int smooth_hysteresis_levels_ = 8;
     int bright_field_minimum_ = 190;
     int border_pyramid_reference_side_ = 480;
+    /// Former boundary tile filter. The detector validates it for compatibility.
     int border_tile_contrast_ = 24;
     int isolated_luma_margin_ = 32;
     int isolated_dark_per_mille_ = 4;
@@ -287,6 +292,7 @@ struct VideoConfig {
     /// Minimum edge contrast for supplemental local thresholds. Zero disables this pass.
     int pan_photometric_minimum_contrast_ = 28;
     int gradient_max_rough_per_mille_ = 24;
+    /// Former uniform-raster search limit, retained for configuration compatibility.
     int uniform_field_maximum_span_ = 3;
     std::size_t dense_count_ = 6;
     int large_board_dark_limit_ = 24;
@@ -334,20 +340,20 @@ struct VideoConfig {
     /// Use a validated smooth or textured gradient background to guide current-frame searches.
     /// Reset this setting to disable it. Explicit stationary_print_ takes precedence.
     std::optional<GradientReferenceConfig> gradient_reference_{GradientReferenceConfig{}};
-    /// Retry compact changed regions and refine distinct prints after motion alignment.
-    /// Reset this setting to retain ordinary regional decoding and alignment.
+    /// Legacy compact-print limits. The detector validates them for compatibility.
     std::optional<CompactPrintConfig> compact_prints_{CompactPrintConfig{}};
-    /// Search textured camera frames for current, independently decoded prints.
-    /// Clear to use the ordinary video search for every frame.
+    /// Legacy camera-specific limits. The detector validates them for compatibility.
     std::optional<CameraPrintConfig> camera_prints_ = CameraPrintConfig{};
     /// A disengaged option uses ordinary acquisition on every view.
     std::optional<ReturningViewConfig> returning_views_ = ReturningViewConfig{};
     /// Clear to disable locked wide-scene reference discovery.
     std::optional<LockedWideConfig> locked_wide_ = LockedWideConfig{};
-    /// Recover aligned, independently decoded copies of a word on textured surfaces.
+    /// Legacy repeated-field limits. The detector validates them for compatibility.
     std::optional<RepeatedFieldConfig> repeated_field_ = RepeatedFieldConfig{};
-    /// Fit and verify the visible grid on repeated words and prints near the image boundary.
+    /// Refine detections near image boundaries. The field retains its original name.
     bool refine_repeated_or_boundary_ = true;
+    /// Longest side eligible for clipped-grid recovery. Zero keeps only the sharp fit.
+    unsigned int clipped_grid_maximum_side_px_ = 128;
 };
 
 /// Detects tags in a Gray8 video on one calling thread. Each result is decoded

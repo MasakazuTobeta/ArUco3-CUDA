@@ -5,12 +5,9 @@
 #include "diffuse_crop_blur.hpp"
 #include "diffuse_edge_profile.hpp"
 #include "faint_guide.hpp"
-#include "faint_line_scan_avx2.hpp"
 #include "guide_contours.hpp"
-#include "local_contour_proof.hpp"
 #include "noisy_crop_filter.hpp"
 #include "noisy_ink.hpp"
-#include "packed_median_contours.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -50,10 +47,8 @@ void test_binary_guide_median() {
     cv::Mat expected, result;
     const int old_threads = cv::getNumThreads();
     cv::setNumThreads(1);
-#if defined(__AVX2__)
     aruco3cuda::cpu::detail::ContourScanner scanner;
     std::vector<std::vector<cv::Point>> paths, reference;
-#endif
     for (int width : {1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 249, 320}) {
         for (int height : {1, 2, 3, 17, 180}) {
             cv::Mat parent(height + 4, width + 14, CV_8UC1, cv::Scalar(255));
@@ -65,16 +60,10 @@ void test_binary_guide_median() {
                 detail::median_binary3(mask, result);
                 if (cv::norm(expected, result, cv::NORM_INF) != 0)
                     throw std::runtime_error("Binary guide median differs from pinned OpenCV");
-#if defined(__AVX2__)
-                const bool packed = detail::try_packed_median_contours(mask, scanner, paths);
-                if (packed != (cv::getNumThreads() == 1 && cv::useOptimized()))
-                    throw std::runtime_error("Unexpected packed median shape admission");
-                if (packed) {
-                    detail::find_guide_contours(expected, scanner, reference);
-                    if (paths != reference)
-                        throw std::runtime_error("Packed guide median changed ordered contours");
-                }
-#endif
+                detail::find_guide_contours(expected, scanner, reference);
+                detail::find_guide_contours(result, scanner, paths);
+                if (paths != reference)
+                    throw std::runtime_error("Binary guide median changed ordered contours");
             }
         }
     }
@@ -91,56 +80,6 @@ void test_faint_line_interval() {
         detail::faint_line_interval(0, 19, 14) || detail::faint_line_interval(-19, -2, 32))
         throw std::runtime_error("Faint edge scan interval differs at its clipping boundary");
 }
-
-#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
-void test_faint_line_batch() {
-    cv::Mat storage(129, 149, CV_8U);
-    const cv::Mat image = storage(cv::Rect(3, 2, 139, 121));
-    cv::RNG random(43963);
-    for (int trial = 0; trial < 320; ++trial) {
-        if (trial % 5)
-            random.fill(storage, cv::RNG::UNIFORM, 0, 256);
-        else
-            storage.setTo(100);
-        const bool horizontal = trial % 2 == 0;
-        const int stride = 1 + (trial / 2) % 5;
-        const int sign = (trial / 5) % 2 ? -1 : 1;
-        const int spread = 1 + (trial / 3) % 2;
-        const int radius = 1 + trial % 32;
-        const cv::Point2f start(1.25F, 58.5F), delta(77.F, static_cast<float>(trial % 19) - 9.F);
-        detail::FaintLineBatch batch;
-        if (!detail::score_faint_lines(image, start, delta, horizontal, 15, stride, radius, spread,
-                                       sign, batch))
-            throw std::runtime_error("interior faint scanlines declined");
-        for (int lane = 0; lane < detail::FaintLineBatch::kLanes; ++lane) {
-            const int x = 15 + lane * stride;
-            const float fraction = (x - start.x) / delta.x;
-            const float expected = std::fma(fraction, delta.y, start.y);
-            const int center = cvFloor(expected);
-            int chosen = center;
-            float best = 0;
-            const auto pixel = [&](int y) {
-                return horizontal ? image.at<uchar>(y, x) : image.at<uchar>(x, y);
-            };
-            for (int y = center - radius; y <= center + radius; ++y) {
-                const int diff = sign * (pixel(y - spread) - pixel(y + spread));
-                const float weight = diff * (1.F - .20F * std::abs(y - expected) / (radius + 1));
-                if (weight > best) {
-                    best = weight;
-                    chosen = y;
-                }
-            }
-            if (chosen != batch.selected[lane] || best != batch.strength[lane] ||
-                expected != batch.expected[lane] || fraction != batch.fraction[lane])
-                throw std::runtime_error("batched faint gradient differs from ordered scalar scan");
-        }
-    }
-    detail::FaintLineBatch batch;
-    if (detail::score_faint_lines(image, {0, 1}, {32, 0}, true, 0, 1, 4, 1, 1, batch) ||
-        detail::score_faint_lines(image, {0, 50}, {32, 0}, true, image.cols - 8, 1, 4, 1, 1, batch))
-        throw std::runtime_error("faint scanline gather crossed the view boundary");
-}
-#endif
 
 void test_noisy_crop_filter() {
     detail::NoisyCropFilter filter;
@@ -160,65 +99,6 @@ void test_noisy_crop_filter() {
             }
         }
     }
-}
-
-void test_local_contour_proof() {
-#if CV_SIMD128
-    cv::RNG rng(0x26b84c37);
-    std::size_t accepted = 0, rejected = 0;
-    for (int trial = 0; trial < 720; ++trial) {
-        const int width = 16 * (1 + trial % 6), height = 15 + trial % 53;
-        cv::Mat parent(height + 8, width + 13, CV_8U, cv::Scalar(trial % 2 ? 0 : 255));
-        cv::Mat source = parent(cv::Rect(5, 3, width, height));
-        const int reference = rng.uniform(0, 256);
-        const int spread = 1 + trial % 52;
-        const int difference = 1 + trial % 36;
-        rng.fill(source, cv::RNG::UNIFORM, std::max(0, reference - spread),
-                 std::min(256, reference + spread + 1));
-        if (trial % 3 == 0) {
-            source.setTo(255);
-            // Test thin diagonals, edge contacts, long horizontal runs and halos.
-            const int x = trial % width, y = trial % (height - 7);
-            cv::line(source, {x, y}, {std::min(x + 6, width - 1), y + 6}, cv::Scalar(0));
-            if (trial % 2)
-                cv::line(source, {0, y + 3}, {width - 1, y + 3}, cv::Scalar(0));
-        }
-        cv::Mat mean, residual, mask;
-        cv::boxFilter(source.clone(), mean, CV_8U, {15, 15}, {-1, -1}, true, cv::BORDER_REPLICATE);
-        cv::subtract(mean, source, residual);
-        cv::compare(residual, difference, mask, cv::CMP_GE);
-        bool expected = false;
-        // Independent scalar scan of every selected middle-row run, using
-        // the complete native OpenCV classifier as the reference.
-        for (int y = detail::kMinimumGuideContourSide - 3; y + 1 < height && !expected;
-             y += detail::kMinimumGuideContourSide - 2) {
-            for (int x = 0; x < width && !expected; ++x) {
-                if (!mask.at<std::uint8_t>(y, x))
-                    continue;
-                int end = x;
-                while (end + 1 < width && mask.at<std::uint8_t>(y, end + 1))
-                    ++end;
-                bool above = false, below = false;
-                for (int col = std::max(0, x - 1); col <= std::min(width - 1, end + 1); ++col) {
-                    above |= mask.at<std::uint8_t>(y - 1, col) != 0;
-                    below |= mask.at<std::uint8_t>(y + 1, col) != 0;
-                }
-                expected = above && below;
-                x = end;
-            }
-        }
-        const bool possible = detail::may_have_local_contour15(source, difference);
-        if (!possible && expected)
-            throw std::runtime_error("Sparse local contour proof differs from full OpenCV mask");
-        possible ? ++accepted : ++rejected;
-    }
-    if (!accepted || !rejected)
-        throw std::runtime_error("Both local contour proof branches must execute");
-    for (int width : {1, 15, 17, 31, 33}) {
-        if (!detail::may_have_local_contour15(cv::Mat::zeros(32, width, CV_8U), 4))
-            throw std::runtime_error("Unsupported guide width must request the full mask");
-    }
-#endif
 }
 
 void test_guide_contours() {
@@ -368,29 +248,6 @@ void test_nearest_guide() {
     cv::setNumThreads(previous);
 }
 
-#if defined(__AVX2__)
-void check_streamed_ink(const cv::Mat& input, int difference, const cv::Mat& expected) {
-    cv::Mat columns, row;
-    const int words = (input.cols + 63) / 64;
-    std::vector<std::uint64_t> bits(words);
-    int rows_seen = 0;
-    detail::local_ink_rows_15<true>(
-            input, difference, columns, row, [&](int y, const std::uint8_t* pixels) {
-                if (y != rows_seen++)
-                    throw std::runtime_error("Threshold row order changed");
-                detail::pack_guide_row(pixels, input.cols, bits.data());
-                for (int x = 0; x < 64 * words; ++x) {
-                    const bool wanted =
-                            expected.at<std::uint8_t>(y, std::min(x, input.cols - 1)) != 0;
-                    if (bool((bits[x / 64] >> (x % 64)) & 1) != wanted)
-                        throw std::runtime_error("Streamed guide bit differs from the OpenCV mask");
-                }
-            });
-    if (rows_seen != input.rows || row.rows != 1)
-        throw std::runtime_error("Streamed mask did not reuse one row");
-}
-#endif
-
 void test_guide_mask() {
     cv::RNG rng(83191);
     cv::Mat mask, mean, expected;
@@ -404,10 +261,6 @@ void test_guide_mask() {
                 for (int difference : {1, 4, 36, 37, 255, 256}) {
                     cv::adaptiveThreshold(input, expected, 255, cv::ADAPTIVE_THRESH_MEAN_C,
                                           cv::THRESH_BINARY_INV, window, difference);
-#if defined(__AVX2__)
-                    if (detail::uses_local_ink_15(input, window, difference))
-                        check_streamed_ink(input, difference, expected);
-#endif
                     detail::local_ink_mask(input, window, difference, mean, mask);
                     if (cv::norm(mask, expected, cv::NORM_INF) != 0)
                         throw std::runtime_error("local proposal mask differs from adaptive mean");
@@ -1173,16 +1026,12 @@ int main() {
     test_noisy_ink();
     test_current_guide_word();
     test_faint_line_interval();
-#if defined(__AVX2__) && defined(__FMA__) && !defined(__FAST_MATH__)
-    test_faint_line_batch();
-#endif
     test_noisy_crop_filter();
     test_ordered_guide_hull();
     test_nearest_guide();
     test_guide_mask();
     test_guide_contours();
     test_fixed_sampled_contours();
-    test_local_contour_proof();
     shifted_diffuse_corners();
     sheared_diffuse_corners();
     sparse_native_rectangles();
@@ -1199,17 +1048,15 @@ int main() {
         image.col(x).setTo(120 + 40 * x / image.cols);
     print_tag(image, {200, 200}, 24, 230);
     VideoConfig settings;
-    Detector native, patch;
     detail::IsolatedInk search;
     std::vector<Detection> tags;
-    if (!search.find(image, 125, settings, native, patch, tags) || tags.size() != 1 ||
-        tags[0].id_ != 0)
+    if (!search.find(image, 125, settings, tags) || tags.size() != 1 || tags[0].id_ != 0)
         throw std::runtime_error("isolated source tag not confirmed");
     // Both levels of the second tag are above the guide's dark cutoff. The residual
     // variation must request ordinary discovery, even though the first tag decoded.
     print_tag(image, {800, 440}, 123, 164);
     tags.clear();
-    if (search.find(image, 125, settings, native, patch, tags) || !tags.empty())
+    if (search.find(image, 125, settings, tags) || !tags.empty())
         throw std::runtime_error("weak second target was silently skipped");
     image.setTo(130);
     if (!search.quiet_outside(image, {}, settings.faint_background_difference_))
@@ -1247,6 +1094,6 @@ int main() {
         cv::norm(tags.front().corners_px_[0] - cv::Point2f(539.5F, 299.5F)) > .25)
         throw std::runtime_error("faint native tag lost in sensor noise");
     settings.maximum_isolated_regions_ = 0;
-    if (search.find(image, 125, settings, native, patch, tags))
+    if (search.find(image, 125, settings, tags))
         throw std::runtime_error("disabled guide accepted a frame");
 }

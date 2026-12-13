@@ -31,6 +31,7 @@ public:
                                   const BoardSeedPolicy* board_owner = nullptr);
 
 private:
+    float prepare_region(cv::Mat& region, int short_runs, int transitions);
     friend class aruco3cuda::apriltag_small_cpu::Detector;
     std::vector<Detection> detect_route(const cv::Mat& gray, AutomaticRoute route,
                                         const BoardSeedPolicy* board_owner);

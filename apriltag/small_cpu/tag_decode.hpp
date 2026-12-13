@@ -104,6 +104,30 @@ inline bool fit_plane(const std::array<LumaSample, kSourceRingSamples>& points, 
 }
 
 // Eight samples along each edge measure the signed transition across the printed border.
+inline LumaSample ring_sample(const cv::Mat& gray, const Projection& projection, int side,
+                              float position, float offset) {
+    const float x = side == 0 ? offset : side == 2 ? 1 - offset : position;
+    const float y = side == 1 ? offset : side == 3 ? 1 - offset : position;
+    return {x - .5F, y - .5F, projection.sample(gray, x, y)};
+}
+
+template <bool kVisibleExterior>
+LumaSample sample_ring(const cv::Mat& gray, const Projection& projection, int color, int side,
+                       float position, float inset) {
+    auto sample = ring_sample(gray, projection, side, position, color ? -inset : inset);
+    if constexpr (kVisibleExterior) {
+        if (color == 1 && sample.intensity < 0) {
+            // Try the same exterior ray closer to the visible edge.
+            for (float offset : {-.5F * inset, -.25F * inset}) {
+                sample = ring_sample(gray, projection, side, position, offset);
+                if (sample.intensity >= 0)
+                    break;
+            }
+        }
+    }
+    return sample;
+}
+
 template <bool kVisibleExterior = false>
 inline bool sample_border_planes(const cv::Mat& gray, const Quad& corners, float inset,
                                  int minimum_ring_matches, float minimum_contrast,
@@ -119,23 +143,8 @@ inline bool sample_border_planes(const cv::Mat& gray, const Quad& corners, float
         for (int side = 0; side < 4; ++side) {
             const int sample = 4 * j + side;
             for (int color = 0; color < 2; ++color) {
-                const float offset = color != 0 ? -inset : inset;
-                const float x = side == 0 ? offset : side == 2 ? 1 - offset : position;
-                const float y = side == 1 ? offset : side == 3 ? 1 - offset : position;
-                ring[color][sample] = {x - 0.5F, y - 0.5F, projection.sample(gray, x, y)};
-                if constexpr (kVisibleExterior) {
-                    if (color == 1 && ring[color][sample].intensity < 0) {
-                        // A complete print can have less than half a cell of visible white
-                        // surround. Measure the same exterior ray inside the exposed image.
-                        for (const float near : {.5F * inset, .25F * inset}) {
-                            const float u = side == 0 ? -near : side == 2 ? 1 + near : position;
-                            const float v = side == 1 ? -near : side == 3 ? 1 + near : position;
-                            ring[color][sample] = {u - .5F, v - .5F, projection.sample(gray, u, v)};
-                            if (ring[color][sample].intensity >= 0)
-                                break;
-                        }
-                    }
-                }
+                ring[color][sample] = sample_ring<kVisibleExterior>(gray, projection, color, side,
+                                                                    position, inset);
             }
             const float black = ring[0][sample].intensity;
             const float white = ring[1][sample].intensity;

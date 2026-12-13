@@ -44,12 +44,10 @@ public:
                         SupplementalComponents* supplemental);
 
 private:
-    enum class Input { binary, stride_two, dark_cross, packed };
-    template <Input kInput>
-    void extract_impl(const cv::Mat& input, const ComponentConfig& config,
+    void extract_impl(cv::Size size, const cv::Mat& mask, const std::uint64_t* bits,
+                      const ComponentConfig& config,
                       std::vector<std::vector<cv::Point>>& candidates,
-                      SupplementalComponents* supplemental, int threshold,
-                      const std::uint64_t* bits = nullptr, cv::Size packed_size = {});
+                      SupplementalComponents* supplemental);
 
     struct Run {
         int left_;
@@ -80,7 +78,21 @@ private:
         void flush();
     };
 
+    int connect_run(int x, int end, int& previous, int previous_end);
+    void submit_run(int x, int end, int y, int& previous, int previous_end);
+    static bool accept_stats(const Stats& stats, const ComponentConfig& config,
+                             int minimum_box_area, double minimum_fill);
+    int select_envelopes(const ComponentConfig& config, SupplementalComponents* supplemental);
+    void build_envelopes(int count);
+    bool approximate_hull(double epsilon, int maximum_side, bool supplemental);
+    void emit_candidates(int count, const ComponentConfig& config,
+                         std::vector<std::vector<cv::Point>>& candidates,
+                         SupplementalComponents* supplemental);
+    void scan_runs(cv::Size size, const cv::Mat& mask, const std::uint64_t* bits);
+    static void validate_input(cv::Size size, const ComponentConfig& config);
+
     int root(int label);
+    cv::Mat cross_mask_;
     std::vector<std::uint64_t> packed_rows_;
     std::vector<Run> runs_;
     std::vector<int> parents_;
