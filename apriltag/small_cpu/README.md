@@ -98,4 +98,4 @@ The benchmark also requires OpenCV imgcodecs and objdetect.
 aruco3cuda_apriltag_small_sequence --search video 2 2 5 frame-001.pgm frame-002.pgm
 ```
 
-[Current benchmark conditions and scores](../../Benchmark.md)
+[Experimental checkpoint results and conditions](../../Benchmark.md)
