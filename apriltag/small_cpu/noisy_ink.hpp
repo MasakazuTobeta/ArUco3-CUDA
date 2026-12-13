@@ -3,6 +3,7 @@
 
 #include "cpu_contour_scan.hpp"
 #include "cpu_current_guide_word_options.hpp"
+#include "noisy_crop_filter.hpp"
 
 #include "aruco3cuda/apriltag/small_cpu/read_noise_config.hpp"
 #include "aruco3cuda/apriltag/small_cpu/video_detector.hpp"
@@ -14,7 +15,8 @@ bool verify_faint_source(const cv::Mat& gray, const std::array<cv::Point2f, 4>& 
                          Detection& tag, int contrast, int radius, int expected_id = -1,
                          int preliminary_samples = 0);
 
-// Refine a decoded tag from printed transitions in its current, locally averaged source crop.
+// Refine the current filtered crop and commit only a verified word (26 ring matches,
+// at most one corrected bit and no more corrections than the input detection).
 bool fit_noisy_grid(const cv::Mat& filtered, const ReadNoiseConfig& noise, Detection& tag);
 
 class NoisyInk {
@@ -64,6 +66,8 @@ private:
 
     aruco3cuda::cpu::detail::ContourScanner guide_contours_;
     cv::Mat guide_, mask_, median_, local_mean_, filtered_;
+    NoisyCropFilter crop_filter_;
+    std::vector<std::uint64_t> mask_words_, median_words_;
 };
 
 }  // namespace aruco3cuda::apriltag_small_cpu::detail

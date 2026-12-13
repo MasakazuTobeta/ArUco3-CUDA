@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../apriltag/small_cpu/geometry.hpp"
+#include "square_tag_contour.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -77,13 +78,8 @@ public:
             if (std::abs(bounds.x + bounds.width / 2 - window.width / 2) > 3 + bounds.width / 3 ||
                 std::abs(bounds.y + bounds.height / 2 - mid) > 3 + bounds.height / 3)
                 continue;
-            cv::convexHull(this->path_, this->hull_);
-            cv::approxPolyDP(this->hull_, this->polygon_, .035 * cv::arcLength(this->hull_, true),
-                             true);
-            if (this->polygon_.size() != 4)
+            if (!square_tag::fit_hull_quad(this->path_, .035, 0, this->hull_, this->polygon_))
                 continue;
-            if (cv::contourArea(this->polygon_, true) < 0)
-                std::reverse(this->polygon_.begin(), this->polygon_.end());
             apriltag_small_cpu::detail::Quad quad;
             for (int k = 0; k < 4; ++k)
                 quad[k] = cv::Point2f(this->polygon_[k] + window.tl());

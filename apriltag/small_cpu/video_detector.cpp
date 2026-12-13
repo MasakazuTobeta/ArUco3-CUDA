@@ -8,6 +8,7 @@
 #include "curved_edges.hpp"
 #include "dense_board_search.hpp"
 #include "entering_strip_search.hpp"
+#include "exposure_rediscovery.hpp"
 #include "faint_guide.hpp"
 #include "geometry.hpp"
 #include "gradient_reference.hpp"
@@ -310,7 +311,7 @@ void rescale_detections(std::vector<Detection>& detections, cv::Point2f scale,
                         cv::Point origin = {}) {
     for (auto& tag : detections)
         for (auto& p : tag.corners_px_)
-            p = {(p.x + .5F) * scale.x - .5F + origin.x, (p.y + .5F) * scale.y - .5F + origin.y};
+            p = square_tag::source_pixel(p, scale) + cv::Point2f(origin);
 }
 
 void merge(std::vector<Detection>& results, std::vector<Detection> proposals, cv::Point origin = {},
@@ -377,7 +378,7 @@ cv::Rect track_region(const Detection& tag, cv::Point translation, const cv::Rec
     const auto& q = tag.corners_px_;
     const cv::Rect box = cv::boundingRect(cv::Mat(q, false));
     const int pad = std::clamp(std::max(box.width, box.height) / 3, 12, 48);
-    return (box + translation - cv::Point(pad, pad) + cv::Size(2 * pad, 2 * pad)) & bounds;
+    return square_tag::padded_region(box + translation, pad, bounds);
 }
 
 bool small_print(const detail::Quad& corners, float limit_px) {
@@ -448,11 +449,16 @@ public:
 
     void refine_published_corners(const cv::Mat& gray, std::vector<Detection>& tags) const {
         detail::refine_small_tag_corners(gray, tags, this->settings_.small_tag_refinement_);
-        if (!this->settings_.refine_repeated_or_boundary_ || tags.empty())
-            return;
-        const bool ordinary = !this->ordinary_history_skipped_;
-        for (auto& tag : tags)
-            refine_output_grid(gray, tag, ordinary, this->settings_.clipped_grid_maximum_side_px_);
+        if (this->settings_.refine_repeated_or_boundary_) {
+            const bool ordinary = !this->ordinary_history_skipped_;
+            for (auto& tag : tags)
+                refine_output_grid(gray, tag, ordinary,
+                                   this->settings_.clipped_grid_maximum_side_px_);
+        }
+        if (!this->locked_size_.empty()) {
+            for (auto& tag : tags)
+                detail::try_align_optical_grid(gray, tag);
+        }
     }
 
     void reset() noexcept {
@@ -467,6 +473,7 @@ public:
     }
 
     void reset_acquisition() noexcept {
+        this->exposure_rediscovery_.reset();
         if (stationary_)
             stationary_->reset();
         this->reset_noise_reference();
@@ -522,6 +529,7 @@ public:
     }
 
     std::vector<Detection> detect(const cv::Mat& gray) {
+        this->exposure_rediscovery_.advance();
         if (auto tags = this->acquire_locked_view(gray))
             return std::move(*tags);
         auto tags = this->detect_acquisition(gray);
@@ -673,6 +681,8 @@ public:
                                                may_capture_noise_reference, refresh_noise);
         this->noisy_print_.append(gray, this->settings_, tags, area4, {});
         merge(tags, std::move(outline_retries));
+        if (this->settings_.camera_prints_ && !this->stationary_)
+            this->exposure_rediscovery_.append(gray, *this->settings_.camera_prints_, tags);
         this->update_references(gray, tags.empty(), may_capture_noise_reference, gradient_eligible);
         if (stationary_)
             stationary_->update(gray, textured_background_, tags.empty(), settings_);
@@ -1538,6 +1548,7 @@ private:
         config.components_->threshold_ = settings_.midtone_boundary_.luma_threshold_;
         return config;
     }()};
+    detail::ExposureRediscovery exposure_rediscovery_;
     detail::NoisyPrintSearch noisy_print_{this->settings_.noisy_print_};
     detail::MotionRegions motion_;
     Detector full_, patch_, local_, wide_, native_;

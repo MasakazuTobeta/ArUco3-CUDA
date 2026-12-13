@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "../cpu/square_tag_contour.hpp"
 #include "aruco3cuda/config.hpp"
 
 namespace aruco3cuda::hybrid {
-
 
 float quad_perimeter(const std::vector<cv::Point2f>& corners) {
     float perimeter = 0.0F;
@@ -32,8 +32,8 @@ float average_quad_distance(const std::vector<cv::Point2f>& first,
         float distance_squared = 0.0F;
         for (int c = 0; c < 4; ++c) {
             const int mod_c = (c + fc) % 4;
-            const cv::Point2f delta = first[static_cast<std::size_t>(mod_c)] -
-                                      second[static_cast<std::size_t>(c)];
+            const cv::Point2f delta =
+                    first[static_cast<std::size_t>(mod_c)] - second[static_cast<std::size_t>(c)];
             distance_squared += (delta.x * delta.x) + (delta.y * delta.y);
         }
         distance_squared /= 4.0F;
@@ -80,8 +80,8 @@ std::vector<CandidateNode> filter_too_close_candidates(
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         for (std::size_t j = i + 1U; j < nodes.size(); ++j) {
             const float distance = average_quad_distance(nodes[i].corners_, nodes[j].corners_);
-            if (distance >= nodes[j].perimeter_ *
-                                    static_cast<float>(config.min_marker_distance_rate_)) {
+            if (distance >=
+                nodes[j].perimeter_ * static_cast<float>(config.min_marker_distance_rate_)) {
                 continue;
             }
             selected[i] = false;
@@ -168,45 +168,17 @@ void find_quad_candidates(const cv::Mat& binary, const DetectorConfig& config,
                           std::vector<std::vector<cv::Point2f>>& candidates,
                           std::vector<std::vector<cv::Point>>& contours_out) {
     const int longest = std::max(binary.cols, binary.rows);
-    auto min_perimeter =
-            static_cast<unsigned int>(config.min_marker_perimeter_rate_ * longest);
-    const auto max_perimeter =
-            static_cast<unsigned int>(config.max_marker_perimeter_rate_ * longest);
-    if (config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0) {
-        min_perimeter = static_cast<unsigned int>(4 * config.min_side_length_canonical_img_px_);
-    }
-
+    const auto [min_perimeter, max_perimeter] =
+            square_tag::marker_perimeter_limits(config, longest);
     std::vector<std::vector<cv::Point>> contours;
+    std::vector<cv::Point> approximation;
     cv::findContours(binary, contours, cv::RETR_LIST, cv::CHAIN_APPROX_NONE);
     for (const auto& contour : contours) {
-        if (contour.size() < min_perimeter || contour.size() > max_perimeter) {
+        if (contour.size() < min_perimeter || contour.size() > max_perimeter ||
+            !square_tag::fit_aruco_quad(contour, contour.size(), config, longest, false,
+                                        approximation))
             continue;
-        }
-        std::vector<cv::Point> approx;
-        cv::approxPolyDP(contour, approx,
-                         static_cast<double>(contour.size()) *
-                                 config.polygonal_approx_accuracy_rate_,
-                         true);
-        if (approx.size() != 4U || !cv::isContourConvex(approx)) {
-            continue;
-        }
-        double min_distance_squared = static_cast<double>(longest) * longest;
-        for (int j = 0; j < 4; ++j) {
-            const double dx = approx[j].x - approx[(j + 1) % 4].x;
-            const double dy = approx[j].y - approx[(j + 1) % 4].y;
-            min_distance_squared = std::min(min_distance_squared, dx * dx + dy * dy);
-        }
-        const double min_corner_distance =
-                static_cast<double>(contour.size()) * config.min_corner_distance_rate_;
-        if (min_distance_squared < min_corner_distance * min_corner_distance) {
-            continue;
-        }
-        std::vector<cv::Point2f> candidate(4);
-        for (int j = 0; j < 4; ++j) {
-            candidate[j] = cv::Point2f(static_cast<float>(approx[j].x),
-                                       static_cast<float>(approx[j].y));
-        }
-        candidates.push_back(candidate);
+        candidates.emplace_back(approximation.begin(), approximation.end());
         contours_out.push_back(contour);
     }
 }

@@ -237,7 +237,7 @@ bool interval_line(const Samples& data, int n, bool binary, std::array<double, 4
     } else {
         NormalEquations<double, 2> fit;
         for (int i = 0; i < n; ++i)
-            fit.add(data[i].t, data[i].y, 1);
+            fit.add(static_cast<double>(data[i].t), static_cast<double>(data[i].y), 1);
         if (!fit_line(fit, 1e-10, c[0], c[1]))
             return false;
     }

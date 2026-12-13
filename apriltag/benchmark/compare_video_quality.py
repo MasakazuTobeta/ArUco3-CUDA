@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from compare_napa_cpu import align_origins, parse_run, rmse, score
+from compare_napa_cpu import align_origins, has_reference_labels, parse_run, rmse, score
 
 
 def digest(path):
@@ -169,19 +169,28 @@ def main():
     if not 1 <= args.capacity <= 1024:
         parser.error('cuAprilTags capacity must be 1–1024')
     args.opencv, args.nvidia, args.scorer = [p.resolve() for p in (args.opencv, args.nvidia, args.scorer)]
-    args.out.mkdir(parents=True, exist_ok=True)
-    if any(args.out.iterdir()):
-        parser.error('output must be empty')
-    sha = digest(args.manifest)
+    manifest_bytes = args.manifest.read_bytes()
+    sha = hashlib.sha256(manifest_bytes).hexdigest()
     pair = json.loads((args.paired / 'summary.json').read_bytes())
     if pair['manifest_sha256'] != sha:
         raise ValueError('Paired observations refer to another manifest')
-    scenes = json.loads(args.manifest.read_bytes())['scenes']
+    reference = json.loads(manifest_bytes)
+    scenes = reference['scenes']
     names = [s['name'] for s in scenes]
     if not names or len(set(names)) != len(names):
         raise ValueError('Missing or duplicate scene names')
-    if args.labels in ('complete', 'incomplete') and any('markers' not in s for s in scenes):
-        raise ValueError('Missing reference annotations')
+    if args.labels != 'unannotated':
+        annotated = has_reference_labels(scenes, reference.get('label_status'))
+        if args.labels in ('complete', 'incomplete') and not annotated:
+            raise ValueError('Missing reference annotations')
+        if args.labels == 'expected-empty' and (
+                reference.get('label_status') == 'unannotated' or
+                any(s.get('label_status') == 'unannotated' or s.get('markers') or
+                    s.get('partial_markers') for s in scenes)):
+            raise ValueError('Expected-empty evaluation requires confirmed negative frames')
+    args.out.mkdir(parents=True, exist_ok=True)
+    if any(args.out.iterdir()):
+        parser.error('output must be empty')
     observed = collect(args.manifest, scenes, args)
     for route in ('napa', 'project'):
         observed[route] = parse_run((args.paired / f'{route}-0.txt').read_text(), names, pair['passes'])[0]

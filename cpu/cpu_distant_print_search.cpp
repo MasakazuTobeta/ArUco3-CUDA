@@ -5,6 +5,7 @@
 #include <cmath>
 #include <opencv2/imgproc.hpp>
 #include "cpu_camera_rim.hpp"
+#include "cpu_option_bounds.hpp"
 #include "geometry.hpp"
 #include "tag_codebook.hpp"
 
@@ -12,9 +13,32 @@ namespace aruco3cuda::cpu::detail {
 namespace {
 namespace tag = apriltag_small_cpu::detail;
 bool valid_texture(const CpuCameraTextureOptions& t) {
-    return t.minimum_span_ >= 1 && t.minimum_span_ <= 255 && t.minimum_edges_per_mille_ >= 0 &&
-           t.minimum_edges_per_mille_ <= 1000 && t.dim_maximum_luma_ >= 0 &&
-           t.dim_maximum_luma_ <= 255 && t.dim_minimum_span_ >= 1 && t.dim_minimum_span_ <= 255;
+    return within_bounds({{{t.minimum_span_, t.dim_minimum_span_}, 1, 255},
+                          {{t.minimum_edges_per_mille_}, 0, 1000},
+                          {{t.dim_maximum_luma_}, 0, 255}});
+}
+
+bool valid_oblique(const CpuObliquePrintOptions& p) {
+    return p.shadow_threshold_ < p.maximum_shadow_luma_ &&
+           within_bounds({{{p.shadow_threshold_}, 1, 253},
+                          {{p.maximum_shadow_luma_}, 0, 255},
+                          {{p.minimum_shadow_edges_per_mille_}, 0, 1000}}) &&
+           p.maximum_shadow_aspect_ >= 1. && p.maximum_shadow_aspect_ < 32768. &&
+           p.maximum_camera_dark_luma_ < p.maximum_camera_bright_luma_ &&
+           within_bounds({{{p.maximum_camera_dark_luma_, p.maximum_camera_bright_luma_}, 0, 255},
+                          {{p.minimum_camera_span_}, 1, 255},
+                          {{p.minimum_camera_edges_per_mille_}, 0, 1000},
+                          {{p.minimum_rim_side_px_}, 8, p.maximum_rim_side_px_},
+                          {{p.maximum_rim_side_px_}, 8, 256}}) &&
+           p.minimum_rim_shift_px_ >= 0.F && p.minimum_rim_shift_px_ <= 8.F &&
+           p.boundary_shift_ratio_ > 0.F && p.boundary_shift_ratio_ <= .25F;
+}
+
+bool valid_payload(const CpuDistantPayloadOptions& p) {
+    return within_bounds({{{p.minimum_span_}, 1, p.maximum_span_},
+                          {{p.maximum_span_, p.peak_luma_divisor_, p.minimum_cell_span_}, 1, 255},
+                          {{p.small_side_px_}, 1, 65536},
+                          {{p.small_transitions_, p.large_transitions_}, 0, 30}});
 }
 bool occupied(const CpuResult& result, cv::Point2f center, float square) {
     return std::any_of(result.corners_.begin(), result.corners_.end(), [&](const auto& q) {
@@ -25,49 +49,24 @@ bool occupied(const CpuResult& result, cv::Point2f center, float square) {
 }  // namespace
 
 bool valid_distant_print_options(const CpuDistantPrintOptions& o) noexcept {
-    if (o.oblique_) {
-        const auto& p = *o.oblique_;
-        if (p.shadow_threshold_ < 1 || p.shadow_threshold_ > 253 ||
-            p.maximum_shadow_luma_ <= p.shadow_threshold_ || p.maximum_shadow_luma_ > 255 ||
-            p.minimum_shadow_edges_per_mille_ < 0 || p.minimum_shadow_edges_per_mille_ > 1000 ||
-            !(p.maximum_shadow_aspect_ >= 1. && p.maximum_shadow_aspect_ < 32768.) ||
-            p.maximum_camera_dark_luma_ < 0 ||
-            p.maximum_camera_dark_luma_ >= p.maximum_camera_bright_luma_ ||
-            p.maximum_camera_bright_luma_ > 255 || p.minimum_camera_span_ < 1 ||
-            p.minimum_camera_span_ > 255 || p.minimum_camera_edges_per_mille_ < 0 ||
-            p.minimum_camera_edges_per_mille_ > 1000 || p.minimum_rim_side_px_ < 8 ||
-            p.maximum_rim_side_px_ < p.minimum_rim_side_px_ || p.maximum_rim_side_px_ > 256 ||
-            !(p.minimum_rim_shift_px_ >= 0.F && p.minimum_rim_shift_px_ <= 8.F) ||
-            !(p.boundary_shift_ratio_ > 0.F && p.boundary_shift_ratio_ <= .25F))
-            return false;
-    }
-    if (o.payload_) {
-        const auto& p = *o.payload_;
-        if (p.minimum_span_ < 1 || p.maximum_span_ < p.minimum_span_ || p.maximum_span_ > 255 ||
-            p.peak_luma_divisor_ < 1 || p.peak_luma_divisor_ > 255 || p.minimum_cell_span_ < 1 ||
-            p.minimum_cell_span_ > 255 || p.small_side_px_ < 1 || p.small_side_px_ > 65536 ||
-            p.small_transitions_ < 0 || p.small_transitions_ > 30 || p.large_transitions_ < 0 ||
-            p.large_transitions_ > 30)
-            return false;
-    }
-    return o.minimum_frame_pixels_ <= o.maximum_frame_pixels_ && o.maximum_known_side_px_ >= 1 &&
-           o.maximum_known_side_px_ <= 65536 && o.minimum_component_side_px_ >= 3 &&
+    return (!o.oblique_ || valid_oblique(*o.oblique_)) &&
+           (!o.payload_ || valid_payload(*o.payload_)) &&
+           o.minimum_frame_pixels_ <= o.maximum_frame_pixels_ &&
            o.minimum_component_side_px_ <= o.maximum_component_side_px_ &&
-           o.maximum_component_side_px_ <= 64 && o.compact_side_px_ >= 1 &&
-           o.compact_side_px_ <= 64 && o.component_padding_px_ >= 0 &&
-           o.component_padding_px_ <= 16 && o.compact_edge_votes_ >= 0 &&
-           o.compact_edge_votes_ <= 12 && o.oblique_edge_votes_ >= 0 &&
-           o.oblique_edge_votes_ <= 12 && o.component_edge_contrast_ >= 1 &&
-           o.component_edge_contrast_ <= 255 && o.band_radius_per_mille_ >= 0 &&
-           o.band_radius_per_mille_ <= 1000 && o.row_stride_px_ >= 1 && o.row_stride_px_ <= 64 &&
-           o.maximum_border_span_px_ >= 8 && o.maximum_border_span_px_ <= 63 &&
-           o.border_edge_contrast_ >= 1 && o.border_edge_contrast_ <= 255 &&
-           o.band_edge_votes_ >= 0 && o.band_edge_votes_ <= 12 && o.band_padding_px_ >= 0 &&
-           o.band_padding_px_ <= 16 && o.dark_threshold_ >= 1 && o.dark_threshold_ <= 254 &&
-           o.minimum_ring_matches_ >= 1 && o.minimum_ring_matches_ <= 32 &&
-           o.minimum_decode_contrast_ >= 1 && o.minimum_decode_contrast_ <= 255 &&
-           o.maximum_code_errors_ >= 0 && o.maximum_code_errors_ <= 5 &&
-           o.shadow_sample_stride_px_ >= 2 && o.shadow_sample_stride_px_ <= 4 &&
+           within_bounds(
+                   {{{o.maximum_known_side_px_}, 1, 65536},
+                    {{o.minimum_component_side_px_, o.maximum_component_side_px_}, 3, 64},
+                    {{o.compact_side_px_, o.row_stride_px_}, 1, 64},
+                    {{o.component_padding_px_, o.band_padding_px_}, 0, 16},
+                    {{o.compact_edge_votes_, o.oblique_edge_votes_, o.band_edge_votes_}, 0, 12},
+                    {{o.component_edge_contrast_, o.border_edge_contrast_}, 1, 255},
+                    {{o.minimum_decode_contrast_}, 1, 255},
+                    {{o.band_radius_per_mille_}, 0, 1000},
+                    {{o.maximum_border_span_px_}, 8, 63},
+                    {{o.dark_threshold_}, 1, 254},
+                    {{o.minimum_ring_matches_}, 1, 32},
+                    {{o.maximum_code_errors_}, 0, 5},
+                    {{o.shadow_sample_stride_px_}, 2, 4}}) &&
            valid_texture(o.search_texture_) && valid_texture(o.cut_texture_);
 }
 
@@ -152,11 +151,9 @@ void CpuDistantPrintSearch::trace_window(const cv::Mat& image, cv::Rect window, 
                                       config.maximum_code_errors_);
         if (read.id < 0)
             return;
-        std::vector<cv::Point2f> corners(4);
-        for (int k = 0; k < 4; ++k)
-            corners[k] = quad[(k + 4 - read.rotation) % 4];
-        result.ids_.push_back(read.id);
-        result.corners_.push_back(std::move(corners));
+        const auto oriented = tag::ordered_detection(quad, read);
+        result.ids_.push_back(oriented.id_);
+        result.corners_.emplace_back(oriented.corners_px_.begin(), oriented.corners_px_.end());
     });
 }
 
@@ -180,8 +177,7 @@ void CpuDistantPrintSearch::supplement(const cv::Mat& image, CpuVideoResult& val
             !this->regions_.supports_component(image, box))
             continue;
         const int pad = config.component_padding_px_;
-        this->windows_.push_back((box + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) &
-                                 cv::Rect({}, image.size()));
+        this->windows_.push_back(square_tag::padded_region(box, pad, {{}, image.size()}));
     }
     if (!result.ids_.empty()) {
         this->bands_.clear();

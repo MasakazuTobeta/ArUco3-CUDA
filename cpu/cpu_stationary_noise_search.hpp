@@ -13,6 +13,7 @@
 #include "noisy_ink.hpp"
 #include "noisy_print_search.hpp"
 #include "small_tag_refinement.hpp"
+#include "square_tag_contour.hpp"
 #include "tag_codebook.hpp"
 #if defined(__aarch64__) && defined(__AARCH64EL__)
 #include <arm_neon.h>
@@ -274,11 +275,9 @@ public:
                                                       config.read_noise_.minimum_contrast_, 1);
                 if (decoded.id < 0)
                     continue;
-                std::rotate(quad.begin(), quad.begin() + (4 - decoded.rotation) % 4, quad.end());
+                square_tag::orient_decoded_corners(quad, decoded.rotation);
                 family::Detection tag{decoded.id, quad, decoded.distance};
-                if (!family::detail::fit_noisy_grid(filtered_, config.read_noise_, tag) ||
-                    !family::detail::verify_payload(filtered_, tag.corners_px_, tag.id_, 26,
-                                                    config.read_noise_.minimum_contrast_, 1))
+                if (!family::detail::fit_noisy_grid(filtered_, config.read_noise_, tag))
                     continue;
                 p.ordinary_.push_back(tag);
             }
@@ -310,48 +309,8 @@ public:
             family::detail::merge_unique(p.ordinary_, p.outline_retries_, .04);
             if (p.ordinary_.empty()) {
                 filter_crop();
-                cv::Mat back, contrast;
-                cv::resize(base_(cv::Rect(l / 8, t / 8, (r - l) / 8, (b - t) / 8)), back,
-                           crop.size(), 0, 0, cv::INTER_LINEAR);
-                if (adaptive_)
-                    noise_grid::append_residual_prints(
-                            crop, filtered_, back, config.read_noise_, options_.difference_levels_,
-                            options_.adaptive_minimum_print_side_px_, p.ordinary_);
-                if (p.ordinary_.empty()) {
-                    const double gain = static_cast<double>(options_.residual_gain_);
-                    cv::addWeighted(filtered_, gain, back, -gain, 192, contrast);
-                    auto candidates = residual_detector_.detect(contrast);
-                    for (auto trial : candidates) {
-                        if (!family::detail::verify_payload(
-                                    filtered_, trial.corners_px_, trial.id_, 24,
-                                    config.read_noise_.minimum_contrast_, 2))
-                            continue;
-                        if (!family::detail::fit_noisy_grid(filtered_, config.read_noise_, trial))
-                            continue;
-                        if (family::detail::verify_payload(filtered_, trial.corners_px_, trial.id_,
-                                                           26, config.read_noise_.minimum_contrast_,
-                                                           1))
-                            p.ordinary_.push_back(trial);
-                    }
-                }
-            }
-            if (options_.track_edge_changes_ && !strong_prints_ &&
-                (current_boundary_ || border_active_ || !verified_edges.empty()) &&
-                p.ordinary_.empty()) {
-                filter_crop();
-                cv::Mat back, norm;
-                cv::resize(base_(guide_box), back, crop.size(), 0, 0, cv::INTER_LINEAR);
-                cv::addWeighted(filtered_, 4, back, -4, 160, norm);
-                for (auto old : last_) {
-                    if (!cv::Rect2f(region).contains(.5F *
-                                                     (old.corners_px_[0] + old.corners_px_[2])))
-                        continue;
-                    for (auto& pt : old.corners_px_)
-                        pt -= cv::Point2f(region.tl());
-                    if (auto tag = edge_geometry::recover_known(
-                                filtered_, norm, old, config.read_noise_.minimum_contrast_))
-                        p.ordinary_.push_back(*tag);
-                }
+                this->recover_background_prints(crop, guide_box, region, config.read_noise_,
+                                                !verified_edges.empty(), p.ordinary_);
             }
             if (!accounted)
                 accounted = explained(component, p.ordinary_);
@@ -401,6 +360,48 @@ public:
     }
 
 private:
+    void recover_background_prints(const cv::Mat& crop, cv::Rect guide_box, cv::Rect region,
+                                   const family::ReadNoiseConfig& noise, bool has_verified_edges,
+                                   std::vector<family::Detection>& tags) {
+        cv::Mat background, contrast;
+        cv::resize(this->base_(guide_box), background, crop.size(), 0, 0, cv::INTER_LINEAR);
+        if (this->adaptive_)
+            noise_grid::append_residual_prints(
+                    crop, this->filtered_, background, noise, this->options_.difference_levels_,
+                    this->options_.adaptive_minimum_print_side_px_, tags);
+        if (!tags.empty())
+            return;
+        const double gain = static_cast<double>(this->options_.residual_gain_);
+        cv::addWeighted(this->filtered_, gain, background, -gain, 192, contrast);
+        for (auto tag : this->residual_detector_.detect(contrast)) {
+            if (family::detail::verify_payload(this->filtered_, tag.corners_px_, tag.id_, 24,
+                                               noise.minimum_contrast_, 2) &&
+                family::detail::fit_noisy_grid(this->filtered_, noise, tag))
+                tags.push_back(tag);
+        }
+        this->append_known_edge_prints(background, region, noise.minimum_contrast_,
+                                       has_verified_edges, tags);
+    }
+
+    void append_known_edge_prints(const cv::Mat& background, cv::Rect region,
+                                  float minimum_contrast, bool has_verified_edges,
+                                  std::vector<family::Detection>& tags) {
+        if (!tags.empty() || !this->options_.track_edge_changes_ || this->strong_prints_ ||
+            !(this->current_boundary_ || this->border_active_ || has_verified_edges))
+            return;
+        cv::Mat contrast;
+        cv::addWeighted(this->filtered_, 4, background, -4, 160, contrast);
+        for (auto old : this->last_) {
+            if (!cv::Rect2f(region).contains(.5F * (old.corners_px_[0] + old.corners_px_[2])))
+                continue;
+            for (auto& pt : old.corners_px_)
+                pt -= cv::Point2f(region.tl());
+            if (auto tag = edge_geometry::recover_known(this->filtered_, contrast, old,
+                                                        minimum_contrast))
+                tags.push_back(*tag);
+        }
+    }
+
     void find_dark_quads(const cv::Mat& crop, cv::Rect guide_box,
                          std::vector<family::Detection>& tags) {
         cv::subtract(base_(guide_box), current_(guide_box), dark_);
@@ -426,12 +427,8 @@ private:
     std::optional<family::Detection> read_strong(const cv::Mat& crop,
                                                  const std::vector<cv::Point>& path) {
         std::vector<cv::Point> hull, poly;
-        cv::convexHull(path, hull);
-        cv::approxPolyDP(hull, poly, .035 * cv::arcLength(hull, true), true);
-        if (poly.size() != 4 || cv::contourArea(poly) < 196)
+        if (!square_tag::fit_hull_quad(path, .035, 196, hull, poly))
             return {};
-        if (cv::contourArea(poly, true) < 0)
-            std::reverse(poly.begin(), poly.end());
         family::detail::Quad seed;
         std::copy(poly.begin(), poly.end(), seed.begin());
         auto center = .25F * (seed[0] + seed[1] + seed[2] + seed[3]);
@@ -444,7 +441,7 @@ private:
             auto code = family::detail::decode<true>(crop, q, 26, 18, 1);
             if (code.id < 0)
                 continue;
-            std::rotate(q.begin(), q.begin() + (4 - code.rotation) % 4, q.end());
+            square_tag::orient_decoded_corners(q, code.rotation);
             family::Detection tag{code.id, q, code.distance};
             family::detail::align_decoded_grid(crop, tag);
             return tag;

@@ -4,7 +4,7 @@
 // This version uses one sequential scan per independent threshold window,
 // reusable storage, and quadrilateral filtering before output materialization.
 #include "cpu_contours.hpp"
-#include "bounded_quad_approximation.hpp"
+#include "square_tag_contour.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -21,21 +21,6 @@ constexpr auto kPathMode = cv::CHAIN_APPROX_SIMPLE;
 #else
 constexpr auto kPathMode = cv::CHAIN_APPROX_NONE;
 #endif
-
-[[maybe_unused]] std::vector<cv::Point> expand_runs(const std::vector<cv::Point>& turns,
-                                                    std::size_t length) {
-    std::vector<cv::Point> full;
-    full.reserve(length);
-    for (std::size_t i = 0; i < turns.size(); ++i) {
-        auto point = turns[i];
-        const auto end = turns[(i + 1) % turns.size()];
-        const auto d = end - point;
-        const cv::Point step{(d.x > 0) - (d.x < 0), (d.y > 0) - (d.y < 0)};
-        for (; point != end; point += step)
-            full.push_back(point);
-    }
-    return full;
-}
 
 // Short runs benefit from visiting transitions in bit order; the byte scanner
 // skips long quiet stretches cheaply. Sample the current mask to choose between
@@ -55,6 +40,18 @@ bool has_short_runs(const cv::Mat& binary, double fraction) {
     return changes >= fraction * samples;
 }
 
+// The unit-step perimeter bounds every coordinate difference in the approximation.
+constexpr int maximum_fast_chain = 2048;
+#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__AVX2__)
+bool use_bounded_approximation(std::size_t vertices, std::size_t length) {
+    return vertices >= 4 && length <= static_cast<std::size_t>(maximum_fast_chain);
+}
+#else
+constexpr bool use_bounded_approximation(std::size_t, std::size_t) {
+    return false;
+}
+#endif
+
 }  // namespace
 
 void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const DetectorConfig& config,
@@ -72,42 +69,13 @@ void ContourWorkspace::append_quad(std::vector<cv::Point>& trace, const Detector
     if (length < minimum || length > maximum) {
         return;
     }
-    const double epsilon = static_cast<double>(length) * config.polygonal_approx_accuracy_rate_;
-#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__AVX2__)
-    // The unit-step perimeter bounds every coordinate difference in the approximation.
-    constexpr int maximum_fast_chain = 2048;
-    if (trace.size() >= 4 && length <= static_cast<std::size_t>(maximum_fast_chain)) {
-        if (!apriltag_small_cpu::detail::approximate_closed_bounded<4, 4, maximum_fast_chain>(
-                    trace, epsilon, this->approximation_))
-            return;
-    } else
-#endif
-    {
-        cv::approxPolyDP(trace, this->approximation_, epsilon, true);
-    }
-    if (this->approximation_.size() != 4U || !cv::isContourConvex(this->approximation_)) {
+    if (!square_tag::fit_aruco_quad<maximum_fast_chain>(
+                trace, length, config, longest, use_bounded_approximation(trace.size(), length),
+                this->approximation_))
         return;
-    }
-    double minimum_distance_squared = static_cast<double>(longest) * longest;
-    for (std::size_t corner = 0; corner < 4U; ++corner) {
-        const cv::Point& first = this->approximation_[corner];
-        const cv::Point& second = this->approximation_[(corner + 1U) % 4U];
-        const double dx = first.x - second.x;
-        const double dy = first.y - second.y;
-        minimum_distance_squared = std::min(minimum_distance_squared, dx * dx + dy * dy);
-    }
-    const double minimum_distance = static_cast<double>(length) * config.min_corner_distance_rate_;
-    if (minimum_distance_squared < minimum_distance * minimum_distance) {
-        return;
-    }
-    std::vector<cv::Point2f> candidate(4);
-    for (std::size_t corner = 0; corner < 4U; ++corner) {
-        candidate[corner] = cv::Point2f(static_cast<float>(this->approximation_[corner].x),
-                                        static_cast<float>(this->approximation_[corner].y));
-    }
-    candidates.push_back(std::move(candidate));
+    candidates.emplace_back(this->approximation_.begin(), this->approximation_.end());
     if constexpr (kPathMode == cv::CHAIN_APPROX_SIMPLE)
-        contours.push_back(expand_runs(trace, length));
+        square_tag::expand_contour_runs(trace, length, contours.emplace_back());
     else
         contours.push_back(trace);
 }
@@ -117,12 +85,6 @@ void validate_contour_image(const cv::Mat& binary) {
     CV_Assert(!binary.empty() && binary.dims == 2 && binary.type() == CV_8UC1 &&
               binary.cols <= 65536 && binary.rows <= 65536 &&
               binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
-}
-std::size_t minimum_perimeter(const DetectorConfig& config, int longest) {
-    std::size_t minimum = static_cast<std::size_t>(config.min_marker_perimeter_rate_ * longest);
-    if (config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0)
-        minimum = static_cast<std::size_t>(4 * config.min_side_length_canonical_img_px_);
-    return minimum;
 }
 template <bool packed, bool skip_holes, int minimum_columns, class Consumer>
 void dispatch_scan(BasicContourScanner<true>& scanner, const cv::Mat& binary,
@@ -176,15 +138,14 @@ void ContourWorkspace::append_impl(const cv::Mat& binary, const PreparedMaskToke
                                    double packed_transition_fraction) {
     validate_contour_image(binary);
     const int longest = std::max(binary.cols, binary.rows);
-    const std::size_t minimum = minimum_perimeter(config, longest);
-    const std::size_t maximum =
-            static_cast<std::size_t>(config.max_marker_perimeter_rate_ * longest);
+    const auto limits = square_tag::marker_perimeter_limits(config, longest);
     const std::size_t start_candidates = candidates.size();
     const std::size_t start_contours = contours.size();
     const auto accept = [&](std::vector<cv::Point>& trace) {
-        this->append_quad(trace, config, longest, minimum, maximum, candidates, contours);
+        this->append_quad(trace, config, longest, limits.first, limits.second, candidates,
+                          contours);
     };
-    scan_paths(this->scanner_, binary, token, minimum, packed_transition_fraction, accept);
+    scan_paths(this->scanner_, binary, token, limits.first, packed_transition_fraction, accept);
     std::reverse(candidates.begin() + static_cast<std::ptrdiff_t>(start_candidates),
                  candidates.end());
     std::reverse(contours.begin() + static_cast<std::ptrdiff_t>(start_contours), contours.end());

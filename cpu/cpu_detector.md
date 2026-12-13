@@ -28,6 +28,7 @@ Independent `CpuOptions` switches expose these experiments:
 | `reuse_pyramid_` | Retain buffers and generate pyramid levels only when decoding or refinement needs their pixels. Compute all level dimensions before decoding. | Every generated level uses the same `pyrDown` operation, size and default border as `buildPyramid`. No previous-frame pixels are reused. |
 | `exact_dictionary_lookup_` | Precompute the complete first-acceptable-ID/rotation result for each known exact dictionary word, then binary-search definite input words. | For 36- and 49-bit payloads permitting at most three errors, four disjoint byte indices locate every possible match. A wildcard in the indexed bytes uses the ordinary scan. Both searches retain the first qualifying ID and its best rotation, including ties. |
 | `packed_dictionary_` | Cache the four rotations per ID as 64-bit words. Compute the error with two masks and a CPU population count. | Preserve ambiguous cells, the first acceptable ID, rotation tie breaking and early exact-match termination. |
+| `shared_square_payload_` | Use the shared native candidate reader on the original Gray8 image with the loaded Dictionary and grid. Off by default. | Require contrast across the black frame and an exact oriented Dictionary word. Give canonical decoding priority across related contours and try native sampling after all canonical checks reject the group. Evaluate acceptance and localization against ground truth. |
 | `fused_cells_` | Reuse canonical-image and ratio buffers. A variance lower bound can establish sufficient contrast from a subset of pixels. Small patches with a clear Otsu optimum use an integer histogram. | Preserve warp interpolation, inner crop, Otsu, cell margins and floating-point ratio division. |
 | `multiwindow_threshold_` | Use the separately tested shared-integral threshold workspace. | See [threshold design](cpu_threshold.md). |
 | `dryrun_otsu_` | When fused decoding calls OpenCV for a large patch or an ambiguous Otsu optimum, request only the threshold and compare the original samples directly. | OpenCV `THRESH_DRYRUN` must return exactly the same threshold. No canonical-image threshold write pass is performed. |
@@ -57,12 +58,13 @@ contour search with full-resolution tag sampling. They can be used together.
 | `decode_at_source_resolution_` | Search at the configured ArUco3 scale, then decode from the input pixels. When possible, skip identical leading and trailing rows of the segmentation image, retaining the threshold window's halo. |
 | `exposure_bracket_` | Acquire source-image quads at three luminance thresholds. The shadow and highlight passes trace connected components. The midtone pass traces contours. Sampled border contrast and source-image edges qualify the proposals for ordinary ArUco dictionary decoding. |
 | `candidate_box_stride_px_` | Zero uses the configured resize. Values 2–8 sample a centered 2×2 patch on a fixed grid. Both row averages and the final average round up at a half integer. A sparse grid can miss small or oblique tags. |
-| `decoded_grid_radius_px_` | Zero disables this refinement. Values 2–32 bound the local displacement search in pixels. Fit the outer edges first, then fit a projective correction from visible black-to-white transitions of the oriented payload. Accept updated corners when the original image decodes to the same ID and rotation. This requires one border cell. |
+| `decoded_grid_radius_px_` | Zero disables this refinement. Values 2–32 bound the local displacement search in pixels. Fit the outer edges first, then fit a projective correction from visible black-to-white transitions of the oriented payload. Accept updated corners when the original image decodes to the same ID and rotation. The grid follows the loaded Dictionary and configured border width. |
 | `search_frame_edges_` | Keep the full-frame results and retry bounded regions around dark runs on the physical frame perimeter. Only the candidate image gets a bright exterior. Accept an additional near-edge observation after checking its cells on the unpadded source. Requires source-resolution decoding, grid refinement and zero minimum border distance. `frame_edge_max_pixels_` limits the total input area of these regions (720,000 pixels by default). |
 
 The projective fit uses the tag's printed grid, signed luminance differences and a
 weighted least-squares homography update. The wide outer-edge initializer is based
-on this project's [CUDA edge fit](../apriltag/gpu/README.md). The codewords and
+on this project's [CUDA edge fit](../apriltag/gpu/README.md). The robust line fit and
+projective corner solver are shared with the standalone AprilTag CPU detector. The codewords and
 canonical orientation come from the pinned OpenCV dictionary. The [standalone AprilTag 3 CPU library](../apriltag/cpu/README.md)
 has its own candidate search and build.
 
@@ -153,6 +155,9 @@ the detector fits the edges at source resolution. The thresholds, strides, minim
 of supported samples and minimum contrast can be changed through `CpuExposureBracketOptions`.
 [Profile options](cpu_exposure_bracket.hpp)
 
+Registered-region video retries and the AprilTag local mask use the same
+[neighborhood extrema](square_tag_midrange.hpp). Extrema are isolated to each crop.
+The registered retry normalizes the local gray range before candidate acquisition.
 
 `configure_native_tiles` selects the same dictionary decoder with a local illumination
 estimate for small prints. The default 32-pixel tiles sample every second column on every

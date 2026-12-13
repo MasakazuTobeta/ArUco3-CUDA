@@ -6,6 +6,7 @@
 #include "border_search.hpp"
 #include "coarse_mask.hpp"
 #include "component_candidates.hpp"
+#include "cpu_contour_scan.hpp"
 #include "cpu_grid_refine.hpp"
 #include "geometry.hpp"
 #include "gray_view.hpp"
@@ -381,13 +382,7 @@ public:
             return this->extract(gray, this->coarse_mask_.build_components(gray, config), {},
                                  config.sample_stride_px_, config.minimum_quad_side_samples_, false,
                                  native_samples);
-        if (config.sample_stride_px_ == 2 && config.local_midrange_side_samples_ == 0 &&
-            detail::ComponentCandidates::native_stride2_available(gray.cols))
-            this->components_.extract_native_stride2(
-                    gray, detail::component_threshold(gray, config), config, this->contours_);
-        else
-            this->components_.extract(this->coarse_mask_.build_components(gray, config), config,
-                                      this->contours_);
+        this->components_.extract_sampled(gray, config, this->coarse_mask_, this->contours_);
         return this->decode_candidates(gray, {}, config.sample_stride_px_,
                                        config.minimum_quad_side_samples_, false, this->contours_,
                                        native_samples);
@@ -558,6 +553,15 @@ private:
                                    int stride, int minimum_side, bool trimmed,
                                    bool native_samples = true,
                                    const ComponentConfig* local = nullptr) {
+        if (stride > 1 && !mask.empty() && !mask.isSubmatrix() && cv::getNumThreads() == 1) {
+            this->quads_.clear();
+            this->contour_scanner_.for_each<cv::CHAIN_APPROX_SIMPLE, true, false, 128>(
+                    mask, false,
+                    [&](const auto& contour) { this->accept_shape(contour, minimum_side); });
+            // RETR_LIST publishes the reverse of raster discovery order.
+            std::reverse(this->quads_.begin(), this->quads_.end());
+            return this->decode_quads(gray, origin, stride, trimmed, native_samples, local);
+        }
         cv::findContours(mask, this->contours_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
         return this->decode_candidates(gray, origin, stride, minimum_side, trimmed, this->contours_,
                                        native_samples, local);
@@ -632,13 +636,18 @@ private:
                checked.rotation == tag.rotation && checked.distance > tag.distance;
     }
 
-    static Quad fit_edges(const cv::Mat& gray, const QuadSearch& search, Quad refined) {
+    struct EdgeFit {
+        Quad corners;
+        bool tried_native_robust;
+    };
+
+    static EdgeFit fit_edges(const cv::Mat& gray, const QuadSearch& search, Quad refined) {
         if (search.components && search.components->sharp_edge_refinement_ &&
             detail::try_fit_sharp_border(gray, refined))
-            return refined;
+            return {refined, false};
         const int radius = search.coarse && search.coarse->grid_radius_px_ > 0 ? search.stride : 0;
         detail::refine_quad(gray, refined, search.trimmed, radius);
-        return refined;
+        return {refined, !search.trimmed && radius == 0};
     }
 
     template <typename Prepare>
@@ -664,7 +673,8 @@ private:
     }
 
     void retry_source_edges(const cv::Mat& gray, const QuadSearch& search, const Quad& initial,
-                            float shortest_edge, Decode& tag, Quad& corners) const {
+                            float shortest_edge, bool tried_native_robust, Decode& tag,
+                            Quad& corners) const {
         const float radius = static_cast<float>(this->config_.native_edge_retry_radius_samples_);
         if (tag.id >= 0 || !search.local || radius == 0 ||
             shortest_edge > this->config_.native_edge_retry_maximum_cell_samples_ * kBorderSide *
@@ -673,7 +683,9 @@ private:
         this->retry_scaled_quad(
                 gray, initial, search.stride, {0.F, radius, -radius},
                 [&](Quad& attempt, float scale) {
-                    return scale > 0 && detail::refine_quad(gray, attempt, false);
+                    // A zero offset can reconstruct the same seed already used by the robust fit.
+                    const bool repeat = tried_native_robust && scale == 1 && attempt == initial;
+                    return scale > 0 && !repeat && detail::refine_quad(gray, attempt, false);
                 },
                 tag, corners);
     }
@@ -681,8 +693,9 @@ private:
     void refine_candidate(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
                           Decode& tag, Quad& corners) const {
         const Quad initial = corners;
-        const Quad refined = fit_edges(gray, search, corners);
-        Decode checked = this->read_cells(gray, refined);
+        const auto fit = fit_edges(gray, search, corners);
+        const auto& refined = fit.corners;
+        auto checked = refined == initial ? tag : this->read_cells(gray, refined);
         const auto* components = search.components;
         if (search.native_samples && components && components->local_payload_fit_ &&
             same_word_worse_fit(tag, checked) &&
@@ -693,7 +706,8 @@ private:
             tag = checked;
             corners = refined;
         }
-        this->retry_source_edges(gray, search, initial, shortest_edge, tag, corners);
+        this->retry_source_edges(gray, search, initial, shortest_edge, fit.tried_native_robust, tag,
+                                 corners);
     }
 
     static void retain_detection(std::vector<Detection>& results, const Quad& corners,
@@ -750,10 +764,10 @@ private:
         std::vector<Detection> results;
         const int sample_center = (stride - 1) / 2;
         for (const auto& candidate : this->quads_)
-            this->decode_candidate(
-                    gray, search, candidate.bounds_,
-                    detail::source_corners(candidate, gray.size(), origin, stride, sample_center),
-                    results);
+            this->decode_candidate(gray, search, candidate.bounds_,
+                                   detail::source_corners(candidate, gray.size(), origin,
+                                                          {stride, stride}, sample_center),
+                                   results);
         return results;
     }
 
@@ -802,6 +816,7 @@ private:
     const float minimum_contrast_;
     detail::CoarseMask coarse_mask_;
     detail::ComponentCandidates components_;
+    aruco3cuda::cpu::detail::ContourScanner contour_scanner_;
     std::vector<CandidateQuad> quads_;
     std::vector<Point> grid_corners_;
     cv::Mat binary_;

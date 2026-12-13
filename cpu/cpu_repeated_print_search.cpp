@@ -138,7 +138,7 @@ public:
                                    options_.minimum_contrast_, options_.maximum_corrected_bits_);
                 if (decoded.id != id)
                     continue;
-                std::rotate(quad.begin(), quad.begin() + (4 - decoded.rotation) % 4, quad.end());
+                square_tag::orient_decoded_corners(quad, decoded.rotation);
                 // Now that the order is known, use the decoded-corner uncertainty.
                 rim_.align(gray, quad);
                 append_quad(result, id, quad);

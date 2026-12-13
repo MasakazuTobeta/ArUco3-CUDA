@@ -3,6 +3,7 @@
 
 #include "gray_view.hpp"
 #include "grid_alignment.hpp"
+#include "square_tag_raster_bounds.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -306,33 +307,19 @@ cv::Rect KalibrGridSearch::uncovered_region(const cv::Mat& gray,
         bounds -= cv::Point(2, 2);
         explained_.push_back(bounds);
     }
-    int left = gray.cols, top = gray.rows, right = -1, bottom = -1;
+    square_tag::RasterBounds residual(gray.size());
     for (int y = dy / 2; y < gray.rows; y += dy) {
         const auto* row = gray.ptr<std::uint8_t>(y);
         for (int x = dx / 2; x < gray.cols; x += dx) {
-            if (row[x] > config_.preview_dark_level_)
-                continue;
-            bool covered = false;
-            for (const auto& rect : explained_) {
-                if (rect.contains(cv::Point{x, y})) {
-                    covered = true;
-                    break;
-                }
-            }
-            if (!covered) {
-                left = std::min(left, x);
-                right = std::max(right, x);
-                top = std::min(top, y);
-                bottom = y;
-            }
+            if (row[x] <= config_.preview_dark_level_ &&
+                std::none_of(explained_.begin(), explained_.end(),
+                             [x, y](cv::Rect rect) { return rect.contains(cv::Point{x, y}); }))
+                residual.include(x, y);
         }
     }
-    if (right < left)
-        return {};
-    const int border = 2 * std::max(dx, dy) + std::max(right - left, bottom - top) / 6;
-    return cv::Rect(cv::Point(left - border, top - border),
-                    cv::Point(right + border + 1, bottom + border + 1)) &
-           cv::Rect({}, gray.size());
+    const auto bounds = residual.rect();
+    const int border = 2 * std::max(dx, dy) + (std::max(bounds.width, bounds.height) - 1) / 6;
+    return bounds.empty() ? bounds : square_tag::padded_region(bounds, border, {{}, gray.size()});
 }
 
 bool KalibrGridSearch::has_candidate(const cv::Mat& gray) {
@@ -450,9 +437,8 @@ void KalibrGridSearch::search_neighbour_region(const cv::Mat& gray, const Quad& 
             point += config_.grid_pitch_ * axis;
     }
     const int margin = std::max(6, cvRound(.4F * side));
-    auto region = cv::boundingRect(projected);
-    region = (region + cv::Size(2 * margin, 2 * margin) - cv::Point(margin, margin)) &
-             cv::Rect({}, gray.size());
+    const auto region =
+            square_tag::padded_region(cv::boundingRect(projected), margin, {{}, gray.size()});
     if (region.width < 8 || region.height < 8)
         return;
     double low, high;

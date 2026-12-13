@@ -191,9 +191,10 @@ std::optional<CpuCameraReacquisition::Observation> CpuCameraReacquisition::refit
         for (auto& point : quad)
             point += step * cv::Point2f(offset.first, offset.second);
         family::Projection projection;
-        family::Plane dark, light;
-        if (!family::sample_border_planes(gray, quad, .0625F, options.minimum_seed_ring_matches_,
-                                          options.minimum_seed_contrast_, projection, dark, light))
+        square_tag::Plane dark, light;
+        if (!square_tag::sample_border_planes(
+                    gray, quad, .0625F, options.minimum_seed_ring_matches_,
+                    options.minimum_seed_contrast_, projection, dark, light))
             continue;
         apriltag_small_cpu::Detection fitted{old.id_, quad, 0};
         if (family::align_decoded_grid(gray, fitted) &&

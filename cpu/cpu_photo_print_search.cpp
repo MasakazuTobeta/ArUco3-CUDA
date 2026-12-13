@@ -155,9 +155,7 @@ struct CpuPhotoPrintSearch::Impl {
                 m = tag::decode(gray, q, 24, 10, 2);
             if (m.id < 0)
                 continue;
-            Detection t{m.id, {}, m.distance};
-            for (int j = 0; j < 4; ++j)
-                t.corners_px_[j] = q[(j + 4 - m.rotation) % 4];
+            auto t = tag::ordered_detection(q, m);
             if (tag::align_decoded_grid(gray, t))
                 publish(out, t, -1);
         }
@@ -176,7 +174,7 @@ struct CpuPhotoPrintSearch::Impl {
                 side = std::max(side, std::max(bounds.width, bounds.height));
             }
             const int pad = options_.neighbor_radius_sides_ * side;
-            box = (box + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) & area;
+            box = square_tag::padded_region(box, pad, area);
             const auto origin = cv::Point(box.x & ~3, box.y & ~3);
             area = cv::Rect(origin, box.br());
         }
@@ -303,7 +301,7 @@ struct CpuPhotoPrintSearch::Impl {
                            : b.x == 0               ? 3
                                                     : -1;
                 if (side >= 0) {
-                    auto r = (b + cv::Size(16, 16) - cv::Point(8, 8)) & cv::Rect({}, guide.size());
+                    auto r = square_tag::padded_region(b, 8, {{}, guide.size()});
                     border_.append_window(guide, side, r, rim_);
                 }
             }
@@ -320,9 +318,7 @@ struct CpuPhotoPrintSearch::Impl {
             const auto m = tag::decode(gray, q, 25, 10, 2);
             if (m.id < 0)
                 continue;
-            Detection t{m.id, {}, m.distance};
-            for (int j = 0; j < 4; ++j)
-                t.corners_px_[j] = q[(j + 4 - m.rotation) % 4];
+            auto t = tag::ordered_detection(q, m);
             plausible_.push_back(t);
             if (tag::align_decoded_grid(gray, t))
                 publish(out, t, idx);

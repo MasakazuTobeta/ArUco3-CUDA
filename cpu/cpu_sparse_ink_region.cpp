@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_sparse_ink_region.hpp"
 
+#include "square_tag_geometry.hpp"
+#include "square_tag_raster_bounds.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -32,8 +35,7 @@ cv::Rect sparse_ink_region(const cv::Mat& gray, const CpuSparseInkOptions& o) {
     if (reference < o.minimum_background_)
         return {};
     int dark = 0, intermediate = 0;
-    int left = gray.cols, right = -1, top = gray.rows, bottom = -1;
-    int foreign_left = gray.cols, foreign_right = -1, foreign_top = gray.rows, foreign_bottom = -1;
+    square_tag::RasterBounds ink(gray.size()), foreign(gray.size());
     for (int y = dy / 2; y < gray.rows; y += dy) {
         const auto* row = gray.ptr<unsigned char>(y);
         for (int x = dx / 2; x < gray.cols; x += dx) {
@@ -41,33 +43,26 @@ cv::Rect sparse_ink_region(const cv::Mat& gray, const CpuSparseInkOptions& o) {
             if (value + o.minimum_ink_contrast_ < reference) {
                 if (++dark > o.maximum_ink_samples_)
                     return {};
-                left = std::min(left, x);
-                right = std::max(right, x);
-                top = std::min(top, y);
-                bottom = y;
+                ink.include(x, y);
             } else if (std::abs(reference - value) > o.background_tolerance_) {
                 if (value < o.highlight_level_ && ++intermediate > o.maximum_intermediate_samples_)
                     return {};
-                foreign_left = std::min(foreign_left, x);
-                foreign_right = std::max(foreign_right, x);
-                foreign_top = std::min(foreign_top, y);
-                foreign_bottom = y;
+                foreign.include(x, y);
             }
         }
     }
-    const int width = right - left, height = bottom - top;
+    const auto ink_box = ink.rect();
+    const int width = ink_box.width - 1, height = ink_box.height - 1;
     if (!dark || width > gray.cols * o.maximum_span_fraction_ ||
         height > gray.rows * o.maximum_span_fraction_)
         return {};
     const int pad = std::max(o.padding_steps_ * std::max(dx, dy),
                              static_cast<int>(o.padding_fraction_ * std::max(width, height)));
-    const cv::Rect box =
-            cv::Rect(left - pad, top - pad, width + 2 * pad + 1, height + 2 * pad + 1) &
-            cv::Rect({}, gray.size());
+    const cv::Rect box = square_tag::padded_region(ink_box, pad, {{}, gray.size()});
     const auto end = box.br();
     // Non-ink guide samples outside the crop already disprove a flat exterior.
-    if (foreign_right >= 0 && (foreign_left < box.x || foreign_right >= end.x ||
-                               foreign_top < box.y || foreign_bottom >= end.y))
+    const auto foreign_box = foreign.rect();
+    if ((foreign_box & box) != foreign_box)
         return {};
     // Check all pixels outside the proposed crop. A small marker may fall between
     // guide samples even when the dominant print is clearly visible.

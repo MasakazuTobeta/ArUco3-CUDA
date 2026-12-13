@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_boundary_search.hpp"
 #include "cpu_video_sampling.hpp"
+#include "square_tag_geometry.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -135,8 +136,7 @@ bool CpuBoundarySearch::detect(const cv::Mat& image, int guide_side, CpuResult& 
         return false;
     const float sx = float(image.cols) / guide_.cols, sy = float(image.rows) / guide_.rows;
     for (auto& tag : tags_)
-        for (auto& p : tag.corners_px_)
-            p = {(p.x + .5F) * sx - .5F, (p.y + .5F) * sy - .5F};
+        tag.corners_px_ = square_tag::source_quad(tag.corners_px_, {sx, sy});
     border_.align_visible(image, tags_);
     for (const auto& tag : tags_) {
         result.ids_.push_back(tag.id_);

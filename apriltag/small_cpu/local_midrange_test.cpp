@@ -54,8 +54,8 @@ void check_mask(CoarseMask& workspace, const cv::Mat& gray, const ComponentConfi
 }
 
 void check_dimensions_and_rounding() {
-    constexpr std::array<int, 17> kWidths{1,  2,  3,  5,  7,  15, 16, 17, 31,
-                                          32, 33, 34, 63, 64, 65, 67, 131};
+    constexpr std::array<int, 20> kWidths{1,  2,  3,  5,  7,  15, 16, 17, 31, 32,
+                                          33, 34, 47, 48, 49, 63, 64, 65, 67, 131};
     CoarseMask workspace;
     cv::RNG random(0x634232U);
     ComponentConfig config;
@@ -120,6 +120,49 @@ void check_all_extrema() {
     }
 }
 
+void check_fixed_sampled_masks() {
+    CoarseMask workspace;
+    ComponentConfig config;
+    cv::RNG random(0x76328U);
+    for (const int stride : {2, 3}) {
+        config.sample_stride_px_ = stride;
+        for (const int width : {31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 129}) {
+            cv::Mat storage(21, width + 7, CV_8U);
+            random.fill(storage, cv::RNG::UNIFORM, 0, 256);
+            const cv::Mat gray = storage(cv::Rect(3, 2, width, 16));
+            const auto samples = sampled_oracle(gray, stride);
+            for (const int level : {0, 1, 127, 128, 254, 255}) {
+                config.threshold_ = level;
+                cv::Mat expected;
+                cv::compare(samples, level, expected, cv::CMP_LE);
+                if (cv::countNonZero(expected != workspace.build_components(gray, config)))
+                    throw std::runtime_error("Fixed sampled mask differs at a pitched boundary");
+            }
+        }
+    }
+}
+
+void check_isolated_extrema() {
+    const cv::Mat storage(23, 71, CV_8U, cv::Scalar(0));
+    const cv::Mat crop = storage(cv::Rect(8, 5, 49, 13));
+    cv::RNG random(0x573e2eU);
+    random.fill(crop, cv::RNG::UNIFORM, 30, 225);
+    const cv::Mat expected_input = storage.clone();
+    const cv::Mat isolated = crop.clone();
+    for (int side : {3, 12}) {
+        const auto kernel = cv::getStructuringElement(cv::MORPH_RECT, {side, side});
+        const cv::Point anchor(side == 3 ? -1 : 4, side == 3 ? -1 : 4);
+        cv::Mat low, high, expected_low, expected_high;
+        cv::erode(isolated, expected_low, kernel, anchor);
+        cv::dilate(isolated, expected_high, kernel, anchor);
+        aruco3cuda::square_tag::local_gray_extrema(crop, kernel, anchor, low, high);
+        if (cv::countNonZero(low != expected_low) || cv::countNonZero(high != expected_high))
+            throw std::runtime_error("ROI extrema differ from the isolated input");
+    }
+    if (cv::countNonZero(storage != expected_input))
+        throw std::runtime_error("ROI extrema changed the input storage");
+}
+
 void check_other_windows() {
     CoarseMask workspace;
     ComponentConfig config;
@@ -141,4 +184,6 @@ int main() {
     check_short_images();
     check_all_extrema();
     check_other_windows();
+    check_isolated_extrema();
+    check_fixed_sampled_masks();
 }

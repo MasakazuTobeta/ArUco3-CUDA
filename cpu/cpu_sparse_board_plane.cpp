@@ -331,9 +331,7 @@ bool CpuSparseBoardSearch::read_plane_candidate(const cv::Mat& gray,
         if (decoded.id < 0 && tag::try_fit_sharp_border(gray, corners))
             decoded = tag::decode(gray, corners, 23, 9, 2);
         if (decoded.id >= 0) {
-            apriltag_small_cpu::Detection detection{decoded.id, {}, decoded.distance};
-            for (int i = 0; i < 4; ++i)
-                detection.corners_px_[i] = corners[(i + 4 - decoded.rotation) % 4];
+            auto detection = tag::ordered_detection(corners, decoded);
             if (tag::try_fit_sharp_border(gray, detection.corners_px_) ||
                 tag::align_decoded_grid(gray, detection)) {
                 found.ids_.push_back(detection.id_);

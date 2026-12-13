@@ -3,11 +3,12 @@
 
 #include "cpu_exposure_bracket.hpp"
 #include "grid_alignment.hpp"
+#include "luma_distribution.hpp"
+#include "square_tag_geometry.hpp"
 
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
-#include <array>
 #include <stdexcept>
 
 namespace aruco3cuda::cpu::detail {
@@ -25,15 +26,6 @@ std::size_t matching_observation(const CpuResult& result, int id, const Corners&
     return result.ids_.size();
 }
 
-int percentile(const std::array<int, 256>& counts, int rank) {
-    int sum = 0;
-    for (int i = 0; i < 256; ++i) {
-        sum += counts[i];
-        if (sum >= rank)
-            return i;
-    }
-    return 255;
-}
 }  // namespace
 
 CpuContrastRegionSearch::CpuContrastRegionSearch(const CpuContrastRegionOptions& options)
@@ -63,7 +55,7 @@ bool CpuContrastRegionSearch::find_field(const cv::Mat& gray, int& dark, int& br
     const int step = this->options_.sample_step_px_;
     const cv::Size size{(gray.cols + step - 1) / step, (gray.rows + step - 1) / step};
     cv::resize(gray, this->guide_, size, 0, 0, cv::INTER_NEAREST);
-    std::array<int, 256> counts{};
+    apriltag_small_cpu::detail::LumaDistribution::Bins counts{};
     for (int y = 0; y < size.height; ++y) {
         const auto* row = this->guide_.ptr<uchar>(y);
         for (int x = 0; x < size.width; ++x)
@@ -71,8 +63,9 @@ bool CpuContrastRegionSearch::find_field(const cv::Mat& gray, int& dark, int& br
     }
     const int tail = std::max(1, static_cast<int>(static_cast<std::int64_t>(size.area()) *
                                                   this->options_.background_tail_percent_ / 100));
-    const int low = percentile(counts, tail);
-    const int high = percentile(counts, size.area() - tail + 1);
+    const apriltag_small_cpu::detail::LumaDistribution luma(counts);
+    const int low = luma.level_at_rank(tail);
+    const int high = luma.level_at_rank(luma.total() - tail + 1);
     dark = low - this->options_.excursion_levels_;
     bright = high + this->options_.excursion_levels_;
     return low >= this->options_.minimum_background_luma_ &&
@@ -93,9 +86,9 @@ bool CpuContrastRegionSearch::read_region(const cv::Mat& gray, const cv::Rect& b
         return false;
     const int step = this->options_.sample_step_px_;
     const int pad = step * this->options_.padding_samples_;
-    cv::Rect source{box.x * step - pad, box.y * step - pad, box.width * step + 2 * pad,
-                    box.height * step + 2 * pad};
-    source &= cv::Rect({}, gray.size());
+    const auto source = square_tag::padded_region(
+            {box.x * step, box.y * step, box.width * step, box.height * step}, pad,
+            {{}, gray.size()});
     CpuResult markers;
     if (this->detector_.detect(gray(source), &markers) != Status::kOk)
         return false;
@@ -108,8 +101,8 @@ bool CpuContrastRegionSearch::read_region(const cv::Mat& gray, const cv::Rect& b
         auto& corners = markers.corners_[i];
         for (auto& corner : corners)
             corner += cv::Point2f(source.tl());
-        auto footprint = cv::boundingRect(corners);
-        footprints.push_back(footprint + cv::Size(2 * step, 2 * step) - cv::Point(step, step));
+        footprints.push_back(
+                square_tag::padded_region(cv::boundingRect(corners), step, {{}, gray.size()}));
         if (matching_observation(this->pending_, markers.ids_[i], corners) ==
             this->pending_.ids_.size()) {
             this->pending_.ids_.push_back(markers.ids_[i]);

@@ -18,6 +18,11 @@ Usage:
 """
 import re, sys, pathlib
 
+# Private CPU helpers live beside the experimental API headers. A leading
+# file-level Doxygen marker identifies the helpers without weakening the checks
+# on unmarked headers or on the installed headers under include/.
+CPU_INTERNAL_HEADER = re.compile(r"\A(?://[^\n]*\n|\n)*/// @file\n/// @internal\n")
+
 # The targets are discovered automatically. A hand-maintained list would leave a
 # newly added header out of the check, so missing documentation would still pass.
 HEADER_ROOTS = ["include", "reference", "tools", "bench", "src", "hybrid", "examples", "cpu"]
@@ -77,10 +82,15 @@ def params_of(sig):
     return names
 
 problems = []
+checked_headers = 0
 for path in HEADERS:
     f = pathlib.Path(path)
     if not f.exists(): continue
-    lines = f.read_text().splitlines()
+    source = f.read_text()
+    if f.parts[0] == "cpu" and CPU_INTERNAL_HEADER.match(source):
+        continue
+    checked_headers += 1
+    lines = source.splitlines()
     in_private = False
     # If the class doc states "applies to all public member functions", treat those
     # items as already satisfied for each member function.
@@ -145,7 +155,7 @@ for path in HEADERS:
         if "Example output" not in doc: missing.append("Example output")
         if missing: problems.append((path, i + 1, name, missing))
 
-print(f"checking {len(HEADERS)} headers")
+print(f"checking {checked_headers} headers")
 cur = None
 for path, line, name, missing in problems:
     if path != cur:

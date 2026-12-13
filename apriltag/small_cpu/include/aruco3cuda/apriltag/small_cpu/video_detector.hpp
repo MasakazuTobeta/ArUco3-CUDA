@@ -117,7 +117,7 @@ struct LockedWideConfig {
     int maximum_unexplained_px_ = 24;
     /// Legacy outline-search limit, retained for configuration compatibility.
     float minimum_outline_area_px2_ = 110.F;
-    /// Retained for configuration compatibility with the former optical fit.
+    /// Maximum short-side length for a twofold regional corner refit.
     float optical_short_side_px_ = 19.F;
     float maximum_opposite_side_ratio_ = 1.18F;
     /// Retained for configuration compatibility with the former optical fit.
@@ -147,18 +147,18 @@ struct CameraPrintConfig {
     int maximum_midtone_per_mille_ = 800;
     int dim_maximum_luma_ = 40;
     int dim_minimum_luma_span_ = 12;
+    /// Legacy search switch size retained for compatibility.
     int native_entry_side_px_ = 48;
     int native_exit_side_px_ = 128;
     std::size_t maximum_sparse_tags_ = 16;
-    /// Frames without a reliable translation needed before skipping ordinary discovery.
-    /// Zero always allows the camera result to replace ordinary discovery.
+    /// Legacy translation history retained for compatibility.
     int minimum_displaced_frames_ = 2;
-    /// Established camera acquisition survives up to this many aligned frames.
+    /// Legacy aligned-frame limit retained for compatibility.
     int maximum_aligned_frames_ = 4;
-    /// Darker row-band retry for small prints. Zero disables the retry.
+    /// Legacy darker row-band threshold retained for compatibility.
     int secondary_band_threshold_ = 96;
     int secondary_band_stride_px_ = 6;
-    /// Admit the darker pass when a decoded seed has an edge at most this long.
+    /// Legacy darker-pass seed limit retained for compatibility.
     int secondary_band_seed_side_px_ = 12;
 };
 
@@ -342,7 +342,8 @@ struct VideoConfig {
     std::optional<GradientReferenceConfig> gradient_reference_{GradientReferenceConfig{}};
     /// Legacy compact-print limits. The detector validates them for compatibility.
     std::optional<CompactPrintConfig> compact_prints_{CompactPrintConfig{}};
-    /// Legacy camera-specific limits. The detector validates them for compatibility.
+    /// Recheck sparse, textured views with shared source-image exposure masks.
+    /// Reset this option to disable the extra search.
     std::optional<CameraPrintConfig> camera_prints_ = CameraPrintConfig{};
     /// A disengaged option uses ordinary acquisition on every view.
     std::optional<ReturningViewConfig> returning_views_ = ReturningViewConfig{};

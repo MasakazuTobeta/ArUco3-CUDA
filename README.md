@@ -113,18 +113,24 @@ On camera cuts the project was faster in 217/217 pairs and recovered 286/292 lab
 
 #### CPU benchmark
 
-The December 13 experimental `tag36h11` checkpoint used one pinned core on
-seven hosts. NAPA 0.6.1 had higher ordered-video throughput on both inputs
-on every host. The benchmarked source is `9b0e4dc`.
+Median detector-call FPS on one pinned CPU core per host. The inputs are 720p
+camera cuts and fixed 4K video. Single image uses the full-frame detector.
+No history resets video state before each frame. Ordered resets it before
+each traversal. NAPA 0.6.1 uses a 22 px minimum tag side.
 
-| DGX Spark input | OpenCV FPS | Single-image FPS | Video without history FPS | Ordered-video FPS | NAPA FPS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 720p camera cuts | 5.6 | 1,167.6 | 1,365.7 | 3,650.6 | 5,816.2 |
-| Locked 4K | 2.1 | 78.3 | 66.1 | 283.5 | 399.0 |
+| CPU host | 720p NAPA | 720p single image | 720p no history | 720p ordered | 4K NAPA | 4K single image | 4K no history | 4K ordered |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DGX Spark | 5,897.2 | 2,136.9 | 1,899.3 | 6,016.9 | 406.1 | 210.0 | 110.3 | 1,044.6 |
+| Jetson Orin NX | 1,732.8 | 704.2 | 577.9 | 1,667.0 | 128.4 | 70.5 | 37.6 | 305.5 |
+| Jetson AGX Orin | 1,860.5 | 778.3 | 631.4 | 1,766.2 | 139.6 | 77.0 | 40.8 | 328.8 |
+| Jetson AGX Thor | 3,154.7 | 1,243.7 | 1,015.2 | 3,203.0 | 237.6 | 116.5 | 68.0 | 602.0 |
+| Xeon w7-3565X | 4,293.3 | 1,333.4 | 1,463.9 | 4,291.8 | 287.3 | 136.4 | 89.9 | 709.3 |
+| Core i9-12900KS | 5,231.8 | 1,475.6 | 1,705.7 | 5,205.7 | 340.7 | 145.2 | 99.0 | 935.9 |
+| Core Ultra 7 265 | 5,744.6 | 1,596.3 | 1,877.8 | 5,565.8 | 378.4 | 152.5 | 103.5 | 978.5 |
 
-Ordered video recovered 286/292 labels on camera cuts and 120/120 on locked
-4K. On the FRC and photographic field sets it recovered 167/264 labels.
-[Seven-host results, paired baseline and detection accuracy](Benchmark.md#results)
+Ordered detection recovered 286/292 labels at 720p and 120/120 at 4K.
+Ordered FPS exceeded NAPA on 2/7 hosts at 720p and 7/7 at 4K.
+[Latency and accuracy](Benchmark.md#results)
 
 #### CUDA
 

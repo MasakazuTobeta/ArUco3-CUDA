@@ -19,10 +19,19 @@ each region in the current image. An unread region or unexplained
 changes outside verified prints return control to the ordinary detector. A cut, size
 change, reset, or reference age limit discards the empty frame.
 
-Each changed region uses the ordinary native detector. A payload reread
-and a check for unexplained pixel changes decide whether to accept the
-regional results or search the full frame. The former outline and
-optical-fit settings remain range-checked for configuration compatibility.
+Each changed region uses the ordinary native detector. If it finds no tag,
+the reader reruns the detector at twice the crop resolution. It can also
+refit a verified small tag on a larger sampling grid when the result
+strengthens the signed transitions between cells. Limit the RMS corner motion
+to one module so a locally biased corner can move within the joint budget.
+A payload reread at the original resolution checks the oriented word.
+After a successful locked-frame search, a small verified tag can receive
+a final corner update from its projected cell coverage, measured blur in
+each image axis, and local illumination. Publish the update only when it
+reduces the pixel residual and preserves the oriented word within its
+existing bit-correction budget. Unexplained pixel changes trigger
+full-frame search. The outline area and optical
+hypothesis limits remain range-checked for configuration compatibility.
 
 ## Goals
 

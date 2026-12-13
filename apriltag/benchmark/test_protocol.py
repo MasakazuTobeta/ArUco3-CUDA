@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import compare_napa_cpu
 import run_sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evaluation"))
@@ -92,6 +93,34 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(score.load_observations(path, {"frame"}, self.digest), {"frame": []})
         with self.assertRaisesRegex(ValueError, "legacy run manifest mismatch"):
             score.load_observations(path, {"frame"}, "different", allow_unbound=True)
+
+    def test_reference_absence_is_distinct_from_a_confirmed_negative(self):
+        self.assertFalse(score.has_reference_labels([{"name": "frame"}]))
+        self.assertTrue(score.has_reference_labels([{"name": "frame", "markers": []}]))
+        for scene in ({"markers": None}, {"markers": [], "partial_markers": None},
+                      {"partial_markers": []}, {"markers": [], "label_status": "unannotated"}):
+            with self.subTest(scene=scene), self.assertRaises(ValueError):
+                score.has_reference_labels([{"name": "frame", **scene}])
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            score.has_reference_labels([{"name": "one"}, {"name": "two", "markers": []}])
+
+    def test_benchmark_rejects_unreviewed_input_before_launching_detectors(self):
+        original = self.manifest.read_text()
+        argv = ["compare_napa_cpu", str(self.manifest), "--native", "unused",
+                "--scorer", "unused", "--stride", "0", "--out", str(self.out)]
+        for scene, status in (({"markers": None}, None), ({"markers": []}, "unannotated"),
+                              ({"markers": [], "partial_markers": None}, None)):
+            manifest = json.loads(original)
+            manifest["scenes"][0].update(scene)
+            manifest["label_status"] = status
+            self.manifest.write_text(json.dumps(manifest))
+            with self.subTest(scene=scene, status=status), mock.patch.object(sys, "argv", argv):
+                with mock.patch.object(subprocess, "check_output") as run, mock.patch("sys.stderr"):
+                    with self.assertRaises(SystemExit) as failure:
+                        compare_napa_cpu.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    run.assert_not_called()
+                    self.assertFalse(self.out.exists())
 
     def test_duplicate_missing_and_mixed_rows(self):
         path = self.root / "observations.jsonl"

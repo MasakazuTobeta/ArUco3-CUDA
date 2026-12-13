@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../../cpu/square_tag_midrange.hpp"
 #include "aruco3cuda/apriltag/small_cpu/detector.hpp"
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
-
-// Threshold used by the fixed or exposure-adjusted component route.
-int component_threshold(const cv::Mat& gray, const ComponentConfig& config);
 
 class CoarseMask {
 public:
@@ -18,12 +16,12 @@ public:
 
     const cv::Mat& build_components(const cv::Mat& gray, const ComponentConfig& config);
 
+    static int component_threshold(const cv::Mat& gray, const ComponentConfig& config);
+
 private:
     void threshold_tiles(const CoarseConfig& config, cv::Point* sample_origin);
 
-    cv::Mat local_kernel_;
-    cv::Mat local_high_;
-    cv::Mat local_low_;
+    square_tag::LocalMidrangeMask local_mask_;
     cv::Mat sampled_;
     cv::Mat binary_;
     cv::Mat eroded_;

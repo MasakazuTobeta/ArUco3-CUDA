@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "noisy_print_search.hpp"
 
+#include "../../cpu/square_tag_contour.hpp"
+
 #include "grid_alignment.hpp"
 #include "guide_average.hpp"
 #include "isolated_ink.hpp"
@@ -211,8 +213,7 @@ std::vector<ConfirmedFootprint> confirmed_footprints(const std::vector<Detection
 
 bool make_candidate_outline(const std::vector<cv::Point>& contour, cv::Size size,
                             std::vector<cv::Point>& polygon) {
-    cv::approxPolyDP(contour, polygon, .035 * cv::arcLength(contour, true), true);
-    if (polygon.size() != 4 || !cv::isContourConvex(polygon))
+    if (!square_tag::fit_convex_quad(contour, .035 * cv::arcLength(contour, true), false, polygon))
         return false;
     for (auto& point : polygon)
         point = {decoder_coordinate(point.x, size.width), decoder_coordinate(point.y, size.height)};

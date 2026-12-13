@@ -37,10 +37,6 @@ bool noisy_guide(const cv::Mat& gray, int delta, int per_mille) {
     return false;
 }
 
-cv::Rect expand(cv::Rect bounds, int pad, cv::Size size) {
-    return (bounds + cv::Size(2 * pad, 2 * pad) - cv::Point(pad, pad)) & cv::Rect({}, size);
-}
-
 bool refine(const cv::Mat& gray, Detection& tag) {
     if (try_align_curved_grid(gray, tag))
         return true;
@@ -191,7 +187,7 @@ bool read_source_quad(const cv::Mat& gray, Quad q, Detection& tag, int ring, flo
     // A noisy thumbnail can shift the seed enough to cross a native payload cell.
     if (code.id < 0 && faint_radius &&
         (!require_outline || code.supported ||
-         sample_payload(gray, q, 18, contrast * .65F).ring_supported)) {
+         supports_payload_border(gray, q, 18, contrast * .65F))) {
         Quad fit;
         if (fit_faint_border(gray, q, faint_radius, contrast, fit, spread)) {
             q = fit;
@@ -204,25 +200,18 @@ bool read_source_quad(const cv::Mat& gray, Quad q, Detection& tag, int ring, flo
     tag = ordered_detection(q, code);
     return true;
 }
-void map_guide_quad(Quad& quad, Point scale) {
-    for (auto& p : quad)
-        p = {(p.x + .5F) * scale.x - .5F, (p.y + .5F) * scale.y - .5F};
-}
-
 bool read_quad(const cv::Mat& gray, const std::vector<cv::Point>& contour, const cv::Rect& box,
-               OutlineHull& builder, cv::Point2f scale, Detection& tag, int ring = 20,
+               InkOutline& outline, cv::Point2f scale, Detection& tag, int ring = 20,
                float contrast = 12, int corrections = 3, int faint_radius = 0,
                bool require_outline = false) {
-    std::vector<cv::Point> hull, polygon;
-    builder.build(contour, box, hull);
-    cv::approxPolyDP(hull, polygon, .025 * cv::arcLength(hull, true), true);
-    if (polygon.size() != 4)
+    std::vector<cv::Point> polygon;
+    if (!outline.approximate<4>(contour, box, polygon))
         return false;
     if (cv::contourArea(polygon, true) < 0)
         std::reverse(polygon.begin(), polygon.end());
     Quad q;
     std::copy(polygon.begin(), polygon.end(), q.begin());
-    map_guide_quad(q, scale);
+    q = square_tag::source_quad(q, scale);
     return read_source_quad(gray, q, tag, ring, contrast, corrections, faint_radius,
                             require_outline, 1);
 }
@@ -245,7 +234,7 @@ bool read_faint_rectangle(const cv::Mat& gray, const std::vector<cv::Point>& con
     // by several native pixels, enough to sample the adjacent payload cell.
     Quad q;
     rect.points(q.data());
-    map_guide_quad(q, scale);
+    q = square_tag::source_quad(q, scale);
     if (cross(q[1] - q[0], q[2] - q[0]) < 0)
         std::reverse(q.begin(), q.end());
     return read_source_quad(gray, q, tag, 26, settings.faint_decode_contrast_, 1, radius, true, 2);
@@ -256,7 +245,8 @@ bool has_unexplained_ink(const cv::Mat& gray, int difference, const std::vector<
     const int step = std::max(3, std::min(gray.rows, gray.cols) / 64);
     std::vector<cv::Rect> covered;
     for (const auto& tag : tags)
-        covered.push_back(expand(cv::boundingRect(tag.corners_px_), step, gray.size()));
+        covered.push_back(square_tag::padded_region(cv::boundingRect(tag.corners_px_), step,
+                                                    {{}, gray.size()}));
     int evidence = 0;
     for (int y = step; y + step < gray.rows; y += step) {
         const auto* above = gray.ptr<std::uint8_t>(y - step);
@@ -424,9 +414,10 @@ struct FaintSearch {
     FaintGuide mode_;
     const std::vector<Detection>* explained_;
     cv::Mat &guide_, &mask_, &variation_;
+    std::vector<std::uint64_t>& local_words_;
     std::vector<std::uint8_t>& obscured_columns_;
     aruco3cuda::cpu::detail::ContourScanner& guide_contours_;
-    OutlineHull& outline_hull_;
+    InkOutline& outline_;
     const bool sparse_ = mode_ == FaintGuide::sparse;
     const bool predetermined_ = sparse_ || explained_;
     const int side_ =
@@ -479,15 +470,25 @@ struct FaintSearch {
     int local_difference() const {
         return this->settings_.faint_background_difference_ + (this->sparse_ ? 0 : 1);
     }
+    void local_outlines() {
+        // The inner edge of the rail can survive even if structured texture joins its exterior.
+        const int window = this->settings_.faint_background_window_;
+        const int difference = this->local_difference();
+        if (try_packed_local_ink_mask(this->guide_, window, difference, this->variation_,
+                                      this->local_words_)) {
+            find_packed_guide_contours(this->guide_.size(), this->local_words_,
+                                       this->guide_contours_, this->contours_);
+            return;
+        }
+        local_ink_mask(this->guide_, window, difference, this->variation_, this->mask_);
+        find_guide_contours(this->mask_, this->guide_contours_, this->contours_);
+    }
     bool fallback(bool needs_fallback, bool local_search) {
         if (local_search) {
             if (!this->predetermined_ && use_center_average()) {
                 sample_area4(this->gray_, this->guide_);
             }
-            // The inner edge of the rail can survive even if structured texture joins its exterior.
-            local_ink_mask(this->guide_, this->settings_.faint_background_window_,
-                           local_difference(), this->variation_, this->mask_);
-            find_guide_contours(this->mask_, this->guide_contours_, this->contours_);
+            this->local_outlines();
         } else if (needs_fallback) {
             cv::medianBlur(this->guide_, this->variation_, 3);
             if (!outlines(this->variation_))
@@ -510,7 +511,7 @@ struct FaintSearch {
     bool decode(const std::vector<cv::Point>& contour, const cv::Rect& box, Point factor,
                 bool local_search, Detection& tag) {
         const int radius = std::max(3, cvCeil(1.5F * std::max(factor.x, factor.y)));
-        if (!read_quad(this->gray_, contour, box, this->outline_hull_, factor, tag, 26,
+        if (!read_quad(this->gray_, contour, box, this->outline_, factor, tag, 26,
                        this->settings_.faint_decode_contrast_, 1, radius, local_search) &&
             !(this->sparse_ && read_faint_rectangle(this->gray_, contour, box, factor,
                                                     this->settings_, radius, tag)))
@@ -569,9 +570,10 @@ std::vector<Detection> IsolatedInk::find_faint(const cv::Mat& gray, const VideoC
                        this->guide_,
                        this->mask_,
                        this->variation_,
+                       this->local_words_,
                        this->obscured_columns_,
                        this->guide_contours_,
-                       this->outline_hull_};
+                       this->outline_};
     if (!search.valid_size())
         return {};
     return search.run(used_local_mean, shared_area);
@@ -715,9 +717,10 @@ bool IsolatedInk::read_isolated(const cv::Mat& gray,
         const auto box = cv::boundingRect(contour);
         if (!valid_isolated_box(box, guide_))
             return false;
-        variation_(expand(box, 2 + std::max(box.width, box.height) / 5, guide_.size())).setTo(0);
+        const int pad = 2 + std::max(box.width, box.height) / 5;
+        variation_(square_tag::padded_region(box, pad, {{}, guide_.size()})).setTo(0);
         Detection candidate;
-        if (!read_quad(gray, contour, box, this->outline_hull_, scale, candidate))
+        if (!read_quad(gray, contour, box, this->outline_, scale, candidate))
             return false;
         refine(gray, candidate);
         confirmed.push_back(candidate);

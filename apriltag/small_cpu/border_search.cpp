@@ -19,6 +19,7 @@ namespace {
 using aruco3cuda::MarkerCode;
 using aruco3cuda::generated::kDictApriltag36h11Table;
 using Result = Detection;
+using square_tag::Plane;
 constexpr int kMaximumContourTop = 7;
 struct Check {
     int index = -1, errors = 100;
@@ -81,29 +82,18 @@ private:
 
     static bool read_ring(const cv::Mat& gray, const Projection& p, const BorderConfig& config,
                           Plane& dark, Plane& light) {
-        std::array<std::array<LumaSample, 32>, 2> ring;
+        square_tag::BorderRing ring;
         int positive = 0, visible = 0;
-        for (int i = 0; i < 8; ++i) {
-            const float t = (i + .5F) / 8;
-            for (int s = 0; s < 4; ++s) {
-                for (int c = 0; c < 2; ++c)
-                    ring[c][i * 4 + s] = ring_sample(gray, p, s, t, c ? -.0625F : .0625F);
-                const float a = ring[0][4 * i + s].intensity, b = ring[1][4 * i + s].intensity;
-                if (a >= 0 && b >= 0) {
-                    ++visible;
-                    positive += b - a >= 12;
-                }
+        const auto accumulate = [&](int, float black, float white) {
+            if (black >= 0 && white >= 0) {
+                ++visible;
+                positive += white - black >= 12;
             }
-        }
-        if (positive < config.minimum_ring_support_ || positive * 5 < visible * 3)
-            return false;
-        return fit_ring_planes(ring, dark, light);
-    }
-
-    static bool fit_ring_planes(const std::array<std::array<LumaSample, 32>, 2>& ring, Plane& dark,
-                                Plane& light) {
-        return fit_plane(ring[0], dark) && fit_plane(ring[1], light) &&
-               !(light.center - dark.center < 16);
+            return true;
+        };
+        square_tag::sample_border_ring(gray, p, .0625F, ring, accumulate);
+        return positive >= config.minimum_ring_support_ && positive * 5 >= visible * 3 &&
+               square_tag::fit_border_planes(ring, 16.F, dark, light);
     }
 };
 

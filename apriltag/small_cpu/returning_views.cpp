@@ -7,6 +7,7 @@
 #include "cpu_returning_view_guide.hpp"
 #include "grid_alignment.hpp"
 #include "guide_average.hpp"
+#include "square_tag_geometry.hpp"
 #include "tag_codebook.hpp"
 
 #include <algorithm>
@@ -33,11 +34,14 @@ public:
         if (slot < 0)
             return;
         auto& entry = slots_[slot];
-        if (entry.gen != gen || entry.image.size() != gray.size()) {
-            gray.copyTo(entry.image);
+        if (entry.gen != gen || entry.size_ != gray.size()) {
+            entry.size_ = {};
+            if (!this->guide_proves_native_change())
+                gray.copyTo(entry.image);
             average_gray4x4(gray, entry.guide);
             entry.gen = gen;
             entry.empty = empty;
+            entry.size_ = gray.size();
         }
     }
     void append(const cv::Mat& gray, int slot, std::uint64_t gen, std::vector<Detection>& tags) {
@@ -57,15 +61,27 @@ public:
     }
 
 private:
+    static constexpr int kGuideCellPx = 4;
+    static constexpr int kRegionPaddingPx = 14;
+    static_assert(kRegionPaddingPx >= kGuideCellPx);
+
     struct View {
         cv::Mat image, guide;
+        cv::Size size_;
         std::uint64_t gen = 0;
         bool empty = false;
     };
 
     bool matches_reference(cv::Size size, int slot, std::uint64_t gen) const {
-        return slot >= 0 && this->slots_[slot].gen == gen &&
-               this->slots_[slot].image.size() == size;
+        return slot >= 0 && this->slots_[slot].gen == gen && this->slots_[slot].size_ == size;
+    }
+
+    bool guide_proves_native_change() const {
+        // A positive median output has a threshold witness at most one guide
+        // cell away. The padded crop contains that entire source block.
+        // Rounding two block means can add at most one level to an integer
+        // bound on their native pixel differences.
+        return this->options_.guide_change_levels_ > this->options_.native_change_levels_;
     }
 
     bool read_changed_guides(const cv::Mat& gray, const View& reference,
@@ -85,9 +101,9 @@ private:
             const auto box = cv::boundingRect(contour);
             if (std::min(box.width, box.height) < 4 || std::max(box.width, box.height) > 36)
                 continue;
-            auto area = cv::Rect(box.x * 4 - 14, box.y * 4 - 14, box.width * 4 + 28,
-                                 box.height * 4 + 28) &
-                        cv::Rect({}, gray.size());
+            const cv::Rect source(box.tl() * kGuideCellPx, box.size() * kGuideCellPx);
+            const auto area =
+                    square_tag::padded_region(source, kRegionPaddingPx, cv::Rect({}, gray.size()));
             if (std::any_of(tags.begin(), tags.begin() + known_count, [&](const auto& t) {
                     auto b = cv::boundingRect(t.corners_px_);
                     return (b & area).area() > .65 * std::min(b.area(), area.area());
@@ -100,8 +116,9 @@ private:
 
     void find_in_region(const cv::Mat& gray, const cv::Mat& reference, cv::Rect area,
                         std::vector<Detection>& tags) {
-        if (cv::norm(gray(area), reference(area), cv::NORM_INF) >
-            this->options_.native_change_levels_)
+        if (this->guide_proves_native_change() ||
+            cv::norm(gray(area), reference(area), cv::NORM_INF) >
+                    this->options_.native_change_levels_)
             append_distinct_prints(tags, detect_region(this->reader_, gray, area));
     }
 

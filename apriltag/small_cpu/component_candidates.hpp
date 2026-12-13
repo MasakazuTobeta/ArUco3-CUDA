@@ -16,6 +16,19 @@ struct SupplementalComponents {
     std::vector<std::vector<cv::Point>> polygons_;
 };
 
+class CoarseMask;
+
+struct ComponentBounds {
+    std::vector<cv::Rect>* roots_ = nullptr;
+    const cv::Rect* enclosure_ = nullptr;
+
+    bool accept(cv::Rect bounds) const {
+        if (this->roots_)
+            this->roots_->push_back(bounds);
+        return !this->enclosure_ || (bounds & *this->enclosure_) == bounds;
+    }
+};
+
 class ComponentCandidates {
 public:
     // Input has fewer than 32,768 rows and columns and contains only 0 or 255.
@@ -23,14 +36,18 @@ public:
                  std::vector<std::vector<cv::Point>>& candidates,
                  SupplementalComponents* supplemental = nullptr);
 
-    // Use the stride-two center samples of the visible Gray8 input directly.
-    void extract_native_stride2(const cv::Mat& gray, int threshold, const ComponentConfig& config,
-                                std::vector<std::vector<cv::Point>>& candidates);
+    // Acquire ordered component polygons on the configured sample grid.
+    void extract_sampled(const cv::Mat& gray, const ComponentConfig& config, CoarseMask& mask,
+                         std::vector<std::vector<cv::Point>>& candidates);
 
-    // Select the native threshold path only on hosts with a supported implementation.
-    static bool native_stride2_available(int width);
+    // Pack fixed-threshold samples on hosts with a supported implementation.
     static bool pack_trace_samples(const cv::Mat& gray, int threshold, int stride,
                                    std::vector<std::uint64_t>& packed);
+
+    // Share one stride-four sample grid between two increasing thresholds.
+    static bool pack_exposure_pair(const cv::Mat& gray, int low, int high,
+                                   std::vector<std::uint64_t>& first,
+                                   std::vector<std::uint64_t>& second);
 
     // Threshold and erode by a five-pixel cross on the visible ROI, then emit runs.
     void extract_dark_cross(const cv::Mat& gray, int threshold, const ComponentConfig& config,
@@ -38,16 +55,19 @@ public:
 
     // A row of Gray8 mask positions encoded as consecutive low-to-high bits.
     // The unused high bits of every partial word are zero.
+    // Each published candidate has four vertices.
     void extract_packed(cv::Size size, const std::vector<std::uint64_t>& bits,
                         const ComponentConfig& config,
                         std::vector<std::vector<cv::Point>>& candidates,
-                        SupplementalComponents* supplemental);
+                        SupplementalComponents* supplemental,
+                        const ComponentBounds* bounds = nullptr);
 
 private:
     void extract_impl(cv::Size size, const cv::Mat& mask, const std::uint64_t* bits,
                       const ComponentConfig& config,
                       std::vector<std::vector<cv::Point>>& candidates,
-                      SupplementalComponents* supplemental);
+                      SupplementalComponents* supplemental,
+                      const ComponentBounds* bounds = nullptr);
 
     struct Run {
         int left_;
@@ -82,7 +102,9 @@ private:
     void submit_run(int x, int end, int y, int& previous, int previous_end);
     static bool accept_stats(const Stats& stats, const ComponentConfig& config,
                              int minimum_box_area, double minimum_fill);
-    int select_envelopes(const ComponentConfig& config, SupplementalComponents* supplemental);
+    void merge_connected_stats();
+    int select_envelopes(const ComponentConfig& config, SupplementalComponents* supplemental,
+                         const ComponentBounds* bounds);
     void build_envelopes(int count);
     bool approximate_hull(double epsilon, int maximum_side, bool supplemental);
     void emit_candidates(int count, const ComponentConfig& config,
