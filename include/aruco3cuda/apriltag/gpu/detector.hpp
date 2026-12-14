@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "aruco3cuda/dictionary.hpp"
+#include "aruco3cuda/video_motion_confidence.hpp"
 
 namespace aruco3cuda::apriltag_gpu {
 
@@ -50,6 +51,7 @@ struct Config {
     int video_region_padding_px_ = 64;  ///< Crop padding around changed pixels, in pixels.
     /// Maximum integer translation, 0–32 pixels; nonzero values require regional search.
     int video_motion_search_radius_px_ = 0;
+    VideoMotionConfidence video_motion_confidence_{};  ///< Acceptance thresholds for translation.
 };
 
 /// One decoded marker with corners ordered clockwise from the canonical top left.

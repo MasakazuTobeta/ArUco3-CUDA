@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "aruco3cuda/video_motion_confidence.hpp"
 #include "square_tag_changed_region.hpp"
 #include "square_tag_projection.cuh"
 
@@ -63,7 +64,8 @@ static __global__ void score_translations(DeviceGrayImage image, DeviceGrayImage
 
 // A candidate must improve over zero displacement and stand apart from
 // distant alternatives. This rejects flat, periodic, and unrelated views.
-static __global__ void select_translation(const int* scores, int radius, FrameTranslation* out) {
+static __global__ void select_translation(const int* scores, int radius,
+                                          VideoMotionConfidence confidence, FrameTranslation* out) {
     constexpr int kIndexBits = 13;  // Holds every candidate in the largest search.
     constexpr int kIndexMask = (1 << kIndexBits) - 1;
     constexpr int kUnranked = 0x7fffffff;
@@ -87,9 +89,12 @@ static __global__ void select_translation(const int* scores, int radius, FrameTr
     const int other = reduce_min(candidates, alternative);
     if (thread == 0) {
         const int zero = scores[radius * side + radius];
-        const bool useful =
-                (dx != 0 || dy != 0) && zero - error >= 2 * kSamples && 4 * error <= 3 * zero;
-        const bool plausible = error <= 12 * kSamples && other - error >= kSamples / 2;
+        const float improvement = static_cast<float>(zero - error);
+        const bool useful = (dx != 0 || dy != 0) && improvement > 0 &&
+                            improvement >= confidence.min_improvement_levels_ * kSamples &&
+                            improvement >= confidence.min_relative_improvement_ * zero;
+        const bool plausible = error <= confidence.max_residual_levels_ * kSamples &&
+                               other - error >= confidence.min_separation_levels_ * kSamples;
         *out = {dx, dy, useful && plausible};
     }
 }

@@ -122,7 +122,8 @@ revalidated. With exact comparison, add
 `--video-region-padding N` sets the crop padding, and `--trace-search` emits
 the search path for each frame. `--video-motion-search-radius N` adds
 an experimental integer-translation search when the ordinary crop exceeds
-the frame area budget.
+the frame area budget. C++ callers can adjust its acceptance thresholds
+through `Config::video_motion_confidence_`.
 [Verification and timing](../../docs/design/square-tag-cuda.md)
 
 ### Workspace and failure checks

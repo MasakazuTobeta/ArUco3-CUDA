@@ -569,6 +569,16 @@ void motion_region_video(const aruco3cuda::DictionaryTable& family) {
     expect(read(SearchPath::kFull).size() == initial.size(),
            "missing shifted history requests a fresh full search");
 
+    config.video_motion_confidence_.min_improvement_levels_ = 255.F;
+    Detector strict(family, image.width_, image.height_, config);
+    present(0, 0);
+    (void)strict.detect(image.device_, image.pitch_, nullptr);
+    present(24, 0);
+    SearchPath path;
+    const auto strict_tags = strict.detect(image.device_, image.pitch_, nullptr, &path);
+    expect(path == SearchPath::kFull && strict_tags.size() == initial.size(),
+           "configured motion confidence can require full discovery");
+
     config.video_motion_search_radius_px_ = 33;
     bool rejected = false;
     try {

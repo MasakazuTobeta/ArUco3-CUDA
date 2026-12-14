@@ -586,9 +586,10 @@ Status VideoFrameChange::check(const ImageViewU8& image, const DeviceDictionary&
 
         // Ordinary local changes use the existing path. Align only when the
         // unshifted difference does not fit inside one crop.
-        status = check_cuda(reference.estimate_translation(
-                                    source, config.video_motion_search_radius_px_, stream),
-                            "FrameChange::estimate_translation", "video.motion", -1, stream);
+        status = check_cuda(
+                reference.estimate_translation(source, config.video_motion_search_radius_px_,
+                                               config.video_motion_confidence_, stream),
+                "FrameChange::estimate_translation", "video.motion", -1, stream);
         if (status != Status::kOk)
             return status;
         status = check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize", "video.motion",

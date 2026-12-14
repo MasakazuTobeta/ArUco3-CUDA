@@ -20,6 +20,30 @@ namespace {
 using aruco3cuda::DetectorConfig;
 using aruco3cuda::Status;
 
+TEST(DetectorConfigTest, validates_video_motion_confidence) {
+    using aruco3cuda::VideoMotionConfidence;
+    for (const auto field : {&VideoMotionConfidence::min_improvement_levels_,
+                             &VideoMotionConfidence::min_relative_improvement_,
+                             &VideoMotionConfidence::max_residual_levels_,
+                             &VideoMotionConfidence::min_separation_levels_}) {
+        DetectorConfig config;
+        auto& value = config.video_motion_confidence_.*field;
+        const float max = field == &VideoMotionConfidence::min_relative_improvement_ ? 1.F : 255.F;
+        for (float boundary : {0.F, max}) {
+            value = boundary;
+            EXPECT_EQ(config.validate(), Status::kOk);
+        }
+        for (float invalid :
+             {-0.125F, max + 0.125F, std::numeric_limits<float>::infinity(),
+              -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+            value = invalid;
+            std::string message;
+            EXPECT_EQ(config.validate(&message), Status::kInvalidConfig);
+            EXPECT_NE(message.find("video_motion_confidence"), std::string::npos);
+        }
+    }
+}
+
 // Nominal: the default configuration is valid.
 TEST(DetectorConfigTest, default_config_is_valid) {
     std::string message = "unchanged";

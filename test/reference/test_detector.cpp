@@ -1019,6 +1019,11 @@ TEST(DetectorTest, ordered_motion_verifies_shifted_guides_and_searches_exposed_s
     ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
     // A motion estimate cannot certify a prior marker that is no longer visible.
     ASSERT_NO_FATAL_FAILURE(submit(removed, false, false, {}));
+
+    config.video_motion_confidence_.min_improvement_levels_ = 255.F;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(moved, false, false, {kMarkerId}));
 }
 
 TEST(DetectorTest, source_payload_recovers_exact_word_and_drops_removed_tag) {

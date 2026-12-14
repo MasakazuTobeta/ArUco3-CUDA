@@ -950,6 +950,7 @@ Detector::Detector(const DictionaryTable& table, int width, int height, Config c
          (config.video_full_search_interval_ == 1 || config.video_max_pixel_delta_ != 0)) ||
         config.video_region_padding_px_ < 0 || config.video_region_padding_px_ > 1024 ||
         config.video_motion_search_radius_px_ < 0 || config.video_motion_search_radius_px_ > 32 ||
+        !config.video_motion_confidence_.valid() ||
         (config.video_motion_search_radius_px_ > 0 &&
          config.video_region_max_area_fraction_ == 0) ||
         config.square_payload_min_ring_matches_ < 1 ||
@@ -1282,7 +1283,8 @@ std::optional<std::vector<Tag>> Detector::Impl::try_motion_region(Image source, 
     if (radius == 0)
         return std::nullopt;
     const square_tag::DeviceGrayImage gray{source.data, source.pitch, source.width, source.height};
-    check(this->frame_change.estimate_translation(gray, radius, stream),
+    check(this->frame_change.estimate_translation(gray, radius,
+                                                  this->config.video_motion_confidence_, stream),
           "AprilTag video motion estimate");
     check(cudaStreamSynchronize(stream), "AprilTag video motion estimate completion");
     const auto shift = this->frame_change.translation();

@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -14,6 +15,63 @@
 namespace {
 using aruco3cuda::square_tag::DeviceGrayImage;
 using aruco3cuda::square_tag::FrameChange;
+
+TEST(VideoFrameChangeTest, translation_uses_configured_confidence_at_score_boundaries) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP();
+    using aruco3cuda::VideoMotionConfidence;
+    using aruco3cuda::square_tag::FrameTranslation;
+    using namespace aruco3cuda::square_tag::frame_translation;
+    constexpr int kRadius = 2;
+    constexpr int kSide = 2 * kRadius + 1;
+    constexpr int kZero = kRadius * kSide + kRadius;
+    constexpr int kWinner = kZero + 1;
+    aruco3cuda::Workspace storage;
+    ASSERT_EQ(storage.ensure_capacity(256, aruco3cuda::MemorySpace::kManaged),
+              aruco3cuda::Status::kOk);
+    void* input = nullptr;
+    void* output = nullptr;
+    ASSERT_EQ(storage.allocate(kSide * kSide * sizeof(int), alignof(int), &input),
+              aruco3cuda::Status::kOk);
+    ASSERT_EQ(storage.allocate(sizeof(FrameTranslation), alignof(FrameTranslation), &output),
+              aruco3cuda::Status::kOk);
+    auto* scores = static_cast<int*>(input);
+    auto* result = static_cast<FrameTranslation*>(output);
+    using Threshold = float VideoMotionConfidence::*;
+    struct Case {
+        int zero;
+        int error;
+        int other;
+        Threshold threshold;
+        float stricter;
+    };
+    const std::array<Case, 4> cases{{
+            {6, 4, 8, &VideoMotionConfidence::min_improvement_levels_, 2.125F},
+            {16, 12, 20, &VideoMotionConfidence::min_relative_improvement_, 0.375F},
+            {20, 12, 24, &VideoMotionConfidence::max_residual_levels_, 11.875F},
+            {20, 10, 20, &VideoMotionConfidence::min_separation_levels_, 0.625F},
+    }};
+    for (const auto& test : cases) {
+        std::fill_n(scores, kSide * kSide, test.other * kSamples);
+        scores[kZero] = test.zero * kSamples;
+        scores[kWinner] = test.error * kSamples;
+        if (test.threshold == &VideoMotionConfidence::min_separation_levels_)
+            scores[0] = test.error * kSamples + kSamples / 2;
+        const auto check = [&](VideoMotionConfidence confidence, bool reliable) {
+            select_translation<<<1, kThreads>>>(scores, kRadius, confidence, result);
+            ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+            EXPECT_EQ(result->x, 1);
+            EXPECT_EQ(result->y, 0);
+            EXPECT_EQ(result->reliable, reliable);
+        };
+        ASSERT_NO_FATAL_FAILURE(check({}, true));
+        VideoMotionConfidence confidence;
+        confidence.*test.threshold = test.stricter;
+        ASSERT_NO_FATAL_FAILURE(check(confidence, false));
+    }
+}
 
 TEST(VideoFrameChangeTest, disjoint_odd_tiles_and_sparse_reference_updates) {
     int devices = 0;
@@ -111,7 +169,7 @@ TEST(VideoFrameChangeTest, translation_matches_visible_overlap_and_marks_exposed
                     b[y * kPitch + x] = a[source_y * kPitch + source_x];
             }
         }
-        ASSERT_EQ(reference.estimate_translation(current, 10, nullptr), cudaSuccess);
+        ASSERT_EQ(reference.estimate_translation(current, 10, {}, nullptr), cudaSuccess);
         ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
         const auto shift = reference.translation();
         EXPECT_TRUE(shift.reliable);
@@ -131,7 +189,7 @@ TEST(VideoFrameChangeTest, translation_matches_visible_overlap_and_marks_exposed
         }
     }
     std::fill_n(b, kBytes, 183);
-    ASSERT_EQ(reference.estimate_translation(current, 10, nullptr), cudaSuccess);
+    ASSERT_EQ(reference.estimate_translation(current, 10, {}, nullptr), cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     EXPECT_FALSE(reference.translation().reliable);
 }

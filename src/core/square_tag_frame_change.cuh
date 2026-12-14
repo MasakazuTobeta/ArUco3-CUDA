@@ -193,7 +193,8 @@ public:
                                cudaMemcpyDeviceToHost, stream);
     }
 
-    cudaError_t estimate_translation(DeviceGrayImage image, int radius, cudaStream_t stream) {
+    cudaError_t estimate_translation(DeviceGrayImage image, int radius,
+                                     VideoMotionConfidence confidence, cudaStream_t stream) {
         using namespace frame_translation;
         this->translation_ready_ = false;
         if (!this->ready() || !this->matches(image) || radius < 1 || radius > kMaximumRadius)
@@ -211,7 +212,7 @@ public:
         error = cudaGetLastError();
         if (error != cudaSuccess)
             return error;
-        select_translation<<<1, kThreads, 0, stream>>>(this->device_scores_, radius,
+        select_translation<<<1, kThreads, 0, stream>>>(this->device_scores_, radius, confidence,
                                                        this->device_translation_);
         error = cudaGetLastError();
         if (error != cudaSuccess)

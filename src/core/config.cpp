@@ -125,6 +125,11 @@ Status DetectorConfig::validate(std::string* out_message) const {
         set_conflict_message(out_message, "video_motion_search_radius_px requires regional search");
         return Status::kInvalidConfig;
     }
+    if (!this->video_motion_confidence_.valid()) {
+        if (out_message != nullptr)
+            *out_message = "configuration value out of range: video_motion_confidence";
+        return Status::kInvalidConfig;
+    }
 
     const DoubleRange double_ranges[] = {
             {"adaptive_thresh_constant", this->adaptive_thresh_constant_, -255.0, 255.0},

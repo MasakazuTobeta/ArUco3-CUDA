@@ -5,6 +5,7 @@
 #include <string>
 
 #include "aruco3cuda/status.hpp"
+#include "aruco3cuda/video_motion_confidence.hpp"
 
 namespace aruco3cuda {
 
@@ -288,6 +289,7 @@ struct DetectorConfig {
     /// Maximum integer translation in source pixels for ordered regional detection.
     /// Zero disables motion compensation.
     int video_motion_search_radius_px_ = 0;
+    VideoMotionConfidence video_motion_confidence_{};  ///< Acceptance thresholds for translation.
 
     /// Confirms that the settings are within their valid ranges and do not contradict
     /// each other.

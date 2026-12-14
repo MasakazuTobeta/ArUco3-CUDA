@@ -135,9 +135,14 @@ an accepted compensation through its optional `out_motion` pointer.
 
 When ordinary changes exceed the crop budget, the
 [CUDA estimator](../../src/core/square_tag_translation.cuh) scores integer
-translations on a sparse reference grid. A displacement needs to improve
-the agreement over zero motion and over competing offsets. The tile kernel
-then compares aligned pixels and marks pixels newly exposed at the image
+translations on a sparse reference grid. Both C++ configurations expose
+`video_motion_confidence_`. By default the aligned mean absolute error must
+improve by at least 2 Gray8 levels and 25% relative to zero motion, remain at
+or below 12 Gray8 levels, and beat the best competitor outside the adjacent
+offsets by at least 0.5 Gray8 levels. Level thresholds accept values in
+[0, 255], and the relative improvement accepts a fraction in [0, 1]. A zero
+displacement or a tied zero-motion score requires full discovery.
+The tile kernel compares aligned pixels and marks pixels newly exposed at the image
 edges. The motion route uses at least a 64-pixel margin at 720p and
 scales it with source short side above 720 px. The ordinary region margin
 keeps its configured source-pixel value. A motion trial must fit the area
