@@ -85,6 +85,19 @@ Among the non-representative candidates, eligible close contours are retained as
 
 When `useAruco3Detection` is enabled, OpenCV overrides the corner refinement setting to `CORNER_REFINE_SUBPIX`, because subpixel correction is the only means of mapping corners obtained on the downscaled image back to the original size. This project does not override the setting. `Detector::initialize()` rejects the two combinations instead and returns `Status::kInvalidConfig`: `use_aruco3_detection_` enabled together with `corner_refine_method_ == kNone`, because the corners would stay in downscaled coordinates, and `use_aruco3_detection_` disabled together with `kSubpix`, because the pyramid then has a single level and the refinement never runs. Silently rewriting the setting would leave the caller's coordinate systems inconsistent without saying so.
 
+### Source-resolution square-tag recovery
+
+With source-size segmentation, `DetectorConfig::native_tile_candidates_`
+adds an S3 tile mask after the adaptive sweeps. Its candidates enter the
+same grouping and decode stages. The tile size and contrast floors are
+configurable.
+
+`DetectorConfig::shared_square_payload_` enables a CUDA retry on the input
+image for candidates that remain unidentified after canonical decoding and
+its alternatives. `DetectorConfig::video_reacquisition_` also checks
+previous corner guides in the current frame after normal discovery and
+corner refinement. See the [shared square-tag design](square-tag-cuda.md).
+
 ### Agreement of the S7 perspective transform with OpenCV
 
 For S7, we compared against calling OpenCV's `getPerspectiveTransform` and `warpPerspective` with `INTER_NEAREST`.

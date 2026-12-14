@@ -54,7 +54,8 @@ struct DeviceDetections {
     float* corner_x_ = nullptr;
     /// Corner y coordinates, laid out like corner_x_.
     float* corner_y_ = nullptr;
-    /// Index of the candidate each detection came from.
+    /// Index of the full-frame candidate, or -1 for a result reacquired or found in a video crop.
+    /// A reacquired detection is sampled in dictionary corner order and has rotation 0.
     std::int32_t* source_ = nullptr;
     /// Detection count after truncation. One element, on the device, so the host
     /// cannot read it directly.

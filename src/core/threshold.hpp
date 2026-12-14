@@ -121,6 +121,17 @@ Status reserve_threshold(const DetectorConfig& config, int width_px, int height_
 Status build_threshold_async(const ImageViewU8& segmentation, ThresholdBuffers* buffers,
                              const DetectorConfig& config, cudaStream_t stream);
 
+/// Builds the CPU native tile mask in the last threshold plane on the given stream.
+/// Call only after all consumers of that plane and row-sum scratch on the same stream.
+///
+/// @param source Device grayscale image at the same dimensions as the reserved planes.
+/// @param buffers Workspace-owned planes and row-sum scratch from reserve_threshold.
+/// @param config Validated detection configuration holding native tile settings.
+/// @param stream CUDA stream on which to queue both kernels.
+/// @return kOk, kInvalidArgument, kInvalidConfig, or kCudaError.
+Status build_native_tile_mask_async(const ImageViewU8& source, ThresholdBuffers* buffers,
+                                    const DetectorConfig& config, cudaStream_t stream);
+
 }  // namespace aruco3cuda::detail
 
 #endif  // ARUCO3CUDA_CORE_THRESHOLD_HPP

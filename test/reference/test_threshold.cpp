@@ -361,6 +361,72 @@ TEST(ThresholdTest, maximum_window_does_not_overflow_white_halo) {
     EXPECT_DOUBLE_EQ(mismatch_ratio(expected, actual), 0.0);
 }
 
+TEST(ThresholdTest, native_tile_matches_scalar_mask_on_odd_pitched_images) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Mat source = make_test_image(97, 63, 41);
+    for (const int tile : {16, 32, 64}) {
+        SCOPED_TRACE(tile);
+        DetectorConfig config;
+        config.native_tile_side_px_ = tile;
+        ThresholdFixture fixture;
+        ASSERT_TRUE(fixture.run(source, config));
+
+        cv::Mat pooled((source.rows + 1) / 2, source.cols, CV_8UC1, cv::Scalar(0));
+        for (int y = 0; y < source.rows; y += tile) {
+            const int end_y = std::min(y + tile, source.rows);
+            for (int x = 0; x < source.cols; x += tile) {
+                const int end_x = std::min(x + tile, source.cols);
+                int minimum = 255;
+                int maximum = 0;
+                for (int row = y; row < end_y; row += 4) {
+                    for (int col = x; col < end_x; col += 2) {
+                        const int value = source.at<std::uint8_t>(row, col);
+                        minimum = std::min(minimum, value);
+                        maximum = std::max(maximum, value);
+                    }
+                }
+                if (maximum - minimum < std::clamp(maximum / 2, 8, 64))
+                    continue;
+                const int midpoint = (minimum + maximum) / 2;
+                for (int row = y; row < end_y; row += 2) {
+                    const int next = std::min(row + 1, source.rows - 1);
+                    for (int col = x; col < end_x; ++col) {
+                        if (source.at<std::uint8_t>(row, col) <= midpoint ||
+                            source.at<std::uint8_t>(next, col) <= midpoint)
+                            pooled.at<std::uint8_t>(row / 2, col) = 255;
+                    }
+                }
+            }
+        }
+
+        cv::Mat expected(source.size(), CV_8UC1);
+        for (int row = 0; row < expected.rows; ++row) {
+            const int y = row / 2;
+            for (int x = 0; x < expected.cols; ++x) {
+                const int neighbors =
+                        (x > 0 && pooled.at<std::uint8_t>(y, x - 1) != 0) +
+                        (x + 1 < pooled.cols && pooled.at<std::uint8_t>(y, x + 1) != 0) +
+                        (y > 0 && pooled.at<std::uint8_t>(y - 1, x) != 0) +
+                        (y + 1 < pooled.rows && pooled.at<std::uint8_t>(y + 1, x) != 0);
+                expected.at<std::uint8_t>(row, x) = y == 0 || y + 1 == pooled.rows || neighbors >= 2
+                                                            ? pooled.at<std::uint8_t>(y, x)
+                                                            : 0;
+            }
+        }
+
+        ASSERT_EQ(aruco3cuda::detail::build_native_tile_mask_async(
+                          fixture.input_.view(), &fixture.buffers_, config, nullptr),
+                  Status::kOk);
+        EXPECT_DOUBLE_EQ(
+                mismatch_ratio(
+                        expected,
+                        download(fixture.buffers_.binary_[fixture.buffers_.window_count_ - 1])),
+                0.0);
+    }
+}
+
 // Failure: invalid arguments are rejected.
 TEST(ThresholdTest, rejects_invalid_arguments) {
     const DetectorConfig config;

@@ -13,6 +13,7 @@
 #include "aruco3cuda/types.hpp"
 #include "aruco3cuda/workspace.hpp"
 #include "cuda_check.hpp"
+#include "square_tag_tile.hpp"
 
 // Experimental ablation switches. The default remains the measured separable
 // implementation until end-to-end and multi-device validation is complete.
@@ -246,6 +247,82 @@ dim3 grid_dim_for(int width, int height, dim3 block) {
                 (static_cast<unsigned int>(height) + block.y - 1U) / block.y, 1U);
 }
 
+constexpr int kTileThreads = 128;
+
+struct NativeTileSettings {
+    int side;
+    int dim_floor;
+    int contrast_floor;
+};
+
+// Each block summarizes one tile and writes the vertically pooled dark pixels.
+__global__ void pool_native_tile(ImageViewU8 image, NativeTileSettings settings,
+                                 ImagePlaneU8 pooled) {
+    const int x0 = static_cast<int>(blockIdx.x) * settings.side;
+    const int y0 = static_cast<int>(blockIdx.y) * settings.side;
+    const int width = min(settings.side, image.width_px_ - x0);
+    const int height = min(settings.side, image.height_px_ - y0);
+    const int samples_x = (width + 1) / 2;
+    const int sample_count = samples_x * ((height + 3) / 4);
+    const int lane = static_cast<int>(threadIdx.x);
+    int low = 255;
+    int high = 0;
+    for (int i = lane; i < sample_count; i += kTileThreads) {
+        const int y = y0 + (i / samples_x) * 4;
+        const int x = x0 + (i % samples_x) * 2;
+        const int value = image.data_[static_cast<std::size_t>(y) * image.pitch_bytes_ + x];
+        low = min(low, value);
+        high = max(high, value);
+    }
+
+    __shared__ int lows[kTileThreads];
+    __shared__ int highs[kTileThreads];
+    lows[lane] = low;
+    highs[lane] = high;
+    for (int stride = kTileThreads / 2; stride > 0; stride /= 2) {
+        __syncthreads();
+        if (lane < stride) {
+            lows[lane] = min(lows[lane], lows[lane + stride]);
+            highs[lane] = max(highs[lane], highs[lane + stride]);
+        }
+    }
+    __syncthreads();
+    const int limit = square_tag::tile_dark_limit(lows[0], highs[0], settings.dim_floor,
+                                                  settings.contrast_floor);
+    const int pooled_count = width * ((height + 1) / 2);
+    for (int i = lane; i < pooled_count; i += kTileThreads) {
+        const int y = y0 + (i / width) * 2;
+        const int x = x0 + i % width;
+        const int last_y = min(y + 1, image.height_px_ - 1);
+        const int top = image.data_[static_cast<std::size_t>(y) * image.pitch_bytes_ + x];
+        const int bottom = image.data_[static_cast<std::size_t>(last_y) * image.pitch_bytes_ + x];
+        pooled.data_[static_cast<std::size_t>(y / 2) * pooled.pitch_bytes_ + x] =
+                min(top, bottom) < limit ? 255 : 0;
+    }
+}
+
+__global__ void expand_native_tile_mask(ImagePlaneU8 pooled, ImagePlaneU8 output) {
+    const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (x >= pooled.width_px_ || y >= pooled.height_px_)
+        return;
+
+    const auto* row = pooled.data_ + static_cast<std::size_t>(y) * pooled.pitch_bytes_;
+    std::uint8_t value = row[x];
+    if (y > 0 && y + 1 < pooled.height_px_) {
+        const auto* above = pooled.data_ + static_cast<std::size_t>(y - 1) * pooled.pitch_bytes_;
+        const auto* below = pooled.data_ + static_cast<std::size_t>(y + 1) * pooled.pitch_bytes_;
+        value = square_tag::retain_axial_neighbors(
+                value, x > 0 ? row[x - 1] : std::uint8_t{0},
+                x + 1 < pooled.width_px_ ? row[x + 1] : std::uint8_t{0}, above[x], below[x]);
+    }
+    const int output_y = y * 2;
+    auto* destination = output.data_ + static_cast<std::size_t>(output_y) * output.pitch_bytes_;
+    destination[x] = value;
+    if (output_y + 1 < output.height_px_)
+        destination[output.pitch_bytes_ + x] = value;
+}
+
 }  // namespace
 
 Status threshold_window_sizes(const DetectorConfig& config, int* out_sizes, int capacity,
@@ -416,6 +493,40 @@ Status build_threshold_async(const ImageViewU8& segmentation, ThresholdBuffers* 
         }
     }
     return Status::kOk;
+}
+
+Status build_native_tile_mask_async(const ImageViewU8& source, ThresholdBuffers* buffers,
+                                    const DetectorConfig& config, cudaStream_t stream) {
+    if (buffers == nullptr || buffers->row_sums_ == nullptr || buffers->window_count_ < 1 ||
+        buffers->window_count_ > kMaxAdaptiveThresholdWindows ||
+        (source.space_ != MemorySpace::kDevice && source.space_ != MemorySpace::kManaged) ||
+        validate_image_view(source) != Status::kOk || source.width_px_ != buffers->width_px_ ||
+        source.height_px_ != buffers->height_px_) {
+        return Status::kInvalidArgument;
+    }
+    const int side = config.native_tile_side_px_;
+    if (side < 16 || side > 1024 || side % 16 != 0)
+        return Status::kInvalidConfig;
+
+    const NativeTileSettings settings{side, config.native_tile_dim_contrast_floor_,
+                                      config.native_tile_contrast_floor_};
+    const ImagePlaneU8 output = buffers->binary_[buffers->window_count_ - 1];
+    ImagePlaneU8 pooled;
+    pooled.data_ = reinterpret_cast<std::uint8_t*>(buffers->row_sums_);
+    pooled.pitch_bytes_ = buffers->row_sums_pitch_bytes_;
+    pooled.width_px_ = source.width_px_;
+    pooled.height_px_ = source.height_px_ / 2 + source.height_px_ % 2;
+
+    const dim3 tile_size(side, side);
+    const dim3 tile_grid = grid_dim_for(source.width_px_, source.height_px_, tile_size);
+    pool_native_tile<<<tile_grid, kTileThreads, 0, stream>>>(source, settings, pooled);
+    const Status status = check_kernel_launch("threshold.pool_native_tile", -1, false, stream);
+    if (status != Status::kOk)
+        return status;
+    const dim3 block(32, 8);
+    const dim3 grid = grid_dim_for(pooled.width_px_, pooled.height_px_, block);
+    expand_native_tile_mask<<<grid, block, 0, stream>>>(pooled, output);
+    return check_kernel_launch("threshold.expand_native_tile_mask", -1, false, stream);
 }
 
 }  // namespace aruco3cuda::detail

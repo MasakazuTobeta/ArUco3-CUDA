@@ -8,6 +8,12 @@
 #include <array>
 #include <cmath>
 
+#if defined(__CUDACC__)
+#define ARUCO3_SQUARE_EDGE_HD __host__ __device__
+#else
+#define ARUCO3_SQUARE_EDGE_HD
+#endif
+
 namespace aruco3cuda::square_tag {
 
 struct EdgeSample {
@@ -23,7 +29,7 @@ struct EdgeFit {
 
 class WeightedEdgeFit {
 public:
-    void add(EdgeSample sample, float weight) {
+    ARUCO3_SQUARE_EDGE_HD void add(EdgeSample sample, float weight) {
         this->weight_ += weight;
         this->position_ += weight * sample.position_;
         this->position_squared_ += weight * sample.position_ * sample.position_;
@@ -31,7 +37,7 @@ public:
         this->offset_position_ += weight * sample.offset_px_ * sample.position_;
     }
 
-    bool solve(float minimum_weight, EdgeFit& fit) const {
+    ARUCO3_SQUARE_EDGE_HD bool solve(float minimum_weight, EdgeFit& fit) const {
         const float determinant =
                 this->weight_ * this->position_squared_ - this->position_ * this->position_;
         if (this->weight_ < minimum_weight || determinant < .018F * this->weight_ * this->weight_)
@@ -86,3 +92,5 @@ bool fit_robust_edge(const std::array<EdgeSample, Count>& samples, EdgeFit& resu
 }
 
 }  // namespace aruco3cuda::square_tag
+
+#undef ARUCO3_SQUARE_EDGE_HD

@@ -24,6 +24,7 @@ add_library(aruco3cuda_core
   dictionary_match.cu
   candidate_tree.cu
   detection_emit.cu
+  video_reacquisition.cu
   corner_refine.cu
   detector.cpp
   cuda_check.cpp

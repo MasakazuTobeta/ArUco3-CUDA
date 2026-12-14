@@ -1025,7 +1025,7 @@ Status reserve_contour_candidates(int width, int height, int max_points, Workspa
 Status build_contour_candidates_async(const ImagePlaneU8& binary, const DetectorConfig& config,
                                       ContourCandidateBuffers* buffers,
                                       DeviceCandidates* candidates, bool append,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, int perimeter_longest_px) {
     if (buffers == nullptr || candidates == nullptr || binary.data_ == nullptr ||
         binary.width_px_ != buffers->width_px_ || binary.height_px_ != buffers->height_px_ ||
         binary.pitch_bytes_ < static_cast<std::size_t>(binary.width_px_) ||
@@ -1051,7 +1051,8 @@ Status build_contour_candidates_async(const ImagePlaneU8& binary, const Detector
     if (binary.width_px_ > config.max_width_px_ || binary.height_px_ > config.max_height_px_) {
         return Status::kInvalidArgument;
     }
-    const int longest = std::max(binary.width_px_, binary.height_px_);
+    const int longest = perimeter_longest_px > 0 ? perimeter_longest_px
+                                                 : std::max(binary.width_px_, binary.height_px_);
     const double requested_minimum =
             config.use_aruco3_detection_ && config.min_side_length_canonical_img_px_ != 0
                     ? 4.0 * config.min_side_length_canonical_img_px_

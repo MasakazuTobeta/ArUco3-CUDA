@@ -501,7 +501,8 @@ dim3 grid_dim_for(int width, int height, dim3 block) {
 
 }  // namespace
 
-Status plan_scales(const DetectorConfig& config, int width_px, int height_px, ScalePlan* out) {
+Status plan_scales(const DetectorConfig& config, int width_px, int height_px, ScalePlan* out,
+                   float fxfy_override) {
     if (out == nullptr || width_px < 1 || height_px < 1) {
         return Status::kInvalidArgument;
     }
@@ -526,7 +527,7 @@ Status plan_scales(const DetectorConfig& config, int width_px, int height_px, Sc
     if (!(denominator > 0.0F)) {
         return Status::kInvalidArgument;
     }
-    const float fxfy = side / denominator;
+    const float fxfy = fxfy_override > 0 ? fxfy_override : side / denominator;
     plan.fxfy_ = static_cast<double>(fxfy);
 
     // OpenCV cvRound rounds half to even. std::lround rounds away from zero, so it

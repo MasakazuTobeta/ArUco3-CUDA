@@ -55,6 +55,17 @@ ordered by the detector; the caller must establish that dependency. Likewise,
 downstream consumers of borrowed result buffers must finish or be explicitly
 ordered before another detector submission can overwrite those buffers.
 
+With video reacquisition enabled, the detector keeps guides in its persistent
+workspace across input addresses, pitches, and streams at the same dimensions.
+The capture includes current-image verification and the history update.
+A pending reset clears the device guide count on the next submission after the
+completion dependency, outside graph capture. The history stores IDs and corners.
+For `detect_ordered()` with an interval above one, a separate comparison
+wait resolves whether full discovery must run. A skipped frame queues
+publication on the caller's stream. Fallback uses the same full-discovery
+graph and updates the owned reference. The completion event covers both routes.
+[Reacquisition design](../../docs/design/square-tag-cuda.md#ordered-video-reacquisition)
+
 ## Goals
 
 - Preserve host-asynchronous steady submission and device-resident results.

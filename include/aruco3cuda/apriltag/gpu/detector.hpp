@@ -32,6 +32,24 @@ struct Config {
     float refine_radius_cells_ =
             1.25F;  ///< Post-decode edge search radius, in tag cells; zero disables.
     float duplicate_corner_ratio_ = 0.125F;  ///< Maximum corresponding corner offset / side.
+    bool shared_square_payload_ = false;     ///< Use the CPU square-tag payload reader on the GPU.
+    int square_payload_min_ring_matches_ = 26;  ///< Signed border pairs required out of 32.
+    /// Search a second lattice at two source pixels per sample in adaptive mode.
+    bool supplemental_candidates_ = false;
+    /// Verify previous detections against the current image alongside ordinary discovery.
+    bool video_reacquisition_ = false;
+    float video_search_fraction_ = .20F;  ///< Edge search radius relative to the prior short side.
+    float video_min_edge_contrast_ = 8;   ///< Minimum signed edge contrast, in 8-bit levels.
+    float video_max_shift_px_ = 12;       ///< Maximum corner displacement between frames.
+    /// Maximum calls between full searches (1–1024); values above 1 require reacquisition.
+    int video_full_search_interval_ = 1;
+    /// Maximum pixel change from the last full search (0–255); empty history requires equality.
+    int video_max_pixel_delta_ = 0;
+    /// Maximum crop fraction (0 disables); requires periodic searches and exact pixel comparison.
+    double video_region_max_area_fraction_ = 0;
+    int video_region_padding_px_ = 64;  ///< Crop padding around changed pixels, in pixels.
+    /// Maximum integer translation, 0–32 pixels; nonzero values require regional search.
+    int video_motion_search_radius_px_ = 0;
 };
 
 /// One decoded marker with corners ordered clockwise from the canonical top left.
@@ -44,6 +62,9 @@ struct Tag {
     int hamming_;
     std::array<float, 8> corners_;
 };
+
+/// Search used for the returned detections.
+enum class SearchPath { kFull, kStationary, kChangedRegion, kMotionRegion };
 
 /// Detect square AprilTags in device-resident grayscale images of a fixed size.
 /// Ownership (applies to all public member functions): owns reusable scratch and
@@ -78,6 +99,15 @@ public:
     /// Example output: an empty vector for a uniform white image.
     std::vector<Tag> detect(const std::uint8_t* device_gray, std::size_t pitch_bytes,
                             cudaStream_t stream);
+
+    /// Detect and optionally report the search path used for this frame.
+    std::vector<Tag> detect(const std::uint8_t* device_gray, std::size_t pitch_bytes,
+                            cudaStream_t stream, SearchPath* out_path);
+
+    /// Forget the previous detections and frame reference before switching image sequences.
+    /// Example input: a detector reused for a new camera recording.
+    /// Example output: the next call begins with ordinary discovery.
+    void reset_history() noexcept;
 
 private:
     struct Impl;

@@ -88,6 +88,43 @@ chain rejects that frame even if some slots are free. The bound keeps dense
 textures from stalling the GPU after saturation. `max_tags_` limits raw
 decodes before duplicate removal.
 
+### Additional candidate search
+
+In adaptive mode, set `Config::supplemental_candidates_ = true` or pass
+`--supplemental-candidates` to add a two-pixel sampling pass on frames
+that initially use the coarse lattice. The detector runs its ordinary
+search first and keeps its matched poses when the added pass finds the
+same tag. The pass reads the current frame and uses the same fixed
+scratch and raw detection capacity. It trades detector-call throughput
+for recall. [Verification and timing](../../docs/design/square-tag-cuda.md)
+
+### Source-resolution square-tag reader
+
+Set `Config::shared_square_payload_ = true` or pass `--shared-square-payload`
+to select the CPU square-tag reader on CUDA. It fits luminance planes from
+32 projected pairs of black and white border samples and reads the payload
+directly from the device image. `square_payload_min_ring_matches_` sets the
+minimum number of signed pairs. The same reader verifies the oriented word
+after corner refinement. See the [shared reader design](../../docs/design/square-tag-cuda.md).
+
+### Ordered video reacquisition
+
+Pass `--video-reacquisition` and list the frames in capture order, or set
+`Config::video_reacquisition_` with the C++ API. At each prior tag location,
+the detector refits the four sides and verifies the exact oriented word
+using the current device image. Full-image detections take precedence.
+Call `Detector::reset_history()` when starting a new recording at the same
+size. Add `--video-full-search-interval N` with `N > 1` to skip full
+discovery on byte-identical frames between refreshes. A positive
+`--video-max-pixel-delta` allows small changes when all prior tags can be
+revalidated. With exact comparison, add
+`--video-region-max-area-fraction 0.15` to search bounded changed crops.
+`--video-region-padding N` sets the crop padding, and `--trace-search` emits
+the search path for each frame. `--video-motion-search-radius N` adds
+an experimental integer-translation search when the ordinary crop exceeds
+the frame area budget.
+[Verification and timing](../../docs/design/square-tag-cuda.md)
+
 ### Workspace and failure checks
 
 On DGX Spark (GB10), Nsight Systems traced three consecutive 3840×2160

@@ -14,6 +14,14 @@ The [C ABI and Python binding](c-abi-and-python.md) wrap the same detector.
 - `Detector::initialize()` accepts ArUco3 enabled with `kSubpix` refinement, or ArUco3 disabled with `kNone`.
 - Corners are already ordered after undoing the matched rotation. `rotations_` records that original rotation.
 - Device output has fixed capacities. After completion, a nonzero failure word invalidates the entire result. With a zero failure word, `accepted_total_ > count_` indicates marker-limit truncation.
+- For successive video frames, enable `DetectorConfig::video_reacquisition_`
+  and use `Detector::reset_history()` before starting an independent sequence.
+  To skip full discovery on equal frames, call `Detector::detect_ordered()`
+  with `video_full_search_interval_` above one. With exact comparison,
+  `video_region_max_area_fraction_` enables discovery in a bounded changed crop
+  and `video_motion_search_radius_px_` enables experimental translation
+  compensation.
+  [Stationary video frames](square-tag-cuda.md#skipping-full-discovery-on-stationary-frames)
 - Use `DetectorConfig::opencv_defaults()` for OpenCV-compatible initial settings. The project defaults enable the ArUco3 detection strategy and downscaling. [Configuration fields](../../include/aruco3cuda/config.hpp)
 
 ## Goals

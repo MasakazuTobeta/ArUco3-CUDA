@@ -143,6 +143,8 @@ Status reserve_candidates(const DetectorConfig& config, int width_px, int height
 ///               rewrites from the beginning. When calling once per
 ///               binarization window, pass false only for the first window.
 /// @param stream Stream to submit to. Pass nullptr to use the default stream.
+/// @param perimeter_longest_px Full-image segmentation extent when processing a crop; zero uses the
+/// local extent.
 /// @return kOk, or kInvalidArgument, kCudaError.
 ///         Exceeding the limit is asynchronous and is not decided here.
 ///
@@ -154,7 +156,7 @@ Status reserve_candidates(const DetectorConfig& config, int width_px, int height
 Status build_candidates_async(const LabelBuffers& labels, const LabelStatisticsBuffers& stats,
                               const QuadBuffers& quads, const DetectorConfig& config,
                               CandidateFilterBuffers* buffers, DeviceCandidates* candidates,
-                              bool append, cudaStream_t stream);
+                              bool append, cudaStream_t stream, int perimeter_longest_px = 0);
 
 /// Reads the candidate count back to the host and reports whether it was truncated.
 ///

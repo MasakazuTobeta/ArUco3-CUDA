@@ -3,6 +3,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,6 +35,7 @@
 #include "preprocess.hpp"
 #include "quad_extract.hpp"
 #include "threshold.hpp"
+#include "video_reacquisition.hpp"
 
 #ifndef ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
 #define ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES 0
@@ -106,6 +109,50 @@ Status sizing_segmentation(const DetectorConfig& config, int* out_width, int* ou
     return Status::kOk;
 }
 
+std::size_t frame_workspace_bytes(const DetectorConfig& config,
+                                  const detail::ScalePlan& sizing_plan, int image_width,
+                                  int image_height, int marker_size) {
+    const int sizing_width = sizing_plan.segmentation_width_px_;
+    const int sizing_height = sizing_plan.segmentation_height_px_;
+#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
+    const int max_contour_points = contour_point_capacity(sizing_width, sizing_height);
+    if (max_contour_points == 0) {
+        return 0U;
+    }
+#endif
+    const std::size_t sizes[] = {
+            detail::preprocess_workspace_bytes(sizing_plan, image_width, image_height),
+            detail::threshold_workspace_bytes(config, sizing_width, sizing_height),
+#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
+            detail::contour_candidate_workspace_bytes(sizing_width, sizing_height,
+                                                      max_contour_points),
+#else
+            detail::labeling_workspace_bytes(sizing_width, sizing_height),
+            detail::label_stats_workspace_bytes(sizing_width, sizing_height),
+            detail::quad_workspace_bytes(sizing_width, sizing_height),
+#endif
+            detail::candidate_workspace_bytes(config, sizing_width, sizing_height),
+            detail::candidate_group_workspace_bytes(config),
+#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
+            detail::candidate_retry_workspace_bytes(config),
+#endif
+            detail::canonical_workspace_bytes(config, marker_size),
+            detail::cell_ratio_workspace_bytes(config, marker_size),
+            detail::match_workspace_bytes(config),
+            detail::candidate_tree_workspace_bytes(config),
+            detail::detection_workspace_bytes(config),
+            detail::corner_refine_workspace_bytes(config),
+    };
+    std::size_t frame_bytes = 0;
+    for (const std::size_t value : sizes) {
+        if (value == 0U || frame_bytes > std::numeric_limits<std::size_t>::max() - value) {
+            return 0U;
+        }
+        frame_bytes += value;
+    }
+    return frame_bytes;
+}
+
 }  // namespace
 
 /// The implementation behind Detector.
@@ -126,8 +173,10 @@ public:
 
     Status initialize(const DictionaryTable& dictionary, const DetectorConfig& config,
                       std::string* out_message);
-    Status detect_async(const ImageViewU8& image, cudaStream_t stream, std::string* out_message);
+    Status detect(const ImageViewU8& image, cudaStream_t stream, std::string* out_message,
+                  bool ordered, bool* out_stationary, bool* out_region, bool* out_motion);
     Status device_detections(DeviceDetections* out) const;
+    void reset_history() noexcept { this->reset_history_pending_ = true; }
     Status download(HostDetections* out, cudaStream_t stream, std::string* out_message);
 
     const WorkspaceStatistics& workspace_statistics() const { return this->frame_.statistics(); }
@@ -136,6 +185,12 @@ public:
 private:
     Status reserve_all(const ImageViewU8& image, std::string* out_message);
     Status dispatch(const ImageViewU8& image, cudaStream_t stream);
+    Status submit_full(const ImageViewU8& image, cudaStream_t stream, bool reset_history,
+                       std::string* out_message);
+    Status submit_region(const ImageViewU8& image, square_tag::ChangedRegion change,
+                         square_tag::FrameTranslation shift, cudaStream_t stream, bool& accepted);
+    Status extract_candidates(const detail::ImagePlaneU8& binary, bool append, cudaStream_t stream);
+    Status recover_source_payloads(const ImageViewU8& image, cudaStream_t stream);
     Status capture_graph(const ImageViewU8& image, cudaStream_t stream, std::string* out_message);
     void release_graph();
     Status wait_for_completion(std::string* out_message);
@@ -144,6 +199,7 @@ private:
 
     bool initialized_ = false;
     bool has_result_ = false;
+    bool reset_history_pending_ = false;
     /// Owned independently of the caller's stream lifetime or recycled handle.
     cudaEvent_t completion_ = nullptr;
     bool completion_recorded_ = false;
@@ -198,6 +254,11 @@ private:
     detail::DetectionEmitBuffers emit_;
     detail::DeviceDetections detections_;
     detail::CornerRefineBuffers refine_;
+    detail::VideoReacquisitionBuffers video_;
+    detail::VideoFrameChange frame_change_;
+    int frames_since_full_ = 0;
+    std::unique_ptr<Impl> region_detector_;
+    int perimeter_longest_px_ = 0;
 };
 
 Status Detector::Impl::wait_for_completion(std::string* out_message) {
@@ -303,52 +364,23 @@ Status Detector::Impl::initialize(const DictionaryTable& dictionary, const Detec
     sizing_plan.segmentation_height_px_ = sizing_height;
 
     const int marker_size = dictionary.marker_size_;
-#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
-    const int max_contour_points = contour_point_capacity(sizing_width, sizing_height);
-    if (max_contour_points == 0) {
+    const auto frame_bytes = frame_workspace_bytes(config, sizing_plan, config.max_width_px_,
+                                                   config.max_height_px_, marker_size);
+    if (frame_bytes == 0U) {
         set_message(out_message,
-                    "experimental contour point budget 4 * width * height exceeds signed "
-                    "index capacity");
+                    "cannot determine the required workspace size from the configuration");
         return Status::kInvalidConfig;
     }
-#endif
-    const std::size_t sizes[] = {
-            detail::preprocess_workspace_bytes(sizing_plan, config.max_width_px_,
-                                               config.max_height_px_),
-            detail::threshold_workspace_bytes(config, sizing_width, sizing_height),
-#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
-            detail::contour_candidate_workspace_bytes(sizing_width, sizing_height,
-                                                      max_contour_points),
-#else
-            detail::labeling_workspace_bytes(sizing_width, sizing_height),
-            detail::label_stats_workspace_bytes(sizing_width, sizing_height),
-            detail::quad_workspace_bytes(sizing_width, sizing_height),
-#endif
-            detail::candidate_workspace_bytes(config, sizing_width, sizing_height),
-            detail::candidate_group_workspace_bytes(config),
-#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
-            detail::candidate_retry_workspace_bytes(config),
-#endif
-            detail::canonical_workspace_bytes(config, marker_size),
-            detail::cell_ratio_workspace_bytes(config, marker_size),
-            detail::match_workspace_bytes(config),
-            detail::candidate_tree_workspace_bytes(config),
-            detail::detection_workspace_bytes(config),
-            detail::corner_refine_workspace_bytes(config),
-    };
-    std::size_t frame_bytes = 0;
-    for (const std::size_t value : sizes) {
-        if (value == 0U || frame_bytes > std::numeric_limits<std::size_t>::max() - value) {
-            set_message(out_message,
-                        "cannot determine the required workspace size from the configuration");
-            return Status::kInvalidConfig;
-        }
-        frame_bytes += value;
-    }
-    const std::size_t persistent_bytes = detail::device_dictionary_workspace_bytes(dictionary);
-    if (persistent_bytes == 0U) {
+    const std::size_t dictionary_bytes = detail::device_dictionary_workspace_bytes(dictionary);
+    if (dictionary_bytes == 0U) {
         set_message(out_message, "cannot determine the size required by the dictionary");
         return Status::kUnsupportedDictionary;
+    }
+    const auto history_bytes =
+            config.video_reacquisition_ ? detail::video_reacquisition_workspace_bytes(config) : 0U;
+    if (dictionary_bytes > std::numeric_limits<std::size_t>::max() - history_bytes) {
+        set_message(out_message, "persistent detector workspace size exceeds size_t");
+        return Status::kInvalidConfig;
     }
 
     // Host validation above leaves an existing detector intact. Once resource
@@ -371,12 +403,17 @@ Status Detector::Impl::initialize(const DictionaryTable& dictionary, const Detec
     this->release_graph();
     this->dictionary_ = {};
     this->detections_ = {};
+    this->video_ = {};
+    this->frame_change_.reset();
+    this->frames_since_full_ = 0;
+    this->region_detector_.reset();
     this->last_data_ = nullptr;
     this->last_width_px_ = 0;
     this->last_height_px_ = 0;
     this->last_pitch_bytes_ = 0;
 
-    status = this->persistent_.ensure_capacity(persistent_bytes, MemorySpace::kDevice, out_message);
+    status = this->persistent_.ensure_capacity(dictionary_bytes + history_bytes,
+                                               MemorySpace::kDevice, out_message);
     if (status != Status::kOk) {
         return status;
     }
@@ -385,6 +422,14 @@ Status Detector::Impl::initialize(const DictionaryTable& dictionary, const Detec
         return status;
     }
     this->persistent_.reset();
+    if (config.video_reacquisition_) {
+        status = detail::reserve_video_reacquisition(config, this->persistent_, &this->video_);
+        if (status != Status::kOk) {
+            set_message(out_message, "cannot carve video reacquisition workspace");
+            return status;
+        }
+        this->reset_history();
+    }
     status = detail::upload_dictionary(dictionary, this->persistent_, &this->dictionary_, nullptr);
     if (status != Status::kOk) {
         set_message(out_message, "cannot transfer the dictionary to the device");
@@ -482,8 +527,57 @@ Status Detector::Impl::reserve_all(const ImageViewU8& image, std::string* out_me
     return Status::kOk;
 }
 
+Status Detector::Impl::recover_source_payloads(const ImageViewU8& image, cudaStream_t stream) {
+    const int width = this->plan_.segmentation_width_px_;
+    Status status =
+            detail::match_source_candidates_async(image, width, this->grouped_, this->dictionary_,
+                                                  this->config_, &this->matches_, true, stream);
+    if (status != Status::kOk)
+        return status;
+
+#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
+    // The canonical route has already exhausted its alternatives. Compact again so
+    // only groups that still lack a match can take a source-resolution retry.
+    status = detail::prepare_candidate_retries_async(this->candidates_, this->grouped_,
+                                                     this->matches_, this->groups_, this->config_,
+                                                     this->marker_size_, &this->retries_, stream);
+    if (status != Status::kOk)
+        return status;
+    status = detail::match_source_candidates_async(image, width, this->retries_.candidates_,
+                                                   this->dictionary_, this->config_,
+                                                   &this->retries_.matches_, false, stream);
+    if (status != Status::kOk)
+        return status;
+    return detail::resolve_candidate_retries_async(this->retries_, &this->grouped_, &this->matches_,
+                                                   stream);
+#else
+    return Status::kOk;
+#endif
+}
+
+Status Detector::Impl::extract_candidates(const detail::ImagePlaneU8& binary, bool append,
+                                          cudaStream_t stream) {
+#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
+    return detail::build_contour_candidates_async(binary, this->config_, &this->contours_,
+                                                  &this->candidates_, append, stream,
+                                                  this->perimeter_longest_px_);
+#else
+    Status status = detail::build_labels_async(binary, &this->labels_, stream);
+    if (status != Status::kOk)
+        return status;
+    status = detail::build_label_stats_async(this->labels_, &this->stats_, stream);
+    if (status != Status::kOk)
+        return status;
+    status = detail::build_quads_async(this->labels_, this->stats_, &this->quads_, stream);
+    if (status != Status::kOk)
+        return status;
+    return detail::build_candidates_async(this->labels_, this->stats_, this->quads_, this->config_,
+                                          &this->filter_, &this->candidates_, append, stream,
+                                          this->perimeter_longest_px_);
+#endif
+}
+
 Status Detector::Impl::dispatch(const ImageViewU8& image, cudaStream_t stream) {
-    (void)image;
     Status status = Status::kOk;
 #if !defined(ARUCO3CUDA_EXPERIMENT_DEMAND_PYRAMID) || !ARUCO3CUDA_EXPERIMENT_DEMAND_PYRAMID
     status = detail::build_pyramid_async(&this->preprocess_, this->config_, stream);
@@ -512,34 +606,23 @@ Status Detector::Impl::dispatch(const ImageViewU8& image, cudaStream_t stream) {
     // Per-window scratch is shared, so the extraction sweeps remain ordered on
     // this stream. The contour route keeps failure bits across appended windows.
     for (int window = 0; window < this->threshold_.window_count_; ++window) {
-#if ARUCO3CUDA_EXPERIMENT_CONTOUR_CANDIDATES
-        status = detail::build_contour_candidates_async(this->threshold_.binary_[window],
-                                                        this->config_, &this->contours_,
-                                                        &this->candidates_, window != 0, stream);
+        status = this->extract_candidates(this->threshold_.binary_[window], window != 0, stream);
         if (status != Status::kOk) {
             return status;
         }
-#else
-        status = detail::build_labels_async(this->threshold_.binary_[window], &this->labels_,
-                                            stream);
+    }
+
+    if (this->config_.native_tile_candidates_) {
+        status = detail::build_native_tile_mask_async(image, &this->threshold_, this->config_,
+                                                      stream);
         if (status != Status::kOk) {
             return status;
         }
-        status = detail::build_label_stats_async(this->labels_, &this->stats_, stream);
+        status = this->extract_candidates(
+                this->threshold_.binary_[this->threshold_.window_count_ - 1], true, stream);
         if (status != Status::kOk) {
             return status;
         }
-        status = detail::build_quads_async(this->labels_, this->stats_, &this->quads_, stream);
-        if (status != Status::kOk) {
-            return status;
-        }
-        status = detail::build_candidates_async(this->labels_, this->stats_, this->quads_,
-                                                this->config_, &this->filter_, &this->candidates_,
-                                                window != 0, stream);
-        if (status != Status::kOk) {
-            return status;
-        }
-#endif
     }
 
     // The historical component route already filters borders before grouping.
@@ -619,6 +702,12 @@ Status Detector::Impl::dispatch(const ImageViewU8& image, cudaStream_t stream) {
         return status;
     }
 #endif
+    if (this->config_.shared_square_payload_) {
+        status = this->recover_source_payloads(image, stream);
+        if (status != Status::kOk) {
+            return status;
+        }
+    }
     status =
             detail::resolve_suppression_async(this->grouped_, this->matches_, &this->tree_, stream);
     if (status != Status::kOk) {
@@ -634,16 +723,22 @@ Status Detector::Impl::dispatch(const ImageViewU8& image, cudaStream_t stream) {
     if (status != Status::kOk) {
         return status;
     }
-    if (this->config_.corner_refine_method_ != CornerRefineMethod::kSubpix) {
-        return Status::kOk;
+    if (this->config_.corner_refine_method_ == CornerRefineMethod::kSubpix) {
+        detail::PyramidRef pyramid;
+        status = detail::make_pyramid_ref(this->preprocess_, &pyramid);
+        if (status != Status::kOk)
+            return status;
+        status = detail::refine_corners_async(pyramid, this->plan_, this->config_,
+                                              this->refine_blocks_, &this->refine_,
+                                              &this->detections_, stream);
+        if (status != Status::kOk)
+            return status;
     }
-    detail::PyramidRef pyramid;
-    status = detail::make_pyramid_ref(this->preprocess_, &pyramid);
-    if (status != Status::kOk) {
-        return status;
+    if (this->config_.video_reacquisition_) {
+        return detail::reacquire_video_detections_async(image, this->dictionary_, this->config_,
+                                                        this->detections_, this->video_, stream);
     }
-    return detail::refine_corners_async(pyramid, this->plan_, this->config_, this->refine_blocks_,
-                                        &this->refine_, &this->detections_, stream);
+    return Status::kOk;
 }
 
 void Detector::Impl::release_graph() {
@@ -704,31 +799,147 @@ Status Detector::Impl::capture_graph(const ImageViewU8& image, cudaStream_t stre
     return Status::kOk;
 }
 
-Status Detector::Impl::detect_async(const ImageViewU8& image, cudaStream_t stream,
-                                    std::string* out_message) {
+Status Detector::Impl::submit_full(const ImageViewU8& image, cudaStream_t stream,
+                                   bool reset_history, std::string* out_message) {
+    // Clear independently of capture so graph replay consumes the preceding frame.
+    if (this->config_.video_reacquisition_ && reset_history) {
+        const Status status = detail::clear_video_reacquisition_async(this->video_, stream);
+        if (status != Status::kOk) {
+            set_message(out_message, "cannot clear video reacquisition history");
+            return status;
+        }
+    }
+
+    const Status status =
+            stream == nullptr
+                    ? this->dispatch(image, stream)
+                    : detail::check_cuda(cudaGraphLaunch(this->graph_, stream), "cudaGraphLaunch",
+                                         "detector.detect", -1, stream);
+    if (status != Status::kOk) {
+        set_message(out_message, stream == nullptr ? "failed to issue the kernels"
+                                                   : "cannot launch the launch sequence");
+    }
+    return status;
+}
+
+Status Detector::Impl::submit_region(const ImageViewU8& image, square_tag::ChangedRegion change,
+                                     square_tag::FrameTranslation shift, cudaStream_t stream,
+                                     bool& accepted) {
+    const int alignment =
+            this->config_.native_tile_candidates_ ? this->config_.native_tile_side_px_ : 1;
+    const int padding = square_tag::video_region_padding(this->config_.video_region_padding_px_,
+                                                         image.width_px_, image.height_px_, shift);
+    const auto crop =
+            square_tag::bounded_region(change, image.width_px_, image.height_px_, padding,
+                                       this->config_.video_region_max_area_fraction_, alignment);
+    if (crop.empty() || this->plan_.fxfy_ <= 0.0)
+        return Status::kOk;
+    ImageViewU8 input = image;
+    input.data_ += static_cast<std::size_t>(crop.top) * input.pitch_bytes_ + crop.left;
+    input.width_px_ = crop.width();
+    input.height_px_ = crop.height();
+
+    if (!this->region_detector_) {
+        this->region_detector_ = std::make_unique<Impl>();
+        auto& detector = *this->region_detector_;
+        detector.config_ = this->config_;
+        detector.config_.video_reacquisition_ = false;
+        detector.config_.video_full_search_interval_ = 1;
+        detector.config_.video_region_max_area_fraction_ = 0.0;
+        detector.config_.video_motion_search_radius_px_ = 0;
+        detector.config_.min_distance_to_border_px_ = 0;
+        detector.dictionary_ = this->dictionary_;
+        detector.marker_size_ = this->marker_size_;
+        detector.refine_blocks_ = this->refine_blocks_;
+    }
+    auto& detector = *this->region_detector_;
+    detector.perimeter_longest_px_ =
+            std::max(this->plan_.segmentation_width_px_, this->plan_.segmentation_height_px_);
+    const Status plan_status =
+            detail::plan_scales(detector.config_, input.width_px_, input.height_px_,
+                                &detector.plan_, static_cast<float>(this->plan_.fxfy_));
+    if (plan_status != Status::kOk)
+        return Status::kOk;
+
+    const auto bytes = frame_workspace_bytes(detector.config_, detector.plan_, input.width_px_,
+                                             input.height_px_, detector.marker_size_);
+    if (bytes == 0U)
+        return Status::kOk;
+    if (detector.frame_.ensure_capacity(bytes, MemorySpace::kDevice, nullptr) != Status::kOk ||
+        detector.reserve_all(input, nullptr) != Status::kOk) {
+        // The parent full-frame workspace remains available if crop sizing or allocation fails.
+        return Status::kOk;
+    }
+#if defined(ARUCO3CUDA_PRECOMPUTED_RESIZE_COEFFICIENTS) && \
+        ARUCO3CUDA_PRECOMPUTED_RESIZE_COEFFICIENTS
+    const Status prepared =
+            detail::prepare_segmentation_resize(&detector.preprocess_, detector.config_, stream);
+    if (prepared != Status::kOk)
+        return prepared;
+#endif
+    const Status dispatched = detector.dispatch(input, stream);
+    if (dispatched != Status::kOk)
+        return dispatched;
+
+    const int segmentation_margin = std::max(2, this->config_.min_distance_to_border_px_);
+    const auto source_margin =
+            std::min(static_cast<double>(std::max(image.width_px_, image.height_px_)),
+                     std::ceil(segmentation_margin / this->plan_.fxfy_) + 2.0);
+    const detail::VideoRegionSearch search{crop,
+                                           change,
+                                           shift,
+                                           image.width_px_,
+                                           image.height_px_,
+                                           detector.plan_.segmentation_width_px_,
+                                           detector.plan_.segmentation_height_px_,
+                                           segmentation_margin,
+                                           static_cast<int>(source_margin)};
+    return this->frame_change_.merge_region(image, search, this->dictionary_, this->config_,
+                                            detector.candidates_, detector.detections_,
+                                            this->detections_, this->video_, stream, accepted);
+}
+
+Status Detector::Impl::detect(const ImageViewU8& image, cudaStream_t stream,
+                              std::string* out_message, bool ordered, bool* out_stationary,
+                              bool* out_region, bool* out_motion) {
+    if (out_motion != nullptr)
+        *out_motion = false;
+    if (out_stationary != nullptr)
+        *out_stationary = false;
+    if (out_region != nullptr)
+        *out_region = false;
+    const bool use_stationary = ordered && this->config_.video_full_search_interval_ > 1;
+    if (!use_stationary)
+        this->frame_change_.reset();
     if (!this->initialized_) {
         set_message(out_message, "initialize has not been called");
         return Status::kNotInitialized;
     }
     Status status = validate_image_view(image, out_message);
     if (status != Status::kOk) {
+        this->reset_history();
         return status;
     }
     // The kernels read the image directly, so host memory cannot be accepted.
     if (image.space_ != MemorySpace::kDevice && image.space_ != MemorySpace::kManaged) {
         set_message(out_message, "the input image must live in device or managed space");
+        this->reset_history();
         return Status::kInvalidImage;
     }
     if (image.width_px_ > this->config_.max_width_px_ ||
         image.height_px_ > this->config_.max_height_px_) {
         set_message(out_message, "the input exceeds max_width_px or max_height_px");
+        this->reset_history();
         return Status::kInvalidArgument;
     }
 
-    const bool layout_changed = image.data_ != this->last_data_ ||
-                                image.width_px_ != this->last_width_px_ ||
-                                image.height_px_ != this->last_height_px_ ||
+    const bool dimensions_changed =
+            image.width_px_ != this->last_width_px_ || image.height_px_ != this->last_height_px_;
+    const bool layout_changed = dimensions_changed || image.data_ != this->last_data_ ||
                                 image.pitch_bytes_ != this->last_pitch_bytes_;
+    const bool reset_history_for_frame = dimensions_changed || this->reset_history_pending_;
+    // Any later failure must force a new history on the next call.
+    this->reset_history();
     const bool rebuild_layout = layout_changed || !this->has_result_;
     if (rebuild_layout) {
         status = this->wait_for_completion(out_message);
@@ -775,31 +986,61 @@ Status Detector::Impl::detect_async(const ImageViewU8& image, cudaStream_t strea
     if (this->graph_ != nullptr && this->graph_stream_ != stream) {
         this->release_graph();
     }
-    // **The default stream cannot be captured.** CUDA does not allow capturing the legacy
-    // default stream, so when nullptr is passed the work is issued step by step as before.
-    // Passing an explicit stream folds the launch sequence into a single launch.
-    if (stream == nullptr) {
-        this->release_graph();
-        status = this->dispatch(image, stream);
+    if (use_stationary && (reset_history_for_frame || !this->frame_change_.ready())) {
+        this->frame_change_.reset();
+        status = this->frame_change_.reserve(image);
         if (status != Status::kOk) {
-            set_message(out_message, "failed to issue the kernels");
+            set_message(out_message, "cannot reserve ordered video reference storage");
+            return status;
+        }
+    }
+
+    bool stationary = false;
+    bool regional = false;
+    square_tag::ChangedRegion change;
+    square_tag::FrameTranslation shift;
+    if (use_stationary && this->frame_change_.ready() &&
+        this->frames_since_full_ < this->config_.video_full_search_interval_ - 1) {
+        status = this->frame_change_.check(image, this->dictionary_, this->config_, this->video_,
+                                           stream, stationary, change, shift);
+        if (status != Status::kOk) {
+            set_message(out_message, "cannot compare ordered video frames");
             const Status tracked = this->record_completion(stream, out_message);
             return tracked == Status::kOk ? status : tracked;
         }
-    } else {
-        if (this->graph_ == nullptr) {
+    }
+
+    if (!change.empty()) {
+        status = this->submit_region(image, change, shift, stream, regional);
+        if (status != Status::kOk) {
+            set_message(out_message, "cannot process ordered video crop");
+            const Status tracked = this->record_completion(stream, out_message);
+            return tracked == Status::kOk ? status : tracked;
+        }
+    }
+
+    if (stationary) {
+        status = detail::publish_stationary_detections(
+                this->detections_, this->video_, this->config_.video_max_pixel_delta_ == 0, stream);
+        if (status != Status::kOk)
+            set_message(out_message, "cannot publish stationary detections");
+    } else if (!regional) {
+        // The legacy default stream cannot be captured. Explicit streams replay the full route.
+        if (stream != nullptr && this->graph_ == nullptr) {
             status = this->capture_graph(image, stream, out_message);
-            if (status != Status::kOk) {
+            if (status != Status::kOk)
                 return status;
-            }
         }
-        status = detail::check_cuda(cudaGraphLaunch(this->graph_, stream), "cudaGraphLaunch",
-                                    "detector.detect_async", -1, stream);
-        if (status != Status::kOk) {
-            set_message(out_message, "cannot launch the launch sequence");
-            const Status tracked = this->record_completion(stream, out_message);
-            return tracked == Status::kOk ? status : tracked;
+        status = this->submit_full(image, stream, reset_history_for_frame, out_message);
+        if (status == Status::kOk && use_stationary) {
+            status = this->frame_change_.remember(image, stream);
+            if (status != Status::kOk)
+                set_message(out_message, "cannot save ordered video reference image");
         }
+    }
+    if (status != Status::kOk) {
+        const Status tracked = this->record_completion(stream, out_message);
+        return tracked == Status::kOk ? status : tracked;
     }
 
     status = this->record_completion(stream, out_message);
@@ -812,6 +1053,14 @@ Status Detector::Impl::detect_async(const ImageViewU8& image, cudaStream_t strea
     this->last_height_px_ = image.height_px_;
     this->last_pitch_bytes_ = image.pitch_bytes_;
     this->has_result_ = true;
+    this->reset_history_pending_ = false;
+    this->frames_since_full_ = stationary || regional ? this->frames_since_full_ + 1 : 0;
+    if (out_stationary != nullptr)
+        *out_stationary = stationary;
+    if (out_region != nullptr)
+        *out_region = regional;
+    if (out_motion != nullptr)
+        *out_motion = regional && shift.reliable;
     return Status::kOk;
 }
 
@@ -995,7 +1244,28 @@ Status Detector::detect_async(const ImageViewU8& image, cudaStream_t stream,
     if (this->impl_ == nullptr) {
         return Status::kNotInitialized;
     }
-    return this->impl_->detect_async(image, stream, out_message);
+    return this->impl_->detect(image, stream, out_message, false, nullptr, nullptr, nullptr);
+}
+
+Status Detector::detect_ordered(const ImageViewU8& image, cudaStream_t stream,
+                                std::string* out_message, bool* out_stationary, bool* out_region,
+                                bool* out_motion) {
+    if (this->impl_ == nullptr) {
+        if (out_stationary != nullptr)
+            *out_stationary = false;
+        if (out_region != nullptr)
+            *out_region = false;
+        if (out_motion != nullptr)
+            *out_motion = false;
+        return Status::kNotInitialized;
+    }
+    return this->impl_->detect(image, stream, out_message, true, out_stationary, out_region,
+                               out_motion);
+}
+
+void Detector::reset_history() noexcept {
+    if (this->impl_ != nullptr)
+        this->impl_->reset_history();
 }
 
 Status Detector::device_detections(DeviceDetections* out) const {

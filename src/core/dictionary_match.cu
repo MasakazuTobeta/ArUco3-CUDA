@@ -14,6 +14,9 @@
 #include "candidate_grid.hpp"
 #include "cell_decode.hpp"
 #include "cuda_check.hpp"
+#include "quad_extract.hpp"
+#include "square_tag_payload.cuh"
+#include "square_tag_projection.cuh"
 
 namespace aruco3cuda::detail {
 namespace {
@@ -181,6 +184,81 @@ __global__ void match_kernel(const float* ratios, const std::uint8_t* accepted,
 #endif
 }
 
+struct SourceMatchParams {
+    square_tag::DeviceGrayImage image;
+    float scale;
+    int border_cells;
+    int minimum_ring_matches;
+    float minimum_contrast;
+    bool keep_matches;
+};
+
+// One lane reads the projected word and the block searches the dictionary.
+// Primary IDs already accepted by the canonical route skip the native read.
+__device__ void match_source_candidate(const DeviceCandidates& candidates, int slot,
+                                       const DeviceDictionary& dictionary,
+                                       const SourceMatchParams& params,
+                                       const MatchBuffers& matches) {
+    if (params.keep_matches && matches.ids_[slot] >= 0)
+        return;
+
+    __shared__ MarkerCode word;
+    __shared__ bool valid;
+    __shared__ int best_id;
+    const int side = dictionary.marker_size_;
+    const int bit_count = side * side;
+    if (threadIdx.x == 0U) {
+        if (!params.keep_matches) {
+            matches.ids_[slot] = -1;
+            matches.rotations_[slot] = 0;
+            matches.distances_[slot] = bit_count + 1;
+        }
+        float2 corners[kQuadCornerCount];
+        for (int corner = 0; corner < kQuadCornerCount; ++corner) {
+            const auto index = static_cast<std::size_t>(corner) * candidates.capacity_ + slot;
+            corners[corner] = {candidates.corner_x_[index] * params.scale,
+                               candidates.corner_y_[index] * params.scale};
+        }
+        square_tag::ProjectedGray projected{params.image};
+        const auto payload = projected.project(corners)
+                                     ? square_tag::sample_projected_payload<false, true>(
+                                               projected, side, params.border_cells,
+                                               params.minimum_ring_matches, params.minimum_contrast)
+                                     : square_tag::ProjectedPayload{};
+        word = payload.bits;
+        valid = payload.valid;
+        best_id = dictionary.code_count_;
+    }
+    __syncthreads();
+    if (!valid)
+        return;
+
+    const MarkerCode mask = ~MarkerCode{0} >> (64 - bit_count);
+    for (int id = static_cast<int>(threadIdx.x); id < dictionary.code_count_;
+         id += static_cast<int>(blockDim.x)) {
+        int rotation = 0;
+        if (distance_to_id(dictionary.codes_, id, word, mask, bit_count, &rotation) == 0)
+            atomicMin(&best_id, id);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U && best_id < dictionary.code_count_) {
+        int rotation = 0;
+        distance_to_id(dictionary.codes_, best_id, word, mask, bit_count, &rotation);
+        matches.ids_[slot] = best_id;
+        matches.rotations_[slot] = rotation;
+        matches.distances_[slot] = 0;
+    }
+}
+
+__global__ void match_source_kernel(DeviceCandidates candidates, DeviceDictionary dictionary,
+                                    SourceMatchParams params, MatchBuffers matches) {
+    const long long count = *candidates.count_;
+    for (long long slot = blockIdx.x; slot < count; slot += gridDim.x) {
+        match_source_candidate(candidates, static_cast<int>(slot), dictionary, params, matches);
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 std::size_t device_dictionary_workspace_bytes(const DictionaryTable& table) {
@@ -296,6 +374,33 @@ Status match_candidates_async(const CellRatioBuffers& ratios, const DeviceCandid
             ratios.ratios_, ratios.accepted_, candidates.count_, dictionary.codes_, matches->ids_,
             matches->rotations_, matches->distances_, params);
     return check_kernel_launch("dictionary_match.match_kernel", -1, false, stream);
+}
+
+Status match_source_candidates_async(const ImageViewU8& image, int segmentation_width,
+                                     const DeviceCandidates& candidates,
+                                     const DeviceDictionary& dictionary,
+                                     const DetectorConfig& config, MatchBuffers* matches,
+                                     bool keep_matches, cudaStream_t stream) {
+    if (matches == nullptr || matches->ids_ == nullptr || matches->rotations_ == nullptr ||
+        matches->distances_ == nullptr || matches->capacity_ < candidates.capacity_ ||
+        candidates.count_ == nullptr || candidates.corner_x_ == nullptr ||
+        candidates.corner_y_ == nullptr || candidates.capacity_ <= 0 ||
+        dictionary.codes_ == nullptr || dictionary.code_count_ <= 0 ||
+        dictionary.marker_size_ < 1 || dictionary.marker_size_ > kMaxMarkerSize ||
+        image.data_ == nullptr || image.width_px_ <= 0 || image.height_px_ <= 0 ||
+        image.pitch_bytes_ < static_cast<std::size_t>(image.width_px_) || segmentation_width <= 0) {
+        return Status::kInvalidArgument;
+    }
+    const SourceMatchParams params{
+            {image.data_, image.pitch_bytes_, image.width_px_, image.height_px_},
+            static_cast<float>(image.width_px_) / segmentation_width,
+            config.marker_border_bits_,
+            config.square_payload_min_ring_matches_,
+            config.square_payload_min_contrast_,
+            keep_matches};
+    match_source_kernel<<<candidate_grid_blocks(candidates.capacity_), kMatchThreads, 0, stream>>>(
+            candidates, dictionary, params, *matches);
+    return check_kernel_launch("dictionary_match.match_source_kernel", -1, false, stream);
 }
 
 }  // namespace aruco3cuda::detail

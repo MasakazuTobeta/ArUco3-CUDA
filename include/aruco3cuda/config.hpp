@@ -245,6 +245,50 @@ struct DetectorConfig {
     /// choice on most devices; per-device values are to be determined by measurement.
     int cuda_block_dim_ = 16;
 
+    /// Retry a failed canonical match by reading a word at source resolution.
+    /// Uses the shared square-tag reader and accepts exact dictionary words only.
+    bool shared_square_payload_ = false;
+    /// Minimum count of positive black-to-white transitions among 32 samples.
+    int square_payload_min_ring_matches_ = 32;
+    /// Minimum fitted white-to-black contrast in Gray8 levels.
+    float square_payload_min_contrast_ = 5.0F;
+
+    /// Append a source tile mask to the adaptive threshold sweep. Requires
+    /// use_aruco3_detection_ = false so every candidate uses the same coordinates.
+    bool native_tile_candidates_ = false;
+    /// Tile side in source pixels, a multiple of 16.
+    int native_tile_side_px_ = 32;
+    /// Contrast floor for dim native tiles, in Gray8 levels.
+    int native_tile_dim_contrast_floor_ = 8;
+    /// Upper contrast floor for native tiles, in Gray8 levels.
+    int native_tile_contrast_floor_ = 64;
+
+    /// Try unmatched previous-frame tags against the current source image after regular detection.
+    bool video_reacquisition_ = false;
+    /// At most this many previous detections seed the next attempt.
+    int video_reacquisition_max_guides_ = 128;
+    /// Fraction of an edge length searched on each side of the previous edge.
+    float video_search_fraction_ = 0.20F;
+    /// Minimum local border contrast in Gray8 levels.
+    float video_min_edge_contrast_ = 8.0F;
+    /// Upper limit of the per-edge search radius, in source pixels.
+    float video_max_shift_px_ = 12.0F;
+
+    /// Run a full ordered search at least once per this many frames. 1 searches every frame.
+    int video_full_search_interval_ = 1;
+    /// Maximum change of any Gray8 pixel relative to the last full ordered search.
+    int video_max_pixel_delta_ = 0;
+
+    /// Maximum fraction of the source image searched by changed-region ordered detection.
+    /// A value of zero disables regional search.
+    double video_region_max_area_fraction_ = 0.0;
+    /// Source pixels padded around the changed bounding box before regional search.
+    int video_region_padding_px_ = 64;
+
+    /// Maximum integer translation in source pixels for ordered regional detection.
+    /// Zero disables motion compensation.
+    int video_motion_search_radius_px_ = 0;
+
     /// Confirms that the settings are within their valid ranges and do not contradict
     /// each other.
     ///
