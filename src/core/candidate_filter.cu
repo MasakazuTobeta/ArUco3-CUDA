@@ -384,7 +384,7 @@ Status reserve_candidates(const DetectorConfig& config, int width_px, int height
 Status build_candidates_async(const LabelBuffers& labels, const LabelStatisticsBuffers& stats,
                               const QuadBuffers& quads, const DetectorConfig& config,
                               CandidateFilterBuffers* buffers, DeviceCandidates* candidates,
-                              bool append, cudaStream_t stream) {
+                              bool append, cudaStream_t stream, int perimeter_longest_px) {
     if (buffers == nullptr || candidates == nullptr || buffers->accepted_ == nullptr ||
         buffers->edge_support_ == nullptr || buffers->base_ == nullptr ||
         candidates->corner_x_ == nullptr || labels.labels_ == nullptr ||
@@ -398,7 +398,9 @@ Status build_candidates_async(const LabelBuffers& labels, const LabelStatisticsB
     const int width = labels.width_px_;
     const int height = labels.height_px_;
     const int label_capacity = buffers->capacity_;
-    const int longest = (width > height) ? width : height;
+    const int longest = perimeter_longest_px > 0 ? perimeter_longest_px
+                        : (width > height)       ? width
+                                                 : height;
 
     FilterCriteria criteria;
     criteria.min_perimeter_ =

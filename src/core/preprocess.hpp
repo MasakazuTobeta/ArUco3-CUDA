@@ -148,6 +148,7 @@ struct PreprocessBuffers {
 /// @param height_px Input height. At least 1.
 /// @param out Receives the plan on success; left unchanged on failure. Must not
 ///            be nullptr.
+/// @param fxfy_override Optional positive scale of the full image when planning a crop.
 /// @return kOk, or kInvalidArgument.
 ///
 /// Ownership: retains none of the regions passed as arguments.
@@ -156,7 +157,8 @@ struct PreprocessBuffers {
 ///
 /// Example input: default configuration, 1280x720
 /// Example output: fxfy_ = 0.3333, segmentation 427x240
-Status plan_scales(const DetectorConfig& config, int width_px, int height_px, ScalePlan* out);
+Status plan_scales(const DetectorConfig& config, int width_px, int height_px, ScalePlan* out,
+                   float fxfy_override = 0.0F);
 
 /// Returns the workspace capacity the plan requires.
 ///

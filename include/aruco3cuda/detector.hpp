@@ -138,6 +138,56 @@ public:
     Status detect_async(const ImageViewU8& image, cudaStream_t stream,
                         std::string* out_message = nullptr);
 
+    /// Submits the next frame of an ordered video and optionally skips a full search.
+    ///
+    /// A search interval larger than one enables a comparison against the latest full-search frame.
+    /// Exact pixel agreement permits reuse of complete results. With a nonzero maximum pixel delta,
+    /// every prior detection must pass current-image geometry and exact payload verification.
+    /// A new tag whose pixels stay within the tolerance may wait until the next full search.
+    /// Exact regional detection can search a padded crop and keep complete detections outside it.
+    /// Opt-in translation aligns the comparison and revalidates each prior tag in the current
+    /// image before merging detections.
+    /// Calling detect_async() also forces the next ordered frame to perform a full search.
+    ///
+    /// @param image Current Gray8 frame in device or managed space. The same lifetime rules as
+    ///              detect_async() apply.
+    /// @param stream Stream for detector work. nullptr means the default stream.
+    /// @param out_message On failure, receives the reason. May be nullptr.
+    /// @param out_stationary Optional host pointer written during the call. True on success when
+    ///                       the full search was skipped, false otherwise.
+    /// @param out_region Optional host pointer written during the call. True on success when a
+    ///                   changed-region search replaced the full search, false otherwise.
+    /// @param out_motion Optional host pointer written during the call. True if an estimated
+    ///                   translation was used in an accepted changed-region search.
+    /// @return The same statuses as detect_async().
+    ///
+    /// Ownership: follows the same image and result ownership as detect_async(). The detector
+    ///            lazily reserves storage for the reference frame and optional crop workspace.
+    /// Synchronization: eligible stationary submissions synchronize the comparison and, when
+    ///                  needed, guide validation or crop merging. Result publication and fallback
+    ///                  full-search work are submitted on the stream and may still be pending at
+    ///                  return.
+    ///
+    /// Example input: a second unchanged frame with an interval of 8.
+    /// Example output: kOk with out_stationary true if complete reference results are available.
+    Status detect_ordered(const ImageViewU8& image, cudaStream_t stream,
+                          std::string* out_message = nullptr, bool* out_stationary = nullptr,
+                          bool* out_region = nullptr, bool* out_motion = nullptr);
+
+    /// Start an independent sequence on the next submission in video reacquisition mode.
+    ///
+    /// Reinitialization, a dimension change, and a failed, truncated, or empty frame also clear
+    /// the previous detections. The history only guides current-image validation.
+    /// Calling this does not affect the most recent detection result.
+    ///
+    /// Ownership: the detector retains no caller memory.
+    /// Synchronization: schedules the reset for the next submission, ordered with prior work
+    ///                  using the detector's completion event. This call does not synchronize.
+    ///
+    /// Example input: after the last frame of a video, before submitting another video.
+    /// Example output: the next detect_async() starts without history.
+    void reset_history() noexcept;
+
     /// Copies out the device-resident results of the most recent detect_async().
     ///
     /// No synchronization takes place. The contents of the memory pointed at are not

@@ -415,6 +415,669 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
+TEST(DetectorTest, native_tile_appends_candidates_and_clears_reused_graph) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Mat scene = make_scene(640, 480, cv::Point(227, 141));
+    const cv::Mat blank(scene.size(), CV_8UC1, cv::Scalar(235));
+    auto config = config_for(scene);
+    config.native_tile_candidates_ = true;
+    EXPECT_EQ(config.validate(), Status::kInvalidConfig);
+    config.use_aruco3_detection_ = false;
+    config.corner_refine_method_ = aruco3cuda::CornerRefineMethod::kNone;
+    config.adaptive_thresh_constant_ = 255;
+    config.error_correction_rate_ = 0;
+
+    SceneImage image;
+    ASSERT_TRUE(image.upload(scene));
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    std::string message;
+    HostDetections detections;
+
+    config.native_tile_candidates_ = false;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+    EXPECT_TRUE(detections.ids_.empty());
+
+    config.native_tile_candidates_ = true;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    for (const cv::Mat* frame : {&scene, &blank, &scene}) {
+        ASSERT_TRUE(image.upload(*frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk)
+                << message;
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+        if (frame == &scene) {
+            EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+        } else {
+            EXPECT_TRUE(detections.ids_.empty());
+        }
+    }
+}
+
+TEST(DetectorTest, video_reacquires_current_geometry_without_displacing_regular_detection) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point left(71, 107);
+    const cv::Point right(379, 141);
+    const cv::Point moved = left + cv::Point(4, 3);
+    const cv::Rect right_marker(right.x, right.y, kMarkerSidePx, kMarkerSidePx);
+    const auto bright = make_scene(640, 480, left);
+    cv::Mat seed = bright.clone();
+    make_scene(640, 480, right)(right_marker).copyTo(seed(right_marker));
+
+    const auto dim = [&](int id) {
+        cv::Mat result;
+        make_scene(seed.cols, seed.rows, moved, id).convertTo(result, CV_8U, 20.0 / 255, 90);
+        return result;
+    };
+    const cv::Mat dim_original = dim(kMarkerId);
+    const cv::Mat dim_replacement = dim(7);
+    cv::Mat mixed = dim_original.clone();
+    const cv::Rect right_patch = right_marker + cv::Size(32, 32) - cv::Point(16, 16);
+    seed(right_patch).copyTo(mixed(right_patch));
+    const cv::Mat blank(seed.size(), CV_8UC1, cv::Scalar(110));
+
+    auto config = config_for(seed);
+    config.use_aruco3_detection_ = false;
+    config.corner_refine_method_ = aruco3cuda::CornerRefineMethod::kNone;
+    config.adaptive_thresh_constant_ = 32;
+    config.error_correction_rate_ = 0;
+
+    SceneImage image;
+    SceneImage alternate;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    HostDetections detections;
+    std::string message;
+    const auto submit = [&](const cv::Mat& frame, SceneImage& input) {
+        ASSERT_TRUE(input.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        ASSERT_EQ(detector.detect_async(input.view(), stream.get(), &message), Status::kOk)
+                << message;
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+    };
+
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_NO_FATAL_FAILURE(submit(mixed, image));
+    ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+    const auto regular_corners = corners_of(detections, 0);
+
+    config.video_reacquisition_ = true;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_NO_FATAL_FAILURE(submit(seed, image));
+    ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId, kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(mixed, image));
+    ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId, kMarkerId}));
+    EXPECT_EQ(corners_of(detections, 0), regular_corners);
+    EXPECT_EQ(detections.rotations_[1], 0);
+    const auto quad = corners_of(detections, 1);
+    const float x = static_cast<float>(moved.x);
+    const float y = static_cast<float>(moved.y);
+    const float side = static_cast<float>(kMarkerSidePx - 1);
+    const std::vector<cv::Point2f> expected{
+            {x, y}, {x + side, y}, {x + side, y + side}, {x, y + side}};
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        EXPECT_LT(cv::norm(quad[i] - expected[i]), 2.0);
+
+    // A different ID occupies the old guide in the next frame. Its edges alone cannot recover it.
+    ASSERT_NO_FATAL_FAILURE(submit(dim_replacement, image));
+    EXPECT_TRUE(detections.ids_.empty());
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, image));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    ASSERT_NO_FATAL_FAILURE(submit(bright, image));
+    ASSERT_EQ(detections.ids_.size(), 1U);
+    ASSERT_NO_FATAL_FAILURE(submit(blank, image));
+    EXPECT_TRUE(detections.ids_.empty());
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, image));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    ASSERT_NO_FATAL_FAILURE(submit(bright, image));
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, image));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    ASSERT_NO_FATAL_FAILURE(submit(bright, image));
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, alternate));
+    EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+
+    ASSERT_NO_FATAL_FAILURE(submit(bright, image));
+    const cv::Mat cropped = dim_original(cv::Rect(0, 0, seed.cols - 1, seed.rows));
+    ASSERT_NO_FATAL_FAILURE(submit(cropped, alternate));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    // A visually rotated tag still seeds its guide in dictionary corner order.
+    const auto rotate_marker = [](const cv::Mat& frame, const cv::Point& origin) {
+        cv::Mat result = frame.clone();
+        const cv::Rect marker(origin.x, origin.y, kMarkerSidePx, kMarkerSidePx);
+        cv::Mat rotated;
+        cv::rotate(frame(marker), rotated, cv::ROTATE_90_CLOCKWISE);
+        rotated.copyTo(result(marker));
+        return result;
+    };
+    const cv::Mat rotated_bright = rotate_marker(bright, left);
+    const cv::Mat rotated_dim = rotate_marker(dim_original, moved);
+    ASSERT_NO_FATAL_FAILURE(submit(rotated_bright, image));
+    ASSERT_EQ(detections.ids_.size(), 1U);
+    const auto rotated_seed_corners = corners_of(detections, 0);
+    ASSERT_NO_FATAL_FAILURE(submit(rotated_dim, image));
+    ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+    const auto rotated_quad = corners_of(detections, 0);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        EXPECT_LT(cv::norm(rotated_quad[i] - rotated_seed_corners[i] - cv::Point2f(4.F, 3.F)), 2.0);
+
+    // An unsupported large rotation must fall back on independent discovery.
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, image));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    ASSERT_NO_FATAL_FAILURE(submit(bright, image));
+    EXPECT_EQ(detector.detect_async({}, stream.get(), &message), Status::kInvalidImage);
+    ASSERT_NO_FATAL_FAILURE(submit(dim_original, image));
+    EXPECT_TRUE(detections.ids_.empty());
+}
+
+TEST(DetectorTest, ordered_video_skips_exact_frames_and_rediscovers_changes) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const auto original = make_scene(640, 480, cv::Point(75, 143));
+    const cv::Point entry(350, 101);
+    const cv::Rect entry_marker(entry.x, entry.y, kMarkerSidePx, kMarkerSidePx);
+    const cv::Mat blank(original.size(), CV_8UC1, cv::Scalar(235));
+    cv::Mat entered = original.clone();
+    make_scene(640, 480, entry, 7)(entry_marker).copyTo(entered(entry_marker));
+    auto config = config_for(original);
+    config.video_full_search_interval_ = 3;
+    EXPECT_EQ(config.validate(), Status::kInvalidConfig);
+    config.video_reacquisition_ = true;
+    SceneImage input;
+    SceneImage alternate;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    HostDetections detections;
+    std::string message;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+
+    const auto submit = [&](const cv::Mat& frame, SceneImage& target, bool expected_skip) {
+        ASSERT_TRUE(target.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        bool skipped = !expected_skip;
+        ASSERT_EQ(detector.detect_ordered(target.view(), stream.get(), &message, &skipped),
+                  Status::kOk)
+                << message;
+        EXPECT_EQ(skipped, expected_skip);
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(submit(original, input, false));
+    ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+    const auto prior = detections;
+    ASSERT_NO_FATAL_FAILURE(submit(original, input, true));
+    EXPECT_EQ(detections.ids_, prior.ids_);
+    EXPECT_EQ(detections.rotations_, prior.rotations_);
+    EXPECT_EQ(detections.corners_, prior.corners_);
+    ASSERT_NO_FATAL_FAILURE(submit(original, alternate, true));
+    EXPECT_EQ(detections.corners_, prior.corners_);
+    ASSERT_NO_FATAL_FAILURE(submit(original, input, false));  // Scheduled full search.
+    ASSERT_NO_FATAL_FAILURE(submit(entered, input, false));
+    std::sort(detections.ids_.begin(), detections.ids_.end());
+    EXPECT_EQ(detections.ids_, (std::vector<int>{7, kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(blank, input, false));
+    EXPECT_TRUE(detections.ids_.empty());
+    ASSERT_NO_FATAL_FAILURE(submit(blank, input, true));
+    EXPECT_TRUE(detections.ids_.empty());
+
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(blank, input, false));
+    ASSERT_EQ(detector.detect_async(input.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+    ASSERT_NO_FATAL_FAILURE(submit(blank, input, false));
+    ASSERT_NO_FATAL_FAILURE(submit(blank(cv::Rect(0, 0, 639, 480)), alternate, false));
+
+    // When more detections were found than can be retained, there is no complete certificate.
+    config.video_reacquisition_max_guides_ = 1;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_NO_FATAL_FAILURE(submit(entered, input, false));
+    EXPECT_EQ(detections.ids_.size(), 2U);
+    ASSERT_NO_FATAL_FAILURE(submit(entered, input, false));
+    EXPECT_EQ(detections.ids_.size(), 2U);
+}
+
+TEST(DetectorTest, ordered_tolerant_video_requires_current_payloads) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point position(179, 101);
+    const cv::Mat first = make_scene(640, 480, position);
+    cv::Mat adjusted;
+    first.convertTo(adjusted, CV_8U, 0.95, 4);
+    const cv::Mat replacement = make_scene(640, 480, position, 7);
+    const cv::Mat blank(first.size(), CV_8UC1, cv::Scalar(235));
+    auto config = config_for(first);
+    config.video_reacquisition_ = true;
+    config.video_full_search_interval_ = 6;
+    // Admit even a replacement through the pixel test to exercise guide rejection.
+    config.video_max_pixel_delta_ = 255;
+    SceneImage input;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    HostDetections detections;
+    std::string message;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+
+    const auto submit = [&](const cv::Mat& frame, bool expected_skip, std::vector<int> ids) {
+        ASSERT_TRUE(input.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        bool skipped = !expected_skip;
+        ASSERT_EQ(detector.detect_ordered(input.view(), stream.get(), &message, &skipped),
+                  Status::kOk)
+                << message;
+        EXPECT_EQ(skipped, expected_skip);
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+        EXPECT_EQ(detections.ids_, ids);
+    };
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, {kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(adjusted, true, {kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(replacement, false, {7}));
+    ASSERT_NO_FATAL_FAILURE(submit(blank, false, {}));
+    ASSERT_NO_FATAL_FAILURE(submit(blank, false, {}));
+}
+
+TEST(DetectorTest, ordered_video_searches_changed_crop_and_updates_reference) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point left(179, 201);
+    const cv::Point moved = left + cv::Point(11, -8);
+
+    for (const bool aruco3 : {false, true}) {
+        SCOPED_TRACE(aruco3);
+        // In ArUco3 mode the fixed tag is wholly inside the padded crop but outside
+        // the changed pixels. In source-size mode it is outside the crop as well.
+        const cv::Point fixed(aruco3 ? 399 : 851, 277);
+        const cv::Mat original = make_scene(1280, 720, fixed);
+        const auto with_left = [&](cv::Point origin) {
+            cv::Mat result = original.clone();
+            const cv::Rect marker(origin.x, origin.y, kMarkerSidePx, kMarkerSidePx);
+            make_scene(result.cols, result.rows, origin, 7)(marker).copyTo(result(marker));
+            return result;
+        };
+        const cv::Mat entered = with_left(left);
+        const cv::Mat shifted = with_left(moved);
+        cv::Mat global;
+        original.convertTo(global, CV_8U, 1, -3);
+
+        auto config = config_for(original);
+        config.use_aruco3_detection_ = aruco3;
+        config.corner_refine_method_ = aruco3 ? aruco3cuda::CornerRefineMethod::kSubpix
+                                              : aruco3cuda::CornerRefineMethod::kNone;
+        config.video_region_max_area_fraction_ = aruco3 ? 0.52 : 0.20;
+        config.video_region_padding_px_ = aruco3 ? 240 : 64;
+        EXPECT_EQ(config.validate(), Status::kInvalidConfig);
+        config.video_reacquisition_ = true;
+        config.video_full_search_interval_ = 12;
+        config.video_max_pixel_delta_ = 1;
+        EXPECT_EQ(config.validate(), Status::kInvalidConfig);
+        config.video_max_pixel_delta_ = 0;
+
+        SceneImage input;
+        OwnedStream stream;
+        ASSERT_NE(stream.get(), nullptr);
+        Detector detector;
+        HostDetections detections;
+        std::string message;
+        ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+
+        const auto submit = [&](const cv::Mat& frame, bool expected_stationary,
+                                bool expected_region) {
+            ASSERT_TRUE(input.upload(frame));
+            ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+            bool stationary = !expected_stationary;
+            bool regional = !expected_region;
+            ASSERT_EQ(detector.detect_ordered(input.view(), stream.get(), &message, &stationary,
+                                              &regional),
+                      Status::kOk)
+                    << message;
+            EXPECT_EQ(stationary, expected_stationary);
+            EXPECT_EQ(regional, expected_region);
+            ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk)
+                    << message;
+        };
+        const auto corners_for = [&](int id) {
+            const auto index = std::find(detections.ids_.begin(), detections.ids_.end(), id);
+            EXPECT_NE(index, detections.ids_.end()) << id;
+            return index == detections.ids_.end()
+                           ? std::vector<cv::Point2f>{}
+                           : corners_of(detections,
+                                        static_cast<std::size_t>(index - detections.ids_.begin()));
+        };
+        const auto read_source = [&](int id, int& result) {
+            const auto found = std::find(detections.ids_.begin(), detections.ids_.end(), id);
+            ASSERT_NE(found, detections.ids_.end());
+            DeviceDetections device;
+            ASSERT_EQ(detector.device_detections(&device), Status::kOk);
+            ASSERT_EQ(cudaMemcpy(&result, device.source_ + (found - detections.ids_.begin()),
+                                 sizeof(result), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+        };
+        const auto expected_quad = [](cv::Point origin) {
+            const cv::Point2f p(origin);
+            const float last = kMarkerSidePx - 1;
+            return std::vector<cv::Point2f>{p, p + cv::Point2f(last, 0),
+                                            p + cv::Point2f(last, last), p + cv::Point2f(0, last)};
+        };
+
+        ASSERT_NO_FATAL_FAILURE(submit(original, false, false));
+        ASSERT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+        const auto fixed_corners = corners_for(kMarkerId);
+        int fixed_source = -1;
+        ASSERT_NO_FATAL_FAILURE(read_source(kMarkerId, fixed_source));
+        EXPECT_GE(fixed_source, 0);
+        ASSERT_NO_FATAL_FAILURE(submit(entered, false, true));
+        ASSERT_EQ(detections.ids_.size(), 2U);
+        ASSERT_EQ(corners_for(7).size(), 4U);
+        EXPECT_LT(quad_distance(corners_for(7), expected_quad(left)), 3.0);
+        EXPECT_EQ(corners_for(kMarkerId), fixed_corners);
+        int current_source = -1;
+        ASSERT_NO_FATAL_FAILURE(read_source(kMarkerId, current_source));
+        EXPECT_EQ(current_source, fixed_source);
+
+        ASSERT_NO_FATAL_FAILURE(submit(entered, true, false));
+        EXPECT_EQ(detections.ids_.size(), 2U);
+        ASSERT_NO_FATAL_FAILURE(submit(shifted, false, true));
+        ASSERT_EQ(corners_for(7).size(), 4U);
+        EXPECT_LT(quad_distance(corners_for(7), expected_quad(moved)), 3.0);
+        ASSERT_NO_FATAL_FAILURE(submit(entered, false, true));
+        ASSERT_EQ(corners_for(7).size(), 4U);
+        EXPECT_LT(quad_distance(corners_for(7), expected_quad(left)), 3.0);
+        ASSERT_NO_FATAL_FAILURE(submit(original, false, false));
+        EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+        EXPECT_EQ(corners_for(kMarkerId), fixed_corners);
+        ASSERT_NO_FATAL_FAILURE(submit(original, true, false));
+        EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+        ASSERT_NO_FATAL_FAILURE(submit(global, false, false));
+        EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+        detector.reset_history();
+        ASSERT_NO_FATAL_FAILURE(submit(global, false, false));
+        EXPECT_EQ(detections.ids_, (std::vector<int>{kMarkerId}));
+    }
+}
+
+TEST(DetectorTest, ordered_video_falls_back_on_straddling_or_unexplained_changes) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point origin(232, 167);
+    const cv::Mat original = make_scene(640, 480, origin);
+    cv::Mat changed = original.clone();
+    changed.at<std::uint8_t>(origin.y + 20, origin.x - 2) = 231;
+    auto config = config_for(original);
+    config.video_reacquisition_ = true;
+    config.video_full_search_interval_ = 8;
+    config.video_region_max_area_fraction_ = 0.25;
+    config.video_region_padding_px_ = 16;
+
+    SceneImage input;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    std::string message;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    const auto submit = [&](const cv::Mat& frame, bool expected_stationary, bool tagged) {
+        ASSERT_TRUE(input.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        bool stationary = !expected_stationary;
+        bool regional = true;
+        ASSERT_EQ(detector.detect_ordered(input.view(), stream.get(), &message, &stationary,
+                                          &regional),
+                  Status::kOk)
+                << message;
+        EXPECT_EQ(stationary, expected_stationary);
+        EXPECT_FALSE(regional);
+        HostDetections detections;
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+        const auto ids = tagged ? std::vector<int>{kMarkerId} : std::vector<int>{};
+        EXPECT_EQ(detections.ids_, ids);
+    };
+    ASSERT_NO_FATAL_FAILURE(submit(original, false, true));
+    ASSERT_NO_FATAL_FAILURE(submit(changed, false, true));
+    ASSERT_NO_FATAL_FAILURE(submit(changed, true, true));
+
+    // Non-tag motion in a blank frame must not be certified by an empty crop.
+    detector.reset_history();
+    const cv::Mat blank(original.size(), CV_8UC1, cv::Scalar(235));
+    cv::Mat disturbed = blank.clone();
+    disturbed(cv::Rect(154, 117, 13, 7)).setTo(20);
+    ASSERT_NO_FATAL_FAILURE(submit(blank, false, false));
+    ASSERT_NO_FATAL_FAILURE(submit(disturbed, false, false));
+    ASSERT_NO_FATAL_FAILURE(submit(disturbed, true, false));
+}
+
+TEST(DetectorTest, ordered_crop_revalidates_affected_tags_missing_from_discovery) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point left(179, 239);
+    const cv::Point right(427, 239);
+    const cv::Rect left_marker(left.x, left.y, kMarkerSidePx, kMarkerSidePx);
+    const cv::Rect right_marker(right.x, right.y, kMarkerSidePx, kMarkerSidePx);
+    const cv::Rect left_patch = left_marker + cv::Size(64, 64) - cv::Point(32, 32);
+    const cv::Mat seed = make_scene(1280, 720, left);
+    cv::Mat dim = seed.clone();
+    seed(left_patch).convertTo(dim(left_patch), CV_8U, 20.0 / 255, 90);
+
+    cv::Mat seed_two = seed.clone();
+    make_scene(1280, 720, right, 7)(right_marker).copyTo(seed_two(right_marker));
+    cv::Mat partially_dim = dim.clone();
+    make_scene(1280, 720, right, 17)(right_marker).copyTo(partially_dim(right_marker));
+    cv::Mat disjoint = dim.clone();
+    disjoint(cv::Rect(779, 260, 11, 9)).setTo(210);
+
+    auto config = config_for(seed);
+    config.use_aruco3_detection_ = false;
+    config.corner_refine_method_ = aruco3cuda::CornerRefineMethod::kNone;
+    config.adaptive_thresh_constant_ = 32;
+    config.error_correction_rate_ = 0.0;
+    config.video_reacquisition_ = true;
+    config.video_full_search_interval_ = 8;
+    config.video_region_max_area_fraction_ = 0.55;
+
+    SceneImage input;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    std::string message;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    const auto submit = [&](const cv::Mat& frame, bool expected_region, std::vector<int> ids) {
+        ASSERT_TRUE(input.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        bool regional = !expected_region;
+        ASSERT_EQ(detector.detect_ordered(input.view(), stream.get(), &message, nullptr, &regional),
+                  Status::kOk)
+                << message;
+        EXPECT_EQ(regional, expected_region);
+        HostDetections detections;
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+        std::sort(detections.ids_.begin(), detections.ids_.end());
+        EXPECT_EQ(detections.ids_, ids);
+    };
+
+    // The dim tag falls below the threshold sweep's contrast requirement. Its current
+    // edges and exact payload still allow verification when a previous guide is available.
+    ASSERT_NO_FATAL_FAILURE(submit(dim, false, {}));
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(seed, false, {kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(dim, true, {kMarkerId}));
+
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(seed_two, false, {7, kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(partially_dim, true, {17, kMarkerId}));
+
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(seed, false, {kMarkerId}));
+    // A separate distant disturbance cannot use the affected tag to explain its crop.
+    ASSERT_NO_FATAL_FAILURE(submit(disjoint, false, {kMarkerId}));
+}
+
+TEST(DetectorTest, ordered_motion_verifies_shifted_guides_and_searches_exposed_strip) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "no CUDA device available";
+    }
+    const cv::Point marker(213, 159);
+    const cv::Rect tag(marker.x, marker.y, kMarkerSidePx, kMarkerSidePx);
+    cv::Mat texture(480, 640, CV_8UC1);
+    cv::RNG random(202234);
+    random.fill(texture, cv::RNG::UNIFORM, 220, 240);
+    cv::Mat first = texture.clone();
+    make_scene(640, 480, marker)(tag).copyTo(first(tag));
+    const auto shifted = [](const cv::Mat& source, int dx, int dy) {
+        cv::Mat output(source.size(), CV_8UC1, cv::Scalar(233));
+        source(cv::Rect(0, 0, source.cols - dx, source.rows - dy))
+                .copyTo(output(cv::Rect(dx, dy, source.cols - dx, source.rows - dy)));
+        return output;
+    };
+    const cv::Mat moved = shifted(first, 7, 0);
+    const cv::Mat diagonal = shifted(first, 5, 4);
+    const cv::Mat removed = shifted(texture, 7, 0);
+    cv::Mat entered = shifted(first, 24, 0);
+    const cv::Rect incoming(6, 117, 16, 16);
+    cv::Mat small_marker;
+    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_MIP_36h12)
+            .generateImageMarker(7, incoming.width, small_marker, 1);
+    small_marker.copyTo(entered(incoming));
+
+    auto config = config_for(first);
+    config.use_aruco3_detection_ = false;
+    config.corner_refine_method_ = aruco3cuda::CornerRefineMethod::kNone;
+    config.adaptive_thresh_constant_ = 32;
+    config.error_correction_rate_ = 0.0;
+    config.video_reacquisition_ = true;
+    config.video_full_search_interval_ = 12;
+    config.video_motion_search_radius_px_ = 24;
+    EXPECT_EQ(config.validate(), Status::kInvalidConfig);
+    config.video_region_max_area_fraction_ = 0.20;
+    EXPECT_EQ(config.validate(), Status::kOk);
+
+    SceneImage input;
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    Detector detector;
+    HostDetections detections;
+    std::string message;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    const auto submit = [&](const cv::Mat& frame, bool expected_motion, bool expected_stationary,
+                            std::vector<int> ids) {
+        ASSERT_TRUE(input.upload(frame));
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        bool stationary = !expected_stationary;
+        bool motion = !expected_motion;
+        bool regional = !expected_motion;
+        ASSERT_EQ(detector.detect_ordered(input.view(), stream.get(), &message, &stationary,
+                                          &regional, &motion),
+                  Status::kOk)
+                << message;
+        EXPECT_EQ(motion, expected_motion);
+        EXPECT_EQ(stationary, expected_stationary);
+        EXPECT_EQ(regional, expected_motion);
+        ASSERT_EQ(detector.download(&detections, stream.get(), &message), Status::kOk) << message;
+        auto sorted = detections.ids_;
+        std::sort(sorted.begin(), sorted.end());
+        EXPECT_EQ(sorted, ids);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
+    ASSERT_EQ(detections.ids_.size(), 1U);
+    const auto before = corners_of(detections, 0);
+    ASSERT_NO_FATAL_FAILURE(submit(moved, true, false, {kMarkerId}));
+    ASSERT_EQ(detections.ids_.size(), 1U);
+    const auto after = corners_of(detections, 0);
+    for (std::size_t i = 0; i < before.size(); ++i)
+        EXPECT_LT(cv::norm(after[i] - before[i] - cv::Point2f(7.F, 0.F)), 2.0);
+    ASSERT_NO_FATAL_FAILURE(submit(moved, false, true, {kMarkerId}));
+    EXPECT_EQ(corners_of(detections, 0), after);
+    ASSERT_NO_FATAL_FAILURE(submit(first, true, false, {kMarkerId}));
+
+    // A new tag in the exposed strip comes from current crop discovery.
+    ASSERT_NO_FATAL_FAILURE(submit(entered, true, false, {7, kMarkerId}));
+    EXPECT_EQ(std::count(detections.ids_.begin(), detections.ids_.end(), 7), 1);
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
+
+    // Two exposed edges exceed the single-crop policy and trigger full search.
+    ASSERT_NO_FATAL_FAILURE(submit(diagonal, false, false, {kMarkerId}));
+    detector.reset_history();
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
+    // A motion estimate cannot certify a prior marker that is no longer visible.
+    ASSERT_NO_FATAL_FAILURE(submit(removed, false, false, {}));
+
+    config.video_motion_confidence_.min_improvement_levels_ = 255.F;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_NO_FATAL_FAILURE(submit(first, false, false, {kMarkerId}));
+    ASSERT_NO_FATAL_FAILURE(submit(moved, false, false, {kMarkerId}));
+}
+
+TEST(DetectorTest, source_payload_recovers_exact_word_and_drops_removed_tag) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "skipping: no CUDA device available in this environment";
+    }
+    const cv::Mat scene = make_scene(1280, 720, cv::Point(400, 260));
+    auto config = config_for(scene);
+    // Force uniform votes in the canonical reader. The native reader sees the
+    // actual cells and uses its independent, configurable contrast threshold.
+    config.min_otsu_std_dev_ = 255;
+    config.error_correction_rate_ = 0;
+    SceneImage image;
+    ASSERT_TRUE(image.upload(scene));
+    OwnedStream stream;
+    ASSERT_NE(stream.get(), nullptr);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    Detector detector;
+    std::string message;
+    HostDetections canonical;
+    ASSERT_EQ(detector.initialize(table(), config_for(scene), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.download(&canonical, stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(canonical.ids_, (std::vector<int>{kMarkerId}));
+
+    HostDetections tags;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.download(&tags, stream.get(), &message), Status::kOk) << message;
+    EXPECT_TRUE(tags.ids_.empty());
+
+    config.shared_square_payload_ = true;
+    ASSERT_EQ(detector.initialize(table(), config, &message), Status::kOk) << message;
+    ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.download(&tags, stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(tags.ids_, canonical.ids_);
+    EXPECT_EQ(tags.rotations_, canonical.rotations_);
+    const std::vector<cv::Point2f> expected{{400, 260}, {559, 260}, {559, 419}, {400, 419}};
+    // A contour may start from any vertex. The public corners, after applying
+    // the decoded rotation, must start at the canonical top-left vertex.
+    const auto actual = corners_of(tags, 0);
+    for (std::size_t corner = 0; corner < expected.size(); ++corner) {
+        EXPECT_LT(cv::norm(actual[corner] - expected[corner]), 1.0);
+    }
+
+    const cv::Mat blank(scene.size(), CV_8UC1, cv::Scalar(235));
+    ASSERT_TRUE(image.upload(blank));
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    ASSERT_EQ(detector.detect_async(image.view(), stream.get(), &message), Status::kOk) << message;
+    ASSERT_EQ(detector.download(&tags, stream.get(), &message), Status::kOk) << message;
+    EXPECT_TRUE(tags.ids_.empty());
+}
+
 /// Reduces a detection result to a comparable form.
 std::string digest_of(const HostDetections& detections) {
     std::ostringstream out;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include "../src/core/square_tag_tile.hpp"
 #include "cpu_gray_bits.hpp"
 #if defined(__aarch64__) && defined(__AARCH64EL__)
 #include <arm_neon.h>
@@ -14,12 +15,12 @@
 
 namespace aruco3cuda::cpu::detail {
 namespace {
-int threshold_for_range(int low, int high, const CpuNativeTileOptions& options) {
-    const int floor = std::clamp(high / 2, options.dim_contrast_floor_, options.contrast_floor_);
-    return high - low >= floor ? (low + high) / 2 : -1;
+int limit_for_range(int low, int high, const CpuNativeTileOptions& options) {
+    return square_tag::tile_dark_limit(low, high, options.dim_contrast_floor_,
+                                       options.contrast_floor_);
 }
 
-int tile_threshold(const cv::Mat& gray, const cv::Rect& tile, const CpuNativeTileOptions& options) {
+int tile_limit(const cv::Mat& gray, const cv::Rect& tile, const CpuNativeTileOptions& options) {
     int low = 255, high = 0;
 #if defined(__aarch64__) && defined(__AARCH64EL__)
     auto lowest = vdupq_n_u8(255), highest = vdupq_n_u8(0);
@@ -43,12 +44,7 @@ int tile_threshold(const cv::Mat& gray, const cv::Rect& tile, const CpuNativeTil
     low = std::min(low, int(vminvq_u8(lowest)));
     high = std::max(high, int(vmaxvq_u8(highest)));
 #endif
-    return threshold_for_range(low, high, options);
-}
-
-std::uint64_t retain_axial_neighbors(std::uint64_t value, std::uint64_t left, std::uint64_t right,
-                                     std::uint64_t above, std::uint64_t below) {
-    return value & ((left & right) | (above & below) | ((left | right) & (above | below)));
+    return limit_for_range(low, high, options);
 }
 
 void pack_row(const std::uint8_t* top, const std::uint8_t* bottom, int width,
@@ -111,7 +107,7 @@ void pack_tile_words(const cv::Mat& image, int x, int y, int rows,
     uint8x16_t cutoffs[kTiles];
     for (int tile = 0; tile < kTiles; ++tile) {
         const int low = vminvq_u8(lowest[tile]), high = vmaxvq_u8(highest[tile]);
-        limits[tile] = static_cast<std::uint8_t>(threshold_for_range(low, high, options) + 1);
+        limits[tile] = static_cast<std::uint8_t>(limit_for_range(low, high, options));
         cutoffs[tile] = vdupq_n_u8(limits[tile]);
     }
     const GrayComparisonBits comparison;
@@ -166,7 +162,7 @@ void pack_tile_words(const cv::Mat& image, int x, int y, int rows,
     for (int half = 0; half < 2 * kWords; ++half) {
         const int low = minimum_lane(lowest[half]);
         const int high = 255 - minimum_lane(_mm256_xor_si256(highest[half], low_byte));
-        const int level = threshold_for_range(low, high, options) + 1;
+        const int level = limit_for_range(low, high, options);
         needed[half / 2] |= level != 0;
         limit[half] = _mm256_set1_epi8(static_cast<char>(level ^ 128));
     }
@@ -222,7 +218,7 @@ void filter_tile_mask(int height, int words, const std::vector<std::uint64_t>& u
             const auto value = current[x];
             const auto left = (value << 1) | (previous >> 63);
             const auto right = (value >> 1) | (next << 63);
-            return retain_axial_neighbors(value, left, right, above[x], below[x]);
+            return square_tag::retain_axial_neighbors(value, left, right, above[x], below[x]);
         };
         output[0] = filter(0, 0, words > 1 ? current[1] : 0);
         for (int x = 1; x + 1 < words; ++x)
@@ -256,7 +252,7 @@ cv::Size NativeTileMask::build(const cv::Mat& image, const CpuNativeTileOptions&
         for (int x = 0; x < image.cols; x += side) {
             const cv::Rect tile(x, y, std::min(side, image.cols - x), rows);
             // Zero rejects a tile. Otherwise the limit is exclusive, including in dim tiles.
-            const auto limit = static_cast<std::uint8_t>(tile_threshold(image, tile, options) + 1);
+            const auto limit = static_cast<std::uint8_t>(tile_limit(image, tile, options));
             std::fill_n(limits_.begin() + x / 16, (tile.width + 15) / 16, limit);
         }
         for (int row = y; row < y + rows; row += 2) {
@@ -281,7 +277,7 @@ void NativeTileMask::build_window(const cv::Mat& image, cv::Rect window,
         const int tile_height = std::min(side, image.rows - y);
         for (int x = window.x / side * side; x < end.x; x += side) {
             const cv::Rect tile(x, y, std::min(side, image.cols - x), tile_height);
-            const auto limit = static_cast<std::uint8_t>(tile_threshold(image, tile, options) + 1);
+            const auto limit = static_cast<std::uint8_t>(tile_limit(image, tile, options));
             const auto within = tile & window;
             std::fill_n(limits.begin() + (within.x - window.x), within.width, limit);
         }
@@ -298,7 +294,8 @@ void NativeTileMask::build_window(const cv::Mat& image, cv::Rect window,
     bits.back() = raw[window.height - 1];
     for (int y = 1; y + 1 < window.height; ++y) {
         const auto word = raw[y];
-        bits[y] = retain_axial_neighbors(word, word << 1, word >> 1, raw[y - 1], raw[y + 1]);
+        bits[y] = square_tag::retain_axial_neighbors(word, word << 1, word >> 1, raw[y - 1],
+                                                     raw[y + 1]);
     }
 }
 }  // namespace aruco3cuda::cpu::detail

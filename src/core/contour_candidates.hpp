@@ -115,6 +115,8 @@ Status reserve_contour_candidates(int width_px, int height_px, int max_points, W
 /// @param candidates Existing candidate output storage.
 /// @param append Whether to append after an earlier threshold window.
 /// @param stream Stream on which binary is ready.
+/// @param perimeter_longest_px Full-image segmentation extent when processing a crop; zero uses the
+/// local extent.
 /// @return Submission status. Caller must additionally inspect failure_ after synchronization.
 /// Ownership: retains no new regions. Synchronization: submits kernels with no host readback.
 /// Example input: two outlined rectangles connected by a foreground line.
@@ -122,7 +124,7 @@ Status reserve_contour_candidates(int width_px, int height_px, int max_points, W
 Status build_contour_candidates_async(const ImagePlaneU8& binary, const DetectorConfig& config,
                                       ContourCandidateBuffers* buffers,
                                       DeviceCandidates* candidates, bool append,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, int perimeter_longest_px = 0);
 
 }  // namespace aruco3cuda::detail
 #endif  // ARUCO3CUDA_CORE_CONTOUR_CANDIDATES_HPP

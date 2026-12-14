@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../../src/core/square_tag_frame_change.cuh"
+#include "../../src/core/square_tag_payload.cuh"
+#include "../../src/core/square_tag_projection.cuh"
+#include "../../src/core/square_tag_reacquisition.cuh"
 #include "aruco3cuda/apriltag/gpu/detector.hpp"
 
 #include <cuda_runtime.h>
@@ -7,8 +11,11 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aruco3cuda::apriltag_gpu {
@@ -62,6 +69,8 @@ struct DeviceTag {
 class HostTags {
 public:
     explicit HostTags(int count) {
+        if (count == 0)
+            return;
         check(cudaHostAlloc(&host, count * sizeof(DeviceTag), cudaHostAllocMapped),
               "AprilTag pinned output");
         auto status = cudaHostGetDevicePointer(&device, host, 0);
@@ -70,7 +79,10 @@ public:
             check(status, "AprilTag output mapping");
         }
     }
-    ~HostTags() { cudaFreeHost(host); }
+    ~HostTags() {
+        if (host)
+            cudaFreeHost(host);
+    }
     HostTags(const HostTags&) = delete;
     HostTags& operator=(const HostTags&) = delete;
     DeviceTag* host = nullptr;
@@ -457,6 +469,31 @@ __device__ bool decode_bits(Image im, const Projection& m, int side, int contras
     return true;
 }
 
+__device__ bool read_candidate(Image im, const float2* corners, int side, Config config,
+                               Word& bits) {
+    if (!config.shared_square_payload_) {
+        Projection projection;
+        return project(corners, projection) &&
+               decode_bits(im, projection, side, config.min_contrast_, bits);
+    }
+    // The candidate geometry is already available to every lane. Read its cells once
+    // and broadcast the word for the warp-wide dictionary match.
+    Word word = 0;
+    int valid = 0;
+    if ((threadIdx.x & 31) == 0) {
+        square_tag::ProjectedGray projection{{im.data, im.pitch, im.width, im.height}};
+        if (projection.project(corners)) {
+            const auto payload = square_tag::sample_projected_payload<false, false>(
+                    projection, side, 1, config.square_payload_min_ring_matches_,
+                    config.min_contrast_);
+            valid = payload.valid;
+            word = payload.bits;
+        }
+    }
+    bits = __shfl_sync(0xffffffffU, word, 0);
+    return __shfl_sync(0xffffffffU, valid, 0) != 0;
+}
+
 // After decoding gives the candidate a known scale, search for a coherent
 // black-to-white edge across its central 86%. One lane examines each normal.
 // The winning line maximizes support across normals, so isolated clutter,
@@ -547,9 +584,8 @@ __device__ void decoded_corners(Image im, float2* p, int side, Config cfg, Marke
         if (length(sub(fitted[j], p[j])) > .30f * length(sub(p[(j + 1) % 4], p[j])))
             return;
     }
-    Projection m;
     Word word;
-    if (!project(fitted, m) || !decode_bits(im, m, side, cfg.min_contrast_, word))
+    if (!read_candidate(im, fitted, side, cfg, word))
         return;
     const int distance = __popcll(word ^ code);
     if (distance > hamming)
@@ -567,15 +603,22 @@ __global__ void collect(const Cluster* clusters, int capacity, int min_points, i
     if (i < capacity && clusters[i].count >= min_points)
         active[atomicAdd(&counts->active, 1)] = i;
 }
+__device__ bool valid_marker_scale(const float2* p, float minimum_side) {
+    for (int j = 0; j < 4; ++j) {
+        const auto a = sub(p[(j + 1) % 4], p[j]), b = sub(p[(j + 2) % 4], p[(j + 1) % 4]);
+        if (cross(a, b) < minimum_side * fmaxf(length(a), length(b)))
+            return false;
+    }
+    return true;
+}
+
 __device__ void identify_one(Image im, const Cluster& cluster, Config config,
                              const MarkerCode* codes, int code_count, int side, DeviceTag* tags,
                              Counts* counts) {
     float2 p[4];
-    Projection m;
     Word bits;
     if (!quad_from_cluster(cluster, config.decimate_, p) ||
-        !refine_quad(im, p, config.decimate_ + 1) || !project(p, m) ||
-        !decode_bits(im, m, side, config.min_contrast_, bits))
+        !refine_quad(im, p, config.decimate_ + 1) || !read_candidate(im, p, side, config, bits))
         return;
     const int lane = threadIdx.x & 31;
     unsigned best = 0xffffffffU;
@@ -603,11 +646,8 @@ __device__ void identify_one(Image im, const Cluster& cluster, Config config,
     decoded_corners(im, p, side, config, codes[match], hamming);
     if (lane)
         return;
-    for (int j = 0; j < 4; ++j) {
-        const auto a = sub(p[(j + 1) % 4], p[j]), b = sub(p[(j + 2) % 4], p[(j + 1) % 4]);
-        if (cross(a, b) < config.min_pixels_per_cell_ * (side + 2) * fmaxf(length(a), length(b)))
-            return;
-    }
+    if (!valid_marker_scale(p, config.min_pixels_per_cell_ * (side + 2)))
+        return;
     const int idx = atomicAdd(&counts->tags, 1);
     if (idx >= config.max_tags_) {
         atomicExch(&counts->overflow, 1);
@@ -632,20 +672,70 @@ __global__ void identify(Image im, const Cluster* clusters, const int* active, C
         identify_one(im, clusters[active[i]], config, codes, code_count, side, tags, counts);
 }
 
-// Only merge same-ID quads with corresponding oriented corners close on the
-// scale of their shortest side. Nearby instances of the same ID remain separate.
-bool duplicate_tag(const DeviceTag& a, const Tag& b, float ratio) {
+// Each thread independently verifies one prior pose and owns its result slot.
+__global__ void reacquire(Image im, const DeviceTag* history, int count, Config config,
+                          const MarkerCode* codes, int side, DeviceTag* output, int shift_x,
+                          int shift_y) {
+    const int i = linear_index();
+    if (i >= count)
+        return;
+    const auto& prior = history[i];
+    auto& recovered = output[i];
+    recovered.id = -1;
+    float2 corners[4], refined[4];
+    for (int j = 0; j < 4; ++j)
+        corners[j] = {prior.xy[2 * j] + shift_x, prior.xy[2 * j + 1] + shift_y};
+    const square_tag::DeviceGrayImage gray{im.data, im.pitch, im.width, im.height};
+    if (!square_tag::refine_history_quad(gray, corners, refined, config.video_search_fraction_,
+                                         config.video_min_edge_contrast_,
+                                         config.video_max_shift_px_) ||
+        !valid_marker_scale(refined, config.min_pixels_per_cell_ * (side + 2)))
+        return;
+    if (!square_tag::verify_history_word(gray, refined, side, 1,
+                                         config.square_payload_min_ring_matches_,
+                                         config.min_contrast_, codes + 4 * prior.id))
+        return;
+    recovered.id = prior.id;
+    recovered.hamming = 0;
+    recovered.support = 0;
+    for (int j = 0; j < 4; ++j) {
+        recovered.xy[2 * j] = refined[j].x;
+        recovered.xy[2 * j + 1] = refined[j].y;
+    }
+}
+
+// Compare corresponding corners at the scale of the shortest side.
+bool duplicate_tag(const DeviceTag& a, const Tag& b, float ratio, int rotation = 0) {
     float shortest_sq = std::numeric_limits<float>::max(), furthest_sq = 0;
     for (int j = 0; j < 4; ++j) {
         int k = (j + 1) % 4;
         float dx = a.xy[2 * j] - a.xy[2 * k], dy = a.xy[2 * j + 1] - a.xy[2 * k + 1];
         shortest_sq = std::min(shortest_sq, dx * dx + dy * dy);
-        dx = a.xy[2 * j] - b.corners_[2 * j];
-        dy = a.xy[2 * j + 1] - b.corners_[2 * j + 1];
+        const int matched = (j + rotation) % 4;
+        dx = a.xy[2 * j] - b.corners_[2 * matched];
+        dy = a.xy[2 * j + 1] - b.corners_[2 * matched + 1];
         furthest_sq = std::max(furthest_sq, dx * dx + dy * dy);
     }
     return furthest_sq <= ratio * ratio * shortest_sq;
 }
+bool occupies_position(const DeviceTag& candidate, const Tag& tag, float ratio) {
+    for (int rotation = 0; rotation < 4; ++rotation)
+        if (duplicate_tag(candidate, tag, ratio, rotation))
+            return true;
+    return false;
+}
+
+bool overlaps_detection(const DeviceTag& candidate, const std::vector<Tag>& tags, float ratio) {
+    return std::any_of(tags.begin(), tags.end(),
+                       [&](const Tag& tag) { return occupies_position(candidate, tag, ratio); });
+}
+
+Tag host_tag(const DeviceTag& device) {
+    Tag tag{device.id, device.hamming, {}};
+    std::copy_n(device.xy, 8, tag.corners_.begin());
+    return tag;
+}
+
 struct Layout {
     int step;
     Size seg, tiles;
@@ -664,12 +754,52 @@ struct Layout {
         }
     }
 };
+
+using square_tag::ChangedRegion;
+using square_tag::FrameTranslation;
+
+bool encloses(ChangedRegion a, ChangedRegion b) {
+    return !a.empty() && a.left <= b.left && a.top <= b.top && a.right >= b.right &&
+           a.bottom >= b.bottom;
+}
+
+bool visible_corners(const DeviceTag& tag, Size image) {
+    for (int i = 0; i < 8; i += 2) {
+        if (!(tag.xy[i] >= -.5F && tag.xy[i] <= image.width - .5F && tag.xy[i + 1] >= -.5F &&
+              tag.xy[i + 1] <= image.height - .5F))
+            return false;
+    }
+    return true;
+}
+
+bool exposed_tiles(ChangedRegion change, FrameTranslation shift, Size image) {
+    const int tile = square_tag::frame_change::kTileSide;
+    const auto ceil_tile = [tile](int n) { return (n + tile - 1) / tile * tile; };
+    return (shift.x > 0 && change.right <= ceil_tile(shift.x)) ||
+           (shift.y > 0 && change.bottom <= ceil_tile(shift.y)) ||
+           (shift.x < 0 && change.left >= (image.width + shift.x) / tile * tile) ||
+           (shift.y < 0 && change.top >= (image.height + shift.y) / tile * tile);
+}
+
+ChangedRegion quad_bounds(const float* corners, Size size, int padding) {
+    float left = corners[0], right = left, top = corners[1], bottom = top;
+    for (int i = 2; i < 8; i += 2) {
+        left = std::min(left, corners[i]);
+        right = std::max(right, corners[i]);
+        top = std::min(top, corners[i + 1]);
+        bottom = std::max(bottom, corners[i + 1]);
+    }
+    return {std::max(0, static_cast<int>(std::floor(left)) - padding),
+            std::max(0, static_cast<int>(std::floor(top)) - padding),
+            std::min(size.width, static_cast<int>(std::ceil(right)) + padding + 1),
+            std::min(size.height, static_cast<int>(std::ceil(bottom)) + padding + 1)};
+}
 }  // namespace
 
 struct Detector::Impl {
     Config config;
     Size full;
-    Layout coarse, fine;
+    Layout coarse, fine, supplemental;
     int side, code_count;
     Buffer<uchar2> range;
     Buffer<unsigned char> colors;
@@ -680,6 +810,11 @@ struct Detector::Impl {
     Buffer<MarkerCode> codes;
     HostTags tags;
     Buffer<Counts> counts;
+    HostTags history;
+    HostTags recovered;
+    int history_size = 0;
+    square_tag::FrameChange frame_change;
+    int skipped_searches = 0;
     Impl(const DictionaryTable& table, Size size, Config cfg)
         : config(cfg),
           full(size),
@@ -688,6 +823,7 @@ struct Detector::Impl {
                                : (size.width * size.height <= cfg.small_frame_pixels_ ? 1 : 3),
                  cfg.cluster_slots_),
           fine(size, cfg.decimate_ ? cfg.decimate_ : 1, cfg.cluster_slots_),
+          supplemental(size, 2, cfg.cluster_slots_),
           side(table.marker_size_),
           code_count(table.code_count_),
           range(fine.tiles.width * fine.tiles.height),
@@ -698,11 +834,92 @@ struct Detector::Impl {
           active(fine.capacity),
           codes(4 * table.code_count_),
           tags(cfg.max_tags_),
-          counts(1) {
+          counts(1),
+          history(cfg.video_reacquisition_ ? cfg.max_tags_ : 0),
+          recovered(cfg.video_reacquisition_ ? cfg.max_tags_ : 0) {
         check(cudaMemcpy(codes.get(), table.codes_, 4 * code_count * sizeof(MarkerCode),
                          cudaMemcpyHostToDevice),
               "AprilTag dictionary copy");
         check(cudaStreamSynchronize(nullptr), "AprilTag dictionary initialization");
+        if (this->config.video_full_search_interval_ > 1)
+            check(this->frame_change.reserve(size.width, size.height),
+                  "AprilTag video frame reference allocation");
+    }
+
+    void launch_history(Image image, cudaStream_t stream, FrameTranslation shift = {}) {
+        if (this->history_size == 0)
+            return;
+        reacquire<<<blocks(this->history_size), kThreads, 0, stream>>>(
+                image, this->history.device, this->history_size, this->config, this->codes.get(),
+                this->side, this->recovered.device, shift.x, shift.y);
+        check(cudaGetLastError(), "AprilTag video reacquisition launch");
+    }
+
+    void save_history(const std::vector<Tag>& result) {
+        if (!this->config.video_reacquisition_)
+            return;
+        this->history_size = static_cast<int>(result.size());
+        for (int i = 0; i < this->history_size; ++i) {
+            const auto& tag = result[i];
+            this->history.host[i].id = tag.id_;
+            this->history.host[i].hamming = tag.hamming_;
+            std::copy(tag.corners_.begin(), tag.corners_.end(), this->history.host[i].xy);
+        }
+    }
+
+    Counts scan(Image image, const Layout& layout, cudaStream_t stream, bool second,
+                bool history_checked, bool full_scan);
+    std::optional<std::vector<Tag>> discover(Image source, cudaStream_t stream,
+                                             bool history_checked, ChangedRegion crop = {});
+    ChangedRegion tag_guard(const float* corners, int lattice) const;
+    bool carry_unaffected(const DeviceTag* guides, const std::vector<ChangedRegion>& crops,
+                          const std::vector<ChangedRegion>& changes, int lattice,
+                          std::vector<ChangedRegion>& coverage, std::vector<Tag>& result) const;
+    bool merge_crop(Image source, cudaStream_t stream, ChangedRegion crop, ChangedRegion change,
+                    int lattice, ChangedRegion coverage, FrameTranslation shift,
+                    std::vector<Tag>& result);
+    bool merge_affected(const DeviceTag* guides, ChangedRegion crop, ChangedRegion change,
+                        int lattice, bool compensated, std::vector<Tag>& result) const;
+    std::optional<std::vector<Tag>> try_changed_region(Image source, cudaStream_t stream,
+                                                       bool& history_checked, bool& over_budget,
+                                                       FrameTranslation shift = {});
+    std::optional<std::vector<Tag>> try_motion_region(Image source, cudaStream_t stream,
+                                                      bool& history_checked);
+    bool motion_guides_verified() const;
+
+    std::optional<std::vector<Tag>> try_stationary(Image image, cudaStream_t stream,
+                                                   bool& history_checked) {
+        if (!this->frame_change.ready() ||
+            this->skipped_searches >= this->config.video_full_search_interval_ - 1)
+            return std::nullopt;
+        const int delta = this->history_size == 0 ? 0 : this->config.video_max_pixel_delta_;
+        const square_tag::DeviceGrayImage gray{image.data, image.pitch, image.width, image.height};
+        const auto probe = this->config.video_region_max_area_fraction_ > 0
+                                   ? this->frame_change.probe_region(gray, delta, stream)
+                                   : this->frame_change.probe(gray, delta, stream);
+        check(probe, "AprilTag video frame probe");
+        if (delta > 0)
+            this->launch_history(image, stream);
+        check(cudaStreamSynchronize(stream), "AprilTag video frame verification");
+        history_checked = delta > 0;
+        if (this->frame_change.changed())
+            return std::nullopt;
+        std::vector<Tag> result;
+        result.reserve(this->history_size);
+        // Exact equality preserves the full search's corner and Hamming estimates.
+        const auto* current = history_checked ? this->recovered.host : this->history.host;
+        for (int i = 0; i < this->history_size; ++i) {
+            const auto& tag = current[i];
+            if (history_checked &&
+                (tag.id < 0 ||
+                 overlaps_detection(tag, result, this->config.duplicate_corner_ratio_)))
+                return std::nullopt;
+            result.push_back(host_tag(tag));
+        }
+        if (history_checked)
+            this->save_history(result);
+        ++this->skipped_searches;
+        return result;
     }
 };
 
@@ -720,7 +937,25 @@ Detector::Detector(const DictionaryTable& table, int width, int height, Config c
         !(config.fine_samples_per_cell_ > 0 && config.fine_samples_per_cell_ <= 8) ||
         !(config.refine_radius_cells_ >= 0 && config.refine_radius_cells_ <= 2) ||
         config.min_contrast_ < 1 || config.min_contrast_ > 255 || config.min_cluster_points_ < 4 ||
-        config.max_hamming_ < 0 || config.max_hamming_ > 2 ||
+        (config.supplemental_candidates_ && config.decimate_ != 0) ||
+        !(config.video_search_fraction_ > 0 && config.video_search_fraction_ <= .5F) ||
+        !(config.video_min_edge_contrast_ >= 1 && config.video_min_edge_contrast_ <= 255) ||
+        !(config.video_max_shift_px_ >= 1 && config.video_max_shift_px_ <= 64) ||
+        config.video_full_search_interval_ < 1 || config.video_full_search_interval_ > 1024 ||
+        (config.video_full_search_interval_ > 1 && !config.video_reacquisition_) ||
+        config.video_max_pixel_delta_ < 0 || config.video_max_pixel_delta_ > 255 ||
+        !(config.video_region_max_area_fraction_ >= 0 &&
+          config.video_region_max_area_fraction_ <= 1) ||
+        (config.video_region_max_area_fraction_ > 0 &&
+         (config.video_full_search_interval_ == 1 || config.video_max_pixel_delta_ != 0)) ||
+        config.video_region_padding_px_ < 0 || config.video_region_padding_px_ > 1024 ||
+        config.video_motion_search_radius_px_ < 0 || config.video_motion_search_radius_px_ > 32 ||
+        !config.video_motion_confidence_.valid() ||
+        (config.video_motion_search_radius_px_ > 0 &&
+         config.video_region_max_area_fraction_ == 0) ||
+        config.square_payload_min_ring_matches_ < 1 ||
+        config.square_payload_min_ring_matches_ > 32 || config.max_hamming_ < 0 ||
+        config.max_hamming_ > 2 ||
         !(config.duplicate_corner_ratio_ >= 0 && config.duplicate_corner_ratio_ < .5f) ||
         config.max_tags_ < 1 || config.max_tags_ > 65536 || config.cluster_slots_ < 0 ||
         config.cluster_slots_ > (1 << 24) ||
@@ -732,101 +967,382 @@ Detector::Detector(const DictionaryTable& table, int width, int height, Config c
 }
 Detector::~Detector() = default;
 
-std::vector<Tag> Detector::detect(const std::uint8_t* data, std::size_t pitch,
-                                  cudaStream_t stream) {
-    auto& s = *this->impl_;
-    if (!data || pitch < std::size_t(s.full.width) ||
-        pitch > std::numeric_limits<std::size_t>::max() / s.full.height)
-        throw std::invalid_argument("invalid AprilTag grayscale image view");
-    Image im{data, pitch, s.full.width, s.full.height};
-    auto scan = [&](const Layout& layout, bool second) {
-        const auto seg = layout.seg, tiles = layout.tiles;
-        const int n = seg.width * seg.height;
-        auto config = s.config;
-        config.decimate_ = layout.step;
-        if (s.config.decimate_ != 0 || layout.step == 1)
-            config.fine_samples_per_cell_ = 0;
-        Counts counts{};
-        check(cudaMemsetAsync(s.clusters.get(), 0, layout.capacity * sizeof(Cluster), stream),
-              "clear AprilTag clusters");
-        if (second) {
-            // Append fine decodes to the same tag array. Clear only the active cluster list length.
-            check(cudaMemsetAsync(&s.counts.get()->active, 0, sizeof(int), stream),
-                  "clear AprilTag active count");
-        } else {
-            check(cudaMemsetAsync(s.counts.get(), 0, sizeof(Counts), stream),
-                  "clear AprilTag counts");
-        }
-        tile_range<<<blocks(tiles.width * tiles.height), kThreads, 0, stream>>>(
-                im, seg, tiles, layout.step, s.range.get());
-        check(cudaGetLastError(), "AprilTag tile range launch");
-        classify<<<blocks(n), kThreads, 0, stream>>>(im, seg, tiles, s.range.get(), layout.step,
-                                                     config.min_contrast_, s.colors.get());
-        check(cudaGetLastError(), "AprilTag threshold launch");
-        seed_runs<<<blocks(n), kThreads, 0, stream>>>(seg, s.colors.get(), s.parents.get());
-        check(cudaGetLastError(), "AprilTag row runs launch");
-        shorten<<<blocks(n), kThreads, 0, stream>>>(s.parents.get(), s.roots.get(), n);
-        check(cudaGetLastError(), "AprilTag row compression launch");
-        merge_rows<<<blocks(n), kThreads, 0, stream>>>(seg, s.colors.get(), s.roots.get());
-        check(cudaGetLastError(), "AprilTag components launch");
-        shorten<<<blocks(n), kThreads, 0, stream>>>(s.roots.get(), s.parents.get(), n);
-        check(cudaGetLastError(), "AprilTag component compression launch");
-        cluster_edges<<<blocks(n), kThreads, 0, stream>>>(
-                seg, s.colors.get(), s.parents.get(), s.clusters.get(), layout.capacity,
-                std::min(layout.capacity, config.max_cluster_probes_), s.counts.get());
-        check(cudaGetLastError(), "AprilTag cluster launch");
-        collect<<<blocks(layout.capacity), kThreads, 0, stream>>>(s.clusters.get(), layout.capacity,
-                                                                  s.config.min_cluster_points_,
-                                                                  s.active.get(), s.counts.get());
-        check(cudaGetLastError(), "AprilTag active clusters launch");
-        identify<<<std::min(128, blocks(layout.capacity)), kThreads, 0, stream>>>(
-                im, s.clusters.get(), s.active.get(), config, s.codes.get(), s.code_count, s.side,
-                s.tags.device, s.counts.get());
-        check(cudaGetLastError(), "AprilTag decode launch");
-        check(cudaMemcpyAsync(&counts, s.counts.get(), sizeof(Counts), cudaMemcpyDeviceToHost,
-                              stream),
-              "AprilTag count copy");
-        check(cudaStreamSynchronize(stream), "AprilTag pipeline completion");
-        if (counts.overflow)
-            throw std::overflow_error("AprilTag hash probe budget or detection capacity exceeded");
-        return counts;
+void Detector::reset_history() noexcept {
+    this->impl_->history_size = 0;
+    this->impl_->skipped_searches = 0;
+    this->impl_->frame_change.reset();
+}
+
+Counts Detector::Impl::scan(Image im, const Layout& layout, cudaStream_t stream, bool second,
+                            bool history_checked, bool full_scan) {
+    const auto seg = layout.seg, tiles = layout.tiles;
+    const int n = seg.width * seg.height;
+    auto config = this->config;
+    config.decimate_ = layout.step;
+    if (this->config.decimate_ != 0 || layout.step != this->coarse.step || layout.step == 1)
+        config.fine_samples_per_cell_ = 0;
+    Counts counts{};
+    check(cudaMemsetAsync(this->clusters.get(), 0, layout.capacity * sizeof(Cluster), stream),
+          "clear AprilTag clusters");
+    if (second) {
+        // Append fine decodes to the same tag array. Clear only the active cluster list length.
+        check(cudaMemsetAsync(&this->counts.get()->active, 0, sizeof(int), stream),
+              "clear AprilTag active count");
+    } else {
+        check(cudaMemsetAsync(this->counts.get(), 0, sizeof(Counts), stream),
+              "clear AprilTag counts");
+    }
+    tile_range<<<blocks(tiles.width * tiles.height), kThreads, 0, stream>>>(
+            im, seg, tiles, layout.step, this->range.get());
+    check(cudaGetLastError(), "AprilTag tile range launch");
+    classify<<<blocks(n), kThreads, 0, stream>>>(im, seg, tiles, this->range.get(), layout.step,
+                                                 config.min_contrast_, this->colors.get());
+    check(cudaGetLastError(), "AprilTag threshold launch");
+    seed_runs<<<blocks(n), kThreads, 0, stream>>>(seg, this->colors.get(), this->parents.get());
+    check(cudaGetLastError(), "AprilTag row runs launch");
+    shorten<<<blocks(n), kThreads, 0, stream>>>(this->parents.get(), this->roots.get(), n);
+    check(cudaGetLastError(), "AprilTag row compression launch");
+    merge_rows<<<blocks(n), kThreads, 0, stream>>>(seg, this->colors.get(), this->roots.get());
+    check(cudaGetLastError(), "AprilTag components launch");
+    shorten<<<blocks(n), kThreads, 0, stream>>>(this->roots.get(), this->parents.get(), n);
+    check(cudaGetLastError(), "AprilTag component compression launch");
+    cluster_edges<<<blocks(n), kThreads, 0, stream>>>(
+            seg, this->colors.get(), this->parents.get(), this->clusters.get(), layout.capacity,
+            std::min(layout.capacity, config.max_cluster_probes_), this->counts.get());
+    check(cudaGetLastError(), "AprilTag cluster launch");
+    collect<<<blocks(layout.capacity), kThreads, 0, stream>>>(
+            this->clusters.get(), layout.capacity, this->config.min_cluster_points_,
+            this->active.get(), this->counts.get());
+    check(cudaGetLastError(), "AprilTag active clusters launch");
+    identify<<<std::min(128, blocks(layout.capacity)), kThreads, 0, stream>>>(
+            im, this->clusters.get(), this->active.get(), config, this->codes.get(),
+            this->code_count, this->side, this->tags.device, this->counts.get());
+    check(cudaGetLastError(), "AprilTag decode launch");
+    // History verification uses independent output slots and shares the
+    // ordinary completion wait. Later discovery passes retain priority.
+    if (!second) {
+        if (full_scan && !history_checked)
+            this->launch_history(im, stream);
+        // Snapshot the input within the ordinary pipeline's completion wait.
+        // The exception path invalidates it if any discovery pass fails.
+        if (full_scan && this->config.video_full_search_interval_ > 1)
+            check(this->frame_change.remember({im.data, im.pitch, im.width, im.height}, stream),
+                  "AprilTag video reference copy");
+    }
+    check(cudaMemcpyAsync(&counts, this->counts.get(), sizeof(Counts), cudaMemcpyDeviceToHost,
+                          stream),
+          "AprilTag count copy");
+    check(cudaStreamSynchronize(stream), "AprilTag pipeline completion");
+    return counts;
+}
+
+std::optional<std::vector<Tag>> Detector::Impl::discover(Image source, cudaStream_t stream,
+                                                         bool history_checked, ChangedRegion crop) {
+    const bool full_scan = crop.empty();
+    Image image = source;
+    if (!full_scan) {
+        image.data += static_cast<std::size_t>(crop.top) * source.pitch + crop.left;
+        image.width = crop.width();
+        image.height = crop.height();
+    }
+    const Size size{image.width, image.height};
+    auto run = [&](const Layout& full_layout, bool second) {
+        const Layout layout = full_scan
+                                      ? full_layout
+                                      : Layout(size, full_layout.step, this->config.cluster_slots_);
+        return this->scan(image, layout, stream, second, history_checked, full_scan);
     };
-    try {
-        auto counts = scan(s.coarse, false);
-        if (s.config.decimate_ == 0 && counts.fine)
-            counts = scan(s.fine, true);
-        std::vector<Tag> result;
-        result.reserve(counts.tags);
-        if (counts.tags) {
-            std::sort(s.tags.host, s.tags.host + counts.tags,
-                      [](const DeviceTag& a, const DeviceTag& b) {
-                          if (a.id != b.id)
-                              return a.id < b.id;
-                          if (a.hamming != b.hamming)
-                              return a.hamming < b.hamming;
-                          if (a.support != b.support)
-                              return a.support > b.support;
-                          return std::lexicographical_compare(a.xy, a.xy + 8, b.xy, b.xy + 8);
-                      });
-            for (int i = 0; i < counts.tags; ++i) {
-                const auto& current = s.tags.host[i];
-                auto end = result.rbegin();
-                while (end != result.rend() && end->id_ == current.id) {
-                    if (duplicate_tag(current, *end, s.config.duplicate_corner_ratio_))
-                        break;
-                    ++end;
+    auto counts = run(this->coarse, false);
+    if (!counts.overflow && this->config.decimate_ == 0 && counts.fine)
+        counts = run(this->fine, true);
+    const int primary_tags = counts.tags;
+    if (!counts.overflow && this->config.supplemental_candidates_ &&
+        this->coarse.step > this->supplemental.step)
+        counts = run(this->supplemental, true);
+    if (!full_scan && counts.overflow)
+        return std::nullopt;
+    if (counts.overflow)
+        throw std::overflow_error("AprilTag hash probe budget or detection capacity exceeded");
+    std::vector<Tag> result;
+    result.reserve(counts.tags);
+    auto append_tags = [&](int begin, int end) {
+        std::sort(this->tags.host + begin, this->tags.host + end,
+                  [](const DeviceTag& a, const DeviceTag& b) {
+                      if (a.id != b.id)
+                          return a.id < b.id;
+                      if (a.hamming != b.hamming)
+                          return a.hamming < b.hamming;
+                      if (a.support != b.support)
+                          return a.support > b.support;
+                      return std::lexicographical_compare(a.xy, a.xy + 8, b.xy, b.xy + 8);
+                  });
+        for (int i = begin; i < end; ++i) {
+            const auto& current = this->tags.host[i];
+            const auto after_id =
+                    begin == 0
+                            ? result.end()
+                            : std::upper_bound(result.begin(), result.end(), current.id,
+                                               [](int id, const Tag& tag) { return id < tag.id_; });
+            bool duplicate = false;
+            for (auto previous = after_id; previous != result.begin();) {
+                --previous;
+                if (previous->id_ != current.id)
+                    break;
+                if (duplicate_tag(current, *previous, this->config.duplicate_corner_ratio_)) {
+                    duplicate = true;
+                    break;
                 }
-                if (end != result.rend() && end->id_ == current.id)
-                    continue;
-                Tag tag{};
-                tag.id_ = current.id;
-                tag.hamming_ = current.hamming;
-                std::copy_n(current.xy, 8, tag.corners_.begin());
-                result.push_back(tag);
+            }
+            if (duplicate)
+                continue;
+            result.insert(after_id, host_tag(current));
+        }
+    };
+    append_tags(0, primary_tags);
+    if (primary_tags < counts.tags)
+        append_tags(primary_tags, counts.tags);
+    if (full_scan) {
+        for (int i = 0; i < this->history_size; ++i) {
+            const auto& current = this->recovered.host[i];
+            if (current.id < 0 ||
+                overlaps_detection(current, result, this->config.duplicate_corner_ratio_))
+                continue;
+            if (result.size() == std::size_t(this->config.max_tags_))
+                throw std::overflow_error("AprilTag video detection capacity exceeded");
+            const auto after_id =
+                    std::upper_bound(result.begin(), result.end(), current.id,
+                                     [](int id, const Tag& tag) { return id < tag.id_; });
+            result.insert(after_id, host_tag(current));
+        }
+    }
+    return result;
+}
+
+ChangedRegion Detector::Impl::tag_guard(const float* corners, int lattice) const {
+    const auto box = quad_bounds(corners, this->full, 0);
+    const int refinement =
+            static_cast<int>(std::ceil(this->config.refine_radius_cells_ *
+                                       std::max(box.width(), box.height()) / (this->side + 2)));
+    const int margin = std::max(4 * lattice, std::min(refinement, 48) + 3);
+    return quad_bounds(corners, this->full, margin);
+}
+
+bool Detector::Impl::carry_unaffected(const DeviceTag* guides,
+                                      const std::vector<ChangedRegion>& crops,
+                                      const std::vector<ChangedRegion>& changes, int lattice,
+                                      std::vector<ChangedRegion>& coverage,
+                                      std::vector<Tag>& result) const {
+    for (int i = 0; i < this->history_size; ++i) {
+        const auto& prior = guides[i];
+        const auto bounds = this->tag_guard(prior.xy, lattice);
+        bool affected = false;
+        for (std::size_t j = 0; j < crops.size(); ++j) {
+            if (square_tag::overlapping_regions(bounds, crops[j]) && !encloses(crops[j], bounds))
+                return false;
+            if (square_tag::overlapping_regions(bounds, changes[j])) {
+                coverage[j] = square_tag::enclosing_region(coverage[j], bounds);
+                affected = true;
             }
         }
-        return result;
+        if (!affected)
+            result.push_back(host_tag(prior));
+    }
+    return true;
+}
+
+bool Detector::Impl::merge_crop(Image source, cudaStream_t stream, ChangedRegion crop,
+                                ChangedRegion change, int lattice, ChangedRegion coverage,
+                                FrameTranslation shift, std::vector<Tag>& result) {
+    const auto local = this->discover(source, stream, false, crop);
+    if (!local)
+        return false;
+    for (const auto& tag : *local) {
+        DeviceTag global{tag.id_, tag.hamming_, 0, {}};
+        for (int i = 0; i < 8; i += 2) {
+            global.xy[i] = tag.corners_[i] + crop.left;
+            global.xy[i + 1] = tag.corners_[i + 1] + crop.top;
+        }
+        if (!visible_corners(global, this->full))
+            return false;
+        const auto bounds = this->tag_guard(global.xy, lattice);
+        if (!encloses(crop, bounds))
+            return false;
+        if (square_tag::overlapping_regions(change, bounds))
+            coverage = square_tag::enclosing_region(coverage, bounds);
+        if (!overlaps_detection(global, result, this->config.duplicate_corner_ratio_))
+            result.push_back(host_tag(global));
+    }
+    const auto* guides = shift.reliable ? this->recovered.host : this->history.host;
+    if (!this->merge_affected(guides, crop, change, lattice, shift.reliable, result))
+        return false;
+    // A flagged tile can extend beyond the tag changed within it.
+    const int slack = square_tag::frame_change::kTileSide - 1;
+    const ChangedRegion tile_support{coverage.left - slack, coverage.top - slack,
+                                     coverage.right + slack, coverage.bottom + slack};
+    return (exposed_tiles(change, shift, this->full) ||
+            (!coverage.empty() && encloses(tile_support, change))) &&
+           result.size() <= std::size_t(this->config.max_tags_);
+}
+
+bool Detector::Impl::merge_affected(const DeviceTag* guides, ChangedRegion crop,
+                                    ChangedRegion change, int lattice, bool compensated,
+                                    std::vector<Tag>& result) const {
+    const auto ratio = this->config.duplicate_corner_ratio_;
+    for (int i = 0; i < this->history_size; ++i) {
+        const auto& prior = guides[i];
+        if (!square_tag::overlapping_regions(change, this->tag_guard(prior.xy, lattice)))
+            continue;
+        const auto found = std::find_if(result.begin(), result.end(), [&](const Tag& tag) {
+            return occupies_position(prior, tag, ratio);
+        });
+        if (found != result.end()) {
+            if (compensated && found->id_ != prior.id)
+                return false;
+            continue;
+        }
+        const auto& current = this->recovered.host[i];
+        if (current.id < 0 || !encloses(crop, this->tag_guard(current.xy, lattice)))
+            return false;
+        if (!overlaps_detection(current, result, ratio))
+            result.push_back(host_tag(current));
+    }
+    return true;
+}
+
+std::optional<std::vector<Tag>> Detector::Impl::try_changed_region(Image source,
+                                                                   cudaStream_t stream,
+                                                                   bool& history_checked,
+                                                                   bool& over_budget,
+                                                                   FrameTranslation shift) {
+    if (this->config.video_region_max_area_fraction_ == 0 || !this->frame_change.ready() ||
+        this->skipped_searches >= this->config.video_full_search_interval_ - 1)
+        return std::nullopt;
+    const int lattice = this->config.supplemental_candidates_
+                                ? std::lcm(this->coarse.step, this->supplemental.step)
+                                : this->coarse.step;
+    std::vector<ChangedRegion> changes;
+    const int padding = square_tag::video_region_padding(this->config.video_region_padding_px_,
+                                                         source.width, source.height, shift);
+    const auto crops = this->frame_change.regions(
+            padding, this->config.video_region_max_area_fraction_, 4 * lattice, &changes);
+    if (crops.empty()) {
+        over_budget = true;
+        return std::nullopt;
+    }
+    std::vector<ChangedRegion> coverage(crops.size());
+    std::vector<Tag> result;
+    result.reserve(this->history_size);
+    const auto* guides = shift.reliable ? this->recovered.host : this->history.host;
+    if (!this->carry_unaffected(guides, crops, changes, lattice, coverage, result))
+        return std::nullopt;
+    // Use full-frame samples to verify affected guides even when crop discovery misses a small tag.
+    // The first crop's pipeline wait also completes this verification.
+    if (!shift.reliable) {
+        this->launch_history(source, stream);
+        history_checked = true;
+    }
+    for (std::size_t j = 0; j < crops.size(); ++j) {
+        if (!this->merge_crop(source, stream, crops[j], changes[j], lattice, coverage[j], shift,
+                              result))
+            return std::nullopt;
+    }
+    std::stable_sort(result.begin(), result.end(),
+                     [](const Tag& a, const Tag& b) { return a.id_ < b.id_; });
+    const square_tag::DeviceGrayImage gray{source.data, source.pitch, source.width, source.height};
+    if (shift.reliable) {
+        // The overlap was compared in translated coordinates; the reference must
+        // be replaced in the coordinate system of this frame.
+        check(this->frame_change.remember(gray, stream), "AprilTag video motion reference copy");
+    } else {
+        for (const auto crop : crops)
+            check(this->frame_change.remember_region(gray, crop, stream),
+                  "AprilTag video crop copy");
+    }
+    check(cudaStreamSynchronize(stream), "AprilTag video crop completion");
+    this->save_history(result);
+    ++this->skipped_searches;
+    return result;
+}
+
+bool Detector::Impl::motion_guides_verified() const {
+    std::vector<Tag> verified;
+    verified.reserve(this->history_size);
+    for (int i = 0; i < this->history_size; ++i) {
+        const auto& tag = this->recovered.host[i];
+        if (tag.id < 0 || !visible_corners(tag, this->full) ||
+            overlaps_detection(tag, verified, this->config.duplicate_corner_ratio_))
+            return false;
+        verified.push_back(host_tag(tag));
+    }
+    return true;
+}
+
+std::optional<std::vector<Tag>> Detector::Impl::try_motion_region(Image source, cudaStream_t stream,
+                                                                  bool& history_checked) {
+    const int radius = this->config.video_motion_search_radius_px_;
+    if (radius == 0)
+        return std::nullopt;
+    const square_tag::DeviceGrayImage gray{source.data, source.pitch, source.width, source.height};
+    check(this->frame_change.estimate_translation(gray, radius,
+                                                  this->config.video_motion_confidence_, stream),
+          "AprilTag video motion estimate");
+    check(cudaStreamSynchronize(stream), "AprilTag video motion estimate completion");
+    const auto shift = this->frame_change.translation();
+    if (!shift.reliable || (shift.x == 0 && shift.y == 0))
+        return std::nullopt;
+    check(this->frame_change.probe_region(gray, 0, stream, shift), "AprilTag video motion probe");
+    this->launch_history(source, stream, shift);
+    // Shifted guide outputs do not belong to an unshifted full-search fallback.
+    history_checked = false;
+    check(cudaStreamSynchronize(stream), "AprilTag video motion verification");
+    if (!this->motion_guides_verified())
+        return std::nullopt;
+    bool over_budget = false;
+    return this->try_changed_region(source, stream, history_checked, over_budget, shift);
+}
+
+std::vector<Tag> Detector::detect(const std::uint8_t* data, std::size_t pitch,
+                                  cudaStream_t stream) {
+    return this->detect(data, pitch, stream, nullptr);
+}
+
+std::vector<Tag> Detector::detect(const std::uint8_t* data, std::size_t pitch, cudaStream_t stream,
+                                  SearchPath* out_path) {
+    auto& s = *this->impl_;
+    if (!data || pitch < std::size_t(s.full.width) ||
+        pitch > std::numeric_limits<std::size_t>::max() / s.full.height) {
+        this->reset_history();
+        throw std::invalid_argument("invalid AprilTag grayscale image view");
+    }
+    Image image{data, pitch, s.full.width, s.full.height};
+    bool history_checked = false;
+    try {
+        if (auto stationary = s.try_stationary(image, stream, history_checked)) {
+            if (out_path)
+                *out_path = SearchPath::kStationary;
+            return std::move(*stationary);
+        }
+        bool over_budget = false;
+        if (auto partial = s.try_changed_region(image, stream, history_checked, over_budget)) {
+            if (out_path)
+                *out_path = SearchPath::kChangedRegion;
+            return std::move(*partial);
+        }
+        if (over_budget) {
+            if (auto motion = s.try_motion_region(image, stream, history_checked)) {
+                if (out_path)
+                    *out_path = SearchPath::kMotionRegion;
+                return std::move(*motion);
+            }
+        }
+        auto result = s.discover(image, stream, history_checked);
+        s.save_history(*result);
+        s.skipped_searches = 0;
+        if (out_path)
+            *out_path = SearchPath::kFull;
+        return std::move(*result);
     } catch (...) {
+        this->reset_history();
         cudaStreamSynchronize(stream);
         throw;
     }

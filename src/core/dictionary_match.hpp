@@ -10,6 +10,7 @@
 #include "aruco3cuda/config.hpp"
 #include "aruco3cuda/dictionary.hpp"
 #include "aruco3cuda/status.hpp"
+#include "aruco3cuda/types.hpp"
 #include "aruco3cuda/workspace.hpp"
 #include "candidate_filter.hpp"
 #include "cell_decode.hpp"
@@ -140,6 +141,26 @@ Status reserve_matches(const DetectorConfig& config, Workspace& workspace, Match
 Status match_candidates_async(const CellRatioBuffers& ratios, const DeviceCandidates& candidates,
                               const DeviceDictionary& dictionary, const DetectorConfig& config,
                               MatchBuffers* matches, cudaStream_t stream);
+
+/// Retry source-resolution square payloads with exact dictionary matching.
+/// @param image Current device Gray8 frame.
+/// @param segmentation_width Candidate-coordinate image width in pixels.
+/// @param candidates Group representatives or their eligible alternatives.
+/// @param dictionary Device dictionary whose bits are in row-major order.
+/// @param config Options for the source border and payload.
+/// @param matches Device destination for IDs, rotations and distances.
+/// @param keep_matches When true, preserve successful IDs already in matches.
+/// @param stream CUDA stream for the operation.
+/// @return kOk, kInvalidArgument for invalid views, or a kernel launch error.
+/// Ownership: the frame and all buffers remain caller-owned.
+/// Synchronization: enqueues asynchronously on the supplied stream.
+/// Example input: one failed canonical match in a pitched Gray8 image.
+/// Example output: a zero-error match if the native samples identify its word.
+Status match_source_candidates_async(const ImageViewU8& image, int segmentation_width,
+                                     const DeviceCandidates& candidates,
+                                     const DeviceDictionary& dictionary,
+                                     const DetectorConfig& config, MatchBuffers* matches,
+                                     bool keep_matches, cudaStream_t stream);
 
 }  // namespace aruco3cuda::detail
 
