@@ -18,6 +18,8 @@ struct VideoGuide {
     int id;
     int rotation;
     int source;
+    // Complete the last aligned word read by vectorized guide copies.
+    int reserved = 0;
 };
 
 namespace {

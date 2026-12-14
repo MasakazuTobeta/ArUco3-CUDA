@@ -16,7 +16,8 @@ namespace aruco3cuda::square_tag {
 struct FrameTranslation {
     int x = 0;
     int y = 0;
-    bool reliable = false;
+    // Use a full word so the device writes every byte copied back to the host.
+    int reliable = 0;
 };
 
 /// Scales the entering-tag context with resolution in the motion path.
