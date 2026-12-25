@@ -396,6 +396,58 @@ TEST_F(CpuDetectorTest, SampledSquareSearchValidatesStrideAndReinitializes) {
     EXPECT_EQ(detector.initialize(name, {}, nullptr, options), Status::kInvalidConfig);
 }
 
+TEST_F(CpuDetectorTest, SampledSquareSearchValidatesBorderLimits) {
+    CpuDetector detector;
+    CpuOptions options;
+    options.sampled_square_stride_px_ = 3;
+    const auto initialize = [&](int matches, float contrast) {
+        options.sampled_square_minimum_ring_matches_ = matches;
+        options.sampled_square_minimum_contrast_ = contrast;
+        return detector.initialize(aruco3cuda::triorb::kName, {}, nullptr, options);
+    };
+    EXPECT_EQ(initialize(1, 0.5F), Status::kOk);
+    EXPECT_EQ(initialize(32, 255.F), Status::kOk);
+    EXPECT_EQ(initialize(0, 15.F), Status::kInvalidConfig);
+    EXPECT_EQ(initialize(33, 15.F), Status::kInvalidConfig);
+    for (const float contrast : {-1.F, 0.F, 256.F, std::numeric_limits<float>::infinity(),
+                                 std::numeric_limits<float>::quiet_NaN()}) {
+        EXPECT_EQ(initialize(25, contrast), Status::kInvalidConfig);
+    }
+    options.sampled_square_stride_px_ = 0;
+    EXPECT_EQ(initialize(0, 0.F), Status::kOk);
+}
+
+TEST_F(CpuDetectorTest, SampledSquareSearchAppliesBorderLimitsBeforeDecoding) {
+    CpuDetector detector;
+    CpuOptions options;
+    options.sampled_square_stride_px_ = 3;
+    DetectorConfig config;
+    config.min_otsu_std_dev_ = 1.;
+    const auto marker = aruco3cuda::triorb::render(42, 288);
+    const cv::Rect box(72, 72, marker.cols, marker.rows);
+    cv::Mat image(432, 432, CV_8UC1, cv::Scalar(114));
+    marker.convertTo(image(box), CV_8U, 14. / 255., 100.);
+    const auto check = [&](const std::vector<int>& expected) {
+        ASSERT_EQ(detector.initialize(aruco3cuda::triorb::kName, config, nullptr, options),
+                  Status::kOk);
+        CpuResult result;
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        EXPECT_EQ(result.ids_, expected);
+    };
+    check({});
+    options.sampled_square_minimum_contrast_ = 14.F;
+    check({42});
+
+    // Darken only the eight exterior samples along the top edge.
+    image.setTo(255);
+    marker.copyTo(image(box));
+    image.rowRange(0, box.y - 9).setTo(0);
+    options.sampled_square_minimum_contrast_ = 15.F;
+    check({});
+    options.sampled_square_minimum_ring_matches_ = 24;
+    check({42});
+}
+
 TEST_F(CpuDetectorTest, SampledSquareSearchPreservesRotatedCornersAcrossFamilies) {
     const std::array<cv::Point2f, 4> source{{{0, 0}, {159, 0}, {159, 159}, {0, 159}}};
     // The 60-80-100 triangle gives a rotated 100 px square without rounding its vertices.

@@ -586,6 +586,15 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
                 "competing candidate source");
         return Status::kInvalidConfig;
     }
+    if (options.sampled_square_stride_px_ != 0 &&
+        (options.sampled_square_minimum_ring_matches_ < 1 ||
+         options.sampled_square_minimum_ring_matches_ > square_tag::kSourceRingSamples ||
+         !(options.sampled_square_minimum_contrast_ > 0.F &&
+           options.sampled_square_minimum_contrast_ <= 255.F))) {
+        message(out_message,
+                "sampled square search requires 1..32 border matches and contrast in (0, 255]");
+        return Status::kInvalidConfig;
+    }
     if (options.exposure_bracket_ &&
         (!detail::valid_exposure_bracket(*options.exposure_bracket_) ||
          !options.decode_at_source_resolution_ || options.candidate_box_stride_px_ != 0 ||
@@ -1544,8 +1553,9 @@ void CpuDetector::Impl::trace_sampled_squares(const cv::Mat& image, const cv::Ma
     for (const auto& quad : quads) {
         auto points =
                 sampled::source_corners(quad, image.size(), {}, {stride, stride}, (stride - 1) / 2);
-        if (!square_tag::supports_payload_border(image, points, side, config.minimum_ring_matches_,
-                                                 config.minimum_contrast_))
+        if (!square_tag::supports_payload_border(
+                    image, points, side, this->options_.sampled_square_minimum_ring_matches_,
+                    this->options_.sampled_square_minimum_contrast_))
             continue;
         sampled::refine_quad(image, points, false);
         candidates.emplace_back(points.begin(), points.end());
