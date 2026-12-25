@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../reference/triorb_dictionary.hpp"
 #include "aruco3cuda/config.hpp"
 #include "aruco3cuda/status.hpp"
 #include "corpus_generator.hpp"
@@ -257,6 +258,57 @@ TEST_F(CpuDetectorTest, predefined_dictionaries_and_all_four_rotations_match) {
             }
         }
     }
+}
+
+TEST_F(CpuDetectorTest, TriOrbArcMatchesOpenCvForAllIdsAndRotations) {
+    const auto dictionary = aruco3cuda::triorb::opencv_dictionary();
+    CpuDetector detector;
+    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", {}), Status::kOk);
+    cv::Mat image(192, 192, CV_8UC1, cv::Scalar(255));
+    const cv::Rect box(32, 32, 128, 128);
+    const std::array<cv::Point2f, 4> corners{{{32, 32}, {159, 32}, {159, 159}, {32, 159}}};
+    for (int id = 0; id < 512; ++id) {
+        SCOPED_TRACE(id);
+        auto marker = aruco3cuda::triorb::render(id, box.width);
+        for (std::size_t turn = 0; turn < corners.size(); ++turn) {
+            SCOPED_TRACE(turn);
+            marker.copyTo(image(box));
+            CpuResult actual;
+            ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+            ASSERT_EQ(actual.ids_, std::vector<int>{id});
+            ASSERT_EQ(actual.corners_.size(), 1U);
+            ASSERT_EQ(actual.corners_[0].size(), 4U);
+            for (std::size_t i = 0; i < corners.size(); ++i)
+                EXPECT_LT(cv::norm(actual.corners_[0][i] - corners[(i + turn) % 4]), 2.);
+            expect_same_detections(actual, reference_detect(image, {}, dictionary));
+            cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+        }
+    }
+}
+
+TEST_F(CpuDetectorTest, TriOrbArcAppliesConfiguredCorrectionLimit) {
+    cv::Mat image(256, 256, CV_8UC1, cv::Scalar(255));
+    auto marker = aruco3cuda::triorb::render(511, 160);
+    const auto flip_cell = [&](int x) {
+        cv::Mat cell = marker(cv::Rect(20 * x, 60, 20, 20));
+        cv::bitwise_not(cell, cell);
+        marker.copyTo(image(cv::Rect(48, 48, 160, 160)));
+    };
+    CpuDetector detector;
+    CpuResult actual;
+    ASSERT_EQ(detector.initialize("DICT_TRIORB_51", {}), Status::kUnsupportedDictionary);
+    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", {}), Status::kOk);
+    flip_cell(2);
+    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+    EXPECT_TRUE(actual.ids_.empty());
+    DetectorConfig config;
+    config.error_correction_rate_ = 1.;
+    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", config), Status::kOk);
+    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+    EXPECT_EQ(actual.ids_, std::vector<int>{511});
+    flip_cell(4);
+    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+    EXPECT_TRUE(actual.ids_.empty());
 }
 
 TEST_F(CpuDetectorTest, changing_size_stride_and_pixels_never_reuses_stale_data) {

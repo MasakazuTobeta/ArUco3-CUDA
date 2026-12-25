@@ -5,7 +5,7 @@
 // The sixteen DICT_NxN_* dictionaries predefined by OpenCV 4.x, plus
 // DICT_ARUCO_MIP_36h12, in the order of the OpenCV PredefinedDictionaryType
 // enumeration, so that builtin_dictionary_at() walks them as OpenCV declares
-// them.
+// them. TriOrb Arc follows the predefined entries.
 //
 // The ArUco registry deliberately omits the following OpenCV dictionaries.
 //
@@ -23,12 +23,13 @@
 // families exist solely in the GPLv3 ArUco distribution, which the code
 // provenance rules in CONTRIBUTING.md rule out as a source.
 //
-// This file is written by hand. The tables it refers to are not: see tools/dictgen,
-// and the regeneration check in test/cli.
+// See tools/dictgen for the OpenCV tables and docs/dictionaries.md for Arc.
 #include "aruco3cuda/dictionary.hpp"
 
 #include <cstddef>
 #include <cstring>
+
+#include "triorb.hpp"
 
 namespace aruco3cuda {
 
@@ -54,6 +55,28 @@ extern const DictionaryTable kDictArucoMip36h12Table;
 
 namespace {
 
+// Expand only the canonical payloads shared with the CPU implementation.
+constexpr auto arc_rotations() {
+    std::array<MarkerCode, triorb::kCodes.size() * 4> codes{};
+    std::size_t index = 0;
+    for (const auto code : triorb::kCodes) {
+        codes[index++] = code;
+        for (int r = 1; r < 4; ++r) {
+            MarkerCode rotated = 0;
+            for (int bit = 0; bit < 36; ++bit) {
+                const int dest = (5 - bit % 6) * 6 + bit / 6;
+                rotated |= ((codes[index - 1] >> bit) & 1U) << dest;
+            }
+            codes[index++] = rotated;
+        }
+    }
+    return codes;
+}
+
+constexpr auto kArcCodes = arc_rotations();
+constexpr DictionaryTable kArcTable{triorb::kName, 6, triorb::kCorrectionBits,
+                                    static_cast<int>(triorb::kCodes.size()), kArcCodes.data()};
+
 const DictionaryTable* const kBuiltinTables[] = {
         &generated::kDict4x450Table,         &generated::kDict4x4100Table,
         &generated::kDict4x4250Table,        &generated::kDict4x41000Table,
@@ -63,7 +86,7 @@ const DictionaryTable* const kBuiltinTables[] = {
         &generated::kDict6x6250Table,        &generated::kDict6x61000Table,
         &generated::kDict7x750Table,         &generated::kDict7x7100Table,
         &generated::kDict7x7250Table,        &generated::kDict7x71000Table,
-        &generated::kDictArucoMip36h12Table,
+        &generated::kDictArucoMip36h12Table, &kArcTable,
 };
 
 constexpr std::size_t kBuiltinCount = sizeof(kBuiltinTables) / sizeof(kBuiltinTables[0]);

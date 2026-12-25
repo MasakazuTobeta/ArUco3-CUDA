@@ -59,6 +59,17 @@ dictionary match had to undo, and the corners in `corners_` have already had it
 applied. `--repeat 8` shows that the allocation count stays at 1 no matter how many
 frames go through.
 
+### TriOrb 512 Arc
+
+Pass `--dictionary DICT_TRIORB_512` to both programs. IDs range from 0 to 511.
+The marker size includes the one-cell black border. For a one-cell white margin,
+set `--margin` to one eighth of `--size`.
+
+```bash
+./generate_marker --dictionary DICT_TRIORB_512 --id 511 --size 96 --margin 12 --output arc.pgm
+./detect_image --dictionary DICT_TRIORB_512 --input arc.pgm
+```
+
 ## Run, in Python
 
 The Python samples are the same two programs against the same library, through
@@ -137,7 +148,13 @@ Python files are not measured at all, which is recorded as an open question in
 
 ### Provenance of the rendering rule
 
-Both `generate_marker` programs reproduce the rule that
+TriOrb 512 Arc follows the geometry of the
+[Instanttagmonitor print design](https://github.com/MasakazuTobeta/Instanttagmonitor/blob/a59dd5abbae34ee19acf992f30c87ef33d6999c8/src/app/lib/triOrbArc.js).
+Both generators sample circular arcs of radius 0.39 cell at pixel centers,
+keeping diagonal checkerboard junctions sharp. The [C++ sampler](../include/aruco3cuda/triorb_render.hpp)
+and its Python counterpart use an independent geometric calculation.
+
+For OpenCV dictionaries, both `generate_marker` programs reproduce the rule that
 `cv::aruco::Dictionary::generateImageMarker` uses in OpenCV 4.x (Apache-2.0):
 the border cells are black, an inner bit of 1 is
 white and 0 is black, and the cell grid is scaled up by nearest neighbour. Only the

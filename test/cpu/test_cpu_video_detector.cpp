@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 
+#include "../../reference/triorb_dictionary.hpp"
 #include "cpu_test_support.hpp"
 
 namespace aruco3cuda::cpu {
@@ -67,6 +68,31 @@ void expect_marker_geometry(const CpuResult& expected, const CpuResult& actual,
             EXPECT_LE(delta_px, tolerance_px) << "ordered corner " << corner;
         }
     }
+}
+
+TEST_F(CpuVideoDetectorTest, TriOrbArcRedecodesMovingAndReplacedMarkers) {
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize("DICT_TRIORB_512", {}), Status::kOk);
+    cv::Mat storage(725, 1291, CV_8UC1, cv::Scalar(255));
+    auto frame = storage(cv::Rect(5, 3, 1280, 720));
+    CpuVideoResult result;
+    const auto dictionary = triorb::opencv_dictionary();
+    for (int step = 0; step < 3; ++step) {
+        const int id = step == 2 ? 511 : 0;
+        auto marker = triorb::render(id, kMarkerSidePx);
+        if (step == 2)
+            cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+        frame.setTo(255);
+        marker.copyTo(frame(cv::Rect({320 + step * 8, 224}, marker.size())));
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, step != 1);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{id});
+        expect_marker_geometry(test_support::reference_detect(frame, {}, dictionary),
+                               result.detections_, 2.);
+    }
+    frame.setTo(255);
+    ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
 }
 
 TEST_F(CpuVideoDetectorTest, FitsNewRegionalInkCornersOnStridedFrames) {

@@ -25,7 +25,7 @@ import pgm
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Detect ArUco markers in a binary PGM image."
+        description="Detect markers from a built-in dictionary in a binary PGM image."
     )
     parser.add_argument("--input", help="Input image, binary PGM (P5). Required")
     parser.add_argument("--dictionary", default="DICT_ARUCO_MIP_36h12", help="Dictionary name")

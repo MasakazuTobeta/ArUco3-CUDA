@@ -45,6 +45,13 @@ class DictionaryTest(unittest.TestCase):
         names = [entry.name for entry in entries]
         self.assertIn("DICT_ARUCO_MIP_36h12", names)
 
+    def test_triorb_follows_the_predefined_dictionaries(self):
+        entries = aruco3cuda.dictionaries()
+        self.assertEqual(entries[16].name, "DICT_ARUCO_MIP_36h12")
+        self.assertEqual(entries[17].name, "DICT_TRIORB_512")
+        info = aruco3cuda.find_dictionary("DICT_TRIORB_512")
+        self.assertEqual((info.marker_size, info.code_count, info.max_correction_bits), (6, 512, 1))
+
     def test_metadata_matches_the_dictionary(self):
         info = aruco3cuda.find_dictionary("DICT_ARUCO_MIP_36h12")
         self.assertEqual(info.marker_size, 6)
@@ -59,6 +66,17 @@ class DictionaryTest(unittest.TestCase):
 
 
 class MarkerBitsTest(unittest.TestCase):
+    def test_triorb_payload_matches_the_printed_orientation(self):
+        name = "DICT_TRIORB_512"
+        rows = aruco3cuda.marker_bits(name, 511)
+        payload = "".join(str(bit) for row in rows for bit in row)
+        self.assertEqual(payload, "001000010011011101000010011100101010")
+        rotated = [list(row) for row in zip(*rows)][::-1]
+        self.assertEqual(aruco3cuda.marker_bits(name, 511, 1), rotated)
+        with self.assertRaises(aruco3cuda.Error) as raised:
+            aruco3cuda.marker_bits(name, 512)
+        self.assertEqual(raised.exception.status, aruco3cuda.Status.INVALID_ARGUMENT)
+
     def test_shape_and_values(self):
         rows = aruco3cuda.marker_bits("DICT_ARUCO_MIP_36h12", 42)
         self.assertEqual(len(rows), 6)

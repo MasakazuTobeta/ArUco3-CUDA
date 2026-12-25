@@ -7,7 +7,7 @@ Give the detector an 8-bit grayscale image in device or managed memory. It retur
 rotations and four corners in the original image coordinates. Results can stay on the GPU
 for the next stage or be downloaded to the host.
 
-The CUDA library has C++, C and Python interfaces and supports 17 predefined dictionaries.
+The CUDA library has C++, C and Python interfaces and supports 17 OpenCV dictionaries plus TriOrb 512 Arc.
 An experimental host-only detector is available for applications with CPU input.
 For AprilTag families, see the separate [AprilTag 3 CPU and GPU detectors](apriltag/README.md).
 
@@ -27,6 +27,10 @@ build/native/examples/detect_image --input build/marker.pgm
 
 Expect one detection with ID `42`. For Python examples, installation with CMake
 `find_package`, or help with a missed marker, see the [sample guide](examples/README.md).
+
+For [TriOrb 512 Arc](examples/README.md#triorb-512-arc), add `--dictionary DICT_TRIORB_512`
+to both commands. The CPU and CUDA detectors use the same IDs (0–511) as the
+[mobile app](https://masakazutobeta.github.io/Instanttagmonitor/).
 
 ## Choose a detector
 

@@ -100,7 +100,7 @@ aruco3cuda_add_cli_test(cli.dictgen.unknown_dictionary aruco3cuda_dictgen FALSE
   --dictionary DICT_NOPE --output "${CMAKE_CURRENT_BINARY_DIR}/cli-bad.cpp")
 aruco3cuda_add_cli_test(cli.dictgen.check_missing_file aruco3cuda_dictgen FALSE
   --dictionary DICT_ARUCO_MIP_36h12 --check /nonexistent/table.cpp)
-# Every bundled table is cross-checked against OpenCV, and then regenerated and
+# Every bundled OpenCV table is checked against OpenCV, then regenerated and
 # compared byte for byte with what is committed. Two checks rather than one: the
 # first says the table agrees with OpenCV, the second says the committed file is
 # exactly what the generator produces, so a hand edit is caught as well.
@@ -298,6 +298,7 @@ if(TARGET aruco3cuda_example_generate_marker)
   # 8x8 image, found nothing, and failed. Keeping one writer per file is what
   # makes the ordering irrelevant.
   set(kExampleMarker "${CMAKE_CURRENT_BINARY_DIR}/example-marker.pgm")
+  set(kExampleArc "${CMAKE_CURRENT_BINARY_DIR}/example-triorb-arc.pgm")
   set(kExampleTinyMarker "${CMAKE_CURRENT_BINARY_DIR}/example-tiny-marker.pgm")
   set(kExampleAsciiPgm "${CMAKE_CURRENT_BINARY_DIR}/example-ascii.pgm")
   set(kExampleScratch "${CMAKE_CURRENT_BINARY_DIR}/example-scratch")
@@ -338,6 +339,17 @@ if(TARGET aruco3cuda_example_generate_marker)
   aruco3cuda_add_cli_test(cli.example.generate_marker.size_below_cell_count
     aruco3cuda_example_generate_marker FALSE --size 7 --margin 0
     --output "${kExampleScratch}-size-below-cell-count.pgm")
+
+  aruco3cuda_add_cli_test(cli.example.generate_marker.triorb_id_past_end
+    aruco3cuda_example_generate_marker FALSE --dictionary DICT_TRIORB_512 --id 512
+    --output "${kExampleScratch}-triorb-id.pgm")
+  aruco3cuda_add_cli_test(cli.example.generate_marker.triorb_invalid_border
+    aruco3cuda_example_generate_marker FALSE --dictionary DICT_TRIORB_512 --border-bits 2
+    --output "${kExampleScratch}-triorb-border.pgm")
+  aruco3cuda_add_cli_test(cli.example.triorb_marker.setup
+    aruco3cuda_example_generate_marker TRUE --dictionary DICT_TRIORB_512 --id 511
+    --size 96 --margin 12 --output "${kExampleArc}")
+  set_tests_properties(cli.example.triorb_marker.setup PROPERTIES FIXTURES_SETUP example_arc)
 
   # Fixture: a marker large enough to be detected, and one deliberately below the
   # ArUco3 lower bound.
@@ -395,6 +407,14 @@ if(TARGET aruco3cuda_example_detect_image)
     PASS_REGULAR_EXPRESSION "id=42"
     FAIL_REGULAR_EXPRESSION "detections   : ([^1]|1[0-9])")
 
+  add_test(NAME cli.example.detect_image.triorb_round_trip
+    COMMAND $<TARGET_FILE:aruco3cuda_example_detect_image>
+            --dictionary DICT_TRIORB_512 --input "${kExampleArc}")
+  set_tests_properties(cli.example.detect_image.triorb_round_trip PROPERTIES
+    FIXTURES_REQUIRED example_arc TIMEOUT 300
+    PASS_REGULAR_EXPRESSION "id=511 rotation=[0-3] "
+    FAIL_REGULAR_EXPRESSION "detections   : ([^1]|1[0-9])")
+
   # The workspace must stop allocating. If a per-frame cudaMalloc ever creeps
   # back in, allocation_count_ grows with --repeat and this fails.
   add_test(NAME cli.example.detect_image.repeat_allocates_once
@@ -439,9 +459,16 @@ if(TARGET aruco3cuda_example_detect_image)
 endif()
 
 
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND AND TARGET aruco3cuda_example_generate_marker)
+  add_test(NAME cli.example.generate_marker.triorb_geometry
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_triorb_marker.py" "${kExampleArc}")
+  set_tests_properties(cli.example.generate_marker.triorb_geometry PROPERTIES
+    FIXTURES_REQUIRED example_arc TIMEOUT 60)
+endif()
+
 # Continuously check the Doxygen requirements for the public API, so that a
 # missing entry becomes visible as soon as a declaration is added.
-find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME doc.doxygen_completeness
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/check_doxygen.py"

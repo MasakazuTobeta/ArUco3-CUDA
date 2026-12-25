@@ -626,13 +626,13 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
                 "border distance");
         return Status::kInvalidConfig;
     }
-    const auto found = detail::dictionary_table().find(dictionary_name);
-    if (found == detail::dictionary_table().end()) {
-        message(out_message, "unsupported predefined dictionary: " + dictionary_name);
-        return Status::kUnsupportedDictionary;
-    }
     try {
-        this->dictionary_ = cv::aruco::getPredefinedDictionary(found->second);
+        const auto dictionary = detail::resolve_dictionary(dictionary_name);
+        if (!dictionary) {
+            message(out_message, "unsupported dictionary: " + dictionary_name);
+            return Status::kUnsupportedDictionary;
+        }
+        this->dictionary_ = *dictionary;
         this->small_code_error_limit_ = -1;
         if (dictionary_name == "DICT_APRILTAG_36h11" && config.marker_border_bits_ == 1 &&
             options.exposure_bracket_ && options.exposure_bracket_->native_tiles_) {

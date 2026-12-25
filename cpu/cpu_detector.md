@@ -21,6 +21,12 @@ containment traversal, representative retry and refinement rules as `hybrid/`. H
 The reference version is OpenCV 4.14.0, commit
 `0654a42e19215ef25b1d367d822f3c630447e7c7`.
 
+Use `DICT_TRIORB_512` for TriOrb Arc in `CpuDetector`, `CpuVideoDetector` or
+`aruco3cuda_cpu_benchmark --dictionary DICT_TRIORB_512`. The [shared codewords](../src/dictionary/triorb.hpp)
+form a custom OpenCV Dictionary with 512 IDs and a 6×6 payload. Both detectors use the
+ordinary square-marker pipeline. The default correction rate of 0.6 permits zero bit
+errors in this Dictionary. Set `error_correction_rate_` to 1.0 to allow one.
+
 Independent `CpuOptions` switches expose these experiments:
 
 | Switch | Implementation | Compatibility requirement |
@@ -228,7 +234,8 @@ observable behavior of the pinned Apache-2.0 OpenCV ArUco detector and dictionar
 traversal reproduce the equations already documented in
 [the detector pipeline](../docs/design/detector-pipeline.md). `packed_dictionary_` uses the
 existing two-mask representation from `src/core/dictionary_match.cu`, mapped onto the byte
-ordering of OpenCV's predefined tables at initialization. No dictionary is regenerated.
+ordering of OpenCV's Dictionary tables at initialization. The [TriOrb adapter](../reference/triorb_dictionary.hpp)
+packs the project's canonical payloads using OpenCV's public API.
 
 `cpu_component_candidates.cpp` adapts this repository's `src/core/quad_extract.cu` extreme
 point search and `src/core/candidate_filter.cu` inlier/edge support tests to host memory,

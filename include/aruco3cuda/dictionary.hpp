@@ -86,7 +86,7 @@ struct CellMasks {
 /// Synchronization: host only, with no synchronization point.
 ///
 /// Example input: no arguments
-/// Example output: 1
+/// Example output: 18
 std::size_t builtin_dictionary_count();
 
 /// Returns the predefined dictionary at the given index.
@@ -99,7 +99,7 @@ std::size_t builtin_dictionary_count();
 ///            modifies it. The codes_ the table points at is likewise static storage.
 /// Synchronization: host only, with no synchronization point.
 ///
-/// Example input: 0
+/// Example input: 16
 /// Example output: a table whose name_ is "DICT_ARUCO_MIP_36h12"
 const DictionaryTable* builtin_dictionary_at(std::size_t index);
 

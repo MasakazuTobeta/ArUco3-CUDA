@@ -23,6 +23,8 @@
 #include "aruco3cuda/util/json_writer.hpp"
 #include "aruco3cuda/util/sha256.hpp"
 
+#include "../../reference/triorb_dictionary.hpp"
+
 namespace aruco3cuda::corpusgen {
 namespace {
 
@@ -346,8 +348,13 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
     if (out_scene == nullptr || out_error == nullptr) {
         return false;
     }
+    const bool arc = config.dictionary_name_ == triorb::kName;
+    if (arc && config.marker_border_bits_ != 1) {
+        *out_error = "TriOrb Arc requires a one-cell border";
+        return false;
+    }
     const auto dictionary_entry = dictionary_id_table().find(config.dictionary_name_);
-    if (dictionary_entry == dictionary_id_table().end()) {
+    if (!arc && dictionary_entry == dictionary_id_table().end()) {
         *out_error = "unsupported Dictionary: " + config.dictionary_name_;
         return false;
     }
@@ -357,7 +364,8 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
 
     std::mt19937_64 rng = make_rng(config.seed_, scene_index);
     const cv::aruco::Dictionary dictionary =
-            cv::aruco::getPredefinedDictionary(dictionary_entry->second);
+            arc ? triorb::opencv_dictionary()
+                : cv::aruco::getPredefinedDictionary(dictionary_entry->second);
 
     // The background is a uniform light gray. Pure white would let the noise swing in
     // one direction only.
@@ -389,8 +397,12 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
         const int marker_id =
                 static_cast<int>(rng() % static_cast<std::uint64_t>(dictionary.bytesList.rows));
         cv::Mat marker;
-        dictionary.generateImageMarker(marker_id, config.canonical_marker_px_, marker,
-                                       config.marker_border_bits_);
+        if (arc) {
+            marker = triorb::render(marker_id, config.canonical_marker_px_);
+        } else {
+            dictionary.generateImageMarker(marker_id, config.canonical_marker_px_, marker,
+                                           config.marker_border_bits_);
+        }
 
         const int cell_col = index % std::max(columns, 1);
         const int cell_row = index / std::max(columns, 1);

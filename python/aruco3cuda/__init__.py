@@ -659,8 +659,8 @@ def find_dictionary(name):
 def marker_bits(name, marker_id, rotation=0):
     """Return the bit pattern of one marker as rows of 0 and 1.
 
-    This is what a renderer needs, and it is the only reason to reach into a
-    dictionary directly.
+    Only the payload cells are returned. The renderer supplies the border,
+    the quiet zone and the rounded corners of TriOrb markers.
 
         rows = marker_bits("DICT_ARUCO_MIP_36h12", 42)
         len(rows), len(rows[0])   # 6, 6
