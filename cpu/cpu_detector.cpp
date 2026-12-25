@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "coarse_mask.hpp"
 #include "component_candidates.hpp"
 #include "cpu_box_sample.hpp"
 #include "cpu_candidates.hpp"
@@ -40,6 +41,7 @@
 #include "cpu_prepared_threshold.hpp"
 #include "cpu_sparse_pyramid.hpp"
 #include "cpu_threshold.hpp"
+#include "quad_search.hpp"
 #include "square_tag_contour.hpp"
 #include "square_tag_decode.hpp"
 
@@ -420,7 +422,7 @@ private:
     Status pad_candidate_image(CandidateImage& frame, int neighborhood, unsigned edge_mask,
                                std::string* out_message);
     void prepare_frame_pyramid(const cv::Mat& image, const CandidateImage& frame);
-    bool prepare_candidate_masks(const CandidateImage& frame, detail::CpuRegionProposals*& prior);
+    bool prepare_candidate_masks(CandidateImage& frame, detail::CpuRegionProposals*& prior);
     void build_candidate_masks(const CandidateImage& frame);
     void trace_candidates(const cv::Mat& image, const CandidateImage& frame,
                           detail::CpuRegionProposals* prior, bool reuse,
@@ -431,6 +433,8 @@ private:
     void append_window_contours(std::size_t window, const cv::Mat& mask,
                                 std::vector<std::vector<cv::Point2f>>& quads,
                                 std::vector<std::vector<cv::Point>>& paths);
+    void trace_sampled_squares(const cv::Mat& image, const cv::Mat& mask,
+                               std::vector<std::vector<cv::Point2f>>& candidates);
     void trace_threshold_windows(std::vector<std::vector<cv::Point2f>>& candidates,
                                  std::vector<std::vector<cv::Point>>& contours);
     void refine_full_level(const cv::Mat& level, cv::Size size, int window,
@@ -466,6 +470,8 @@ private:
                     int* rotation) const;
 
     bool initialized_ = false;
+    apriltag_small_cpu::detail::CoarseMask sampled_mask_;
+    apriltag_small_cpu::detail::QuadSearch sampled_quads_;
     bool sparse_active_ = false;
     int small_code_error_limit_ = -1;
     int small_border_error_limit_ = 0;
@@ -568,6 +574,16 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
     if (options.decoded_grid_radius_px_ != 0 &&
         (options.decoded_grid_radius_px_ < 2 || options.decoded_grid_radius_px_ > 32)) {
         message(out_message, "decoded grid refinement requires a radius of 2..32 pixels");
+        return Status::kInvalidConfig;
+    }
+    if (options.sampled_square_stride_px_ != 0 &&
+        (options.sampled_square_stride_px_ < 2 || options.sampled_square_stride_px_ > 4 ||
+         options.local_component_min_side_ < 4 || options.local_component_min_side_ >= 32768 ||
+         options.exposure_bracket_ || options.decode_at_source_resolution_ ||
+         options.component_candidates_ || options.component_prefilter_)) {
+        message(out_message,
+                "sampled square search requires stride 2..4, minimum side 4..32767 and no "
+                "competing candidate source");
         return Status::kInvalidConfig;
     }
     if (options.exposure_bracket_ &&
@@ -1312,6 +1328,13 @@ float CpuDetector::Impl::candidate_image_scale(const cv::Mat& image, CandidateIm
 
 Status CpuDetector::Impl::prepare_candidate_image(const cv::Mat& image, unsigned edge_mask,
                                                   CandidateImage& frame, std::string* out_message) {
+    if (this->options_.sampled_square_stride_px_ != 0) {
+        frame.pixels_ = image;
+        // Quads are mapped to the input before grouping and decoding.
+        frame.unpadded_size_ = image.size();
+        this->sparse_active_ = false;
+        return Status::kOk;
+    }
     frame.box_step_ = this->options_.candidate_box_stride_px_;
     const int box_step = frame.box_step_;
     const float scale = this->candidate_image_scale(image, frame);
@@ -1397,8 +1420,16 @@ void CpuDetector::Impl::prepare_frame_pyramid(const cv::Mat& image, const Candid
     }
 }
 
-bool CpuDetector::Impl::prepare_candidate_masks(const CandidateImage& frame,
+bool CpuDetector::Impl::prepare_candidate_masks(CandidateImage& frame,
                                                 detail::CpuRegionProposals*& prior) {
+    if (this->options_.sampled_square_stride_px_ != 0) {
+        // A matching mask alone cannot validate the source-pixel border and edge fits.
+        prior = nullptr;
+        auto local = apriltag_small_cpu::detail::local_contour_config({});
+        local.sample_stride_px_ = this->options_.sampled_square_stride_px_;
+        frame.pixels_ = this->sampled_mask_.build_components(frame.pixels_, local);
+        return false;
+    }
     const cv::Mat& segmentation = frame.pixels_;
     // Padded and source-resolution searches can consult additional native pixels.
     if (frame.bracket_ || frame.box_step_ || frame.padded_ || frame.use_local_components_ ||
@@ -1499,6 +1530,26 @@ void CpuDetector::Impl::trace_threshold_windows(std::vector<std::vector<cv::Poin
     }
 }
 
+void CpuDetector::Impl::trace_sampled_squares(const cv::Mat& image, const cv::Mat& mask,
+                                              std::vector<std::vector<cv::Point2f>>& candidates) {
+    namespace sampled = apriltag_small_cpu::detail;
+    const apriltag_small_cpu::Config config;
+    const int stride = this->options_.sampled_square_stride_px_;
+    const int side = this->dictionary_.markerSize + 2 * this->config_.marker_border_bits_;
+    const auto& quads =
+            this->sampled_quads_.extract(mask, stride, this->options_.local_component_min_side_,
+                                         config.polygon_tolerance_ratio_);
+    for (const auto& quad : quads) {
+        auto points =
+                sampled::source_corners(quad, image.size(), {}, {stride, stride}, (stride - 1) / 2);
+        if (!square_tag::supports_payload_border(image, points, side, config.minimum_ring_matches_,
+                                                 config.minimum_contrast_))
+            continue;
+        sampled::refine_quad(image, points, false);
+        candidates.emplace_back(points.begin(), points.end());
+    }
+}
+
 void CpuDetector::Impl::trace_candidates(const cv::Mat& image, const CandidateImage& frame,
                                          detail::CpuRegionProposals* prior, bool reuse,
                                          detail::DistantPrintRegions* native_regions,
@@ -1506,6 +1557,12 @@ void CpuDetector::Impl::trace_candidates(const cv::Mat& image, const CandidateIm
                                          std::vector<std::vector<cv::Point2f>>& candidates,
                                          std::vector<std::vector<cv::Point>>& contours) {
     const cv::Mat& segmentation = frame.pixels_;
+    if (this->options_.sampled_square_stride_px_ != 0) {
+        this->trace_sampled_squares(image, segmentation, candidates);
+        // Source-resolution decoding does not need the original contour lengths.
+        contours.resize(candidates.size());
+        return;
+    }
     if (reuse) {
         candidates = prior->quads_;
         contours = prior->contours_;
@@ -1663,7 +1720,8 @@ void CpuDetector::Impl::refine_detections(const cv::Mat& image, const CandidateI
             const std::size_t v = accepted[destination];
             std::vector<cv::Point2f> corners = nodes[v].corners_;
             square_tag::orient_decoded_corners(corners, rotations[v]);
-            if (this->config_.use_aruco3_detection_) {
+            if (this->config_.use_aruco3_detection_ &&
+                this->options_.sampled_square_stride_px_ == 0) {
                 this->refine_pyramid_corners(frame, corners, workspace);
             } else if (this->config_.corner_refine_method_ == CornerRefineMethod::kSubpix) {
                 this->refine_source_corners(image, corners, workspace);

@@ -271,6 +271,11 @@ taskset -c "$core" build/cpu-video/cpu/aruco3cuda_cpu_video_tracking_trial --res
 To render TriOrb Arc in the same sequences, add `--dictionary DICT_TRIORB_512`.
 The trial uses IDs 7, 33 and 77 and records the Dictionary name in each result.
 
+Use `--sampled-square-stride 2`, `3` or `4` to sample square candidates at that
+pixel spacing for full-frame and video detection, including `no_history`.
+Omitting the option keeps the original search. The JSONL field
+`sampled_square_stride_px` is zero for the original search and for OpenCV.
+
 Raw timing and independent QA logs are locally retained under
 `build/aruco-video-formal/`, `build/aruco-video-trial/` and
 `build/aruco-video-qa/`. The formal build uses base commit `427dd2c` and

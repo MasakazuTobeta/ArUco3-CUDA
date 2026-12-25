@@ -6,6 +6,10 @@ interest. Results contain the ID, corrected bit count and four canonically order
 corners in input image coordinates. Use a separate instance for each concurrent
 caller.
 
+The [general CPU detector](../../cpu/cpu_detector.md) can use the same local
+thresholding and quadrilateral extraction with ArUco, AprilTag and TriOrb Arc
+dictionaries. Each detector retains its own decoding and refinement steps.
+
 ## Build and use
 
 Build with OpenCV 4.14.0. Supply its CMake package path via `OpenCV_DIR` if needed.

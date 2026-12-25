@@ -345,6 +345,74 @@ TEST_F(CpuDetectorTest, changing_size_stride_and_pixels_never_reuses_stale_data)
     }
 }
 
+TEST_F(CpuDetectorTest, SampledSquareSearchValidatesStrideAndReinitializes) {
+    CpuDetector detector;
+    CpuOptions options;
+    constexpr auto name = "DICT_ARUCO_MIP_36h12";
+    const auto image = marker_scene(cv::aruco::DICT_ARUCO_MIP_36h12, 42, 1);
+    CpuResult result;
+    for (const int stride : {-1, 1, 5}) {
+        options.sampled_square_stride_px_ = stride;
+        EXPECT_EQ(detector.initialize(name, {}, nullptr, options), Status::kInvalidConfig);
+    }
+    for (const int stride : {2, 3, 4, 0}) {
+        cv::setNumThreads(stride == 3 ? 2 : 1);
+        options.sampled_square_stride_px_ = stride;
+        ASSERT_EQ(detector.initialize(name, {}, nullptr, options), Status::kOk);
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        EXPECT_EQ(result.ids_, std::vector<int>{42});
+        if (stride != 0) {
+            ASSERT_EQ(detector.detect(image(cv::Rect(0, 0, 1, 1)), &result), Status::kOk);
+            EXPECT_TRUE(result.ids_.empty());
+        }
+    }
+    options.sampled_square_stride_px_ = 3;
+    options.component_prefilter_ = true;
+    EXPECT_EQ(detector.initialize(name, {}, nullptr, options), Status::kInvalidConfig);
+}
+
+TEST_F(CpuDetectorTest, SampledSquareSearchPreservesRotatedCornersAcrossFamilies) {
+    const std::array<cv::Point2f, 4> source{{{0, 0}, {159, 0}, {159, 159}, {0, 159}}};
+    // The 60-80-100 triangle gives a rotated 100 px square without rounding its vertices.
+    const std::array<cv::Point2f, 4> target{{{300, 222}, {360, 302}, {280, 362}, {220, 282}}};
+    const auto transform = cv::getPerspectiveTransform(source.data(), target.data());
+    CpuOptions options;
+    options.sampled_square_stride_px_ = 2;
+    CpuDetector detector;
+    cv::Mat storage(725, 1293, CV_8UC1, cv::Scalar(0));
+    auto image = storage(cv::Rect(5, 3, 1280, 720));
+    for (const std::string name :
+         {"DICT_TRIORB_512", "DICT_ARUCO_MIP_36h12", "DICT_APRILTAG_36h11"}) {
+        SCOPED_TRACE(name);
+        ASSERT_EQ(detector.initialize(name, {}, nullptr, options), Status::kOk);
+        cv::Mat marker;
+        if (name == aruco3cuda::triorb::kName) {
+            marker = aruco3cuda::triorb::render(42, 160);
+        } else {
+            const auto family = name == "DICT_ARUCO_MIP_36h12" ? cv::aruco::DICT_ARUCO_MIP_36h12
+                                                               : cv::aruco::DICT_APRILTAG_36h11;
+            cv::aruco::getPredefinedDictionary(family).generateImageMarker(42, 160, marker);
+        }
+        cv::warpPerspective(marker, image, transform, image.size(), cv::INTER_LINEAR,
+                            cv::BORDER_CONSTANT, cv::Scalar(255));
+        CpuResult result;
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        ASSERT_EQ(result.ids_, std::vector<int>{42});
+        ASSERT_EQ(result.corners_.size(), 1U);
+        ASSERT_EQ(result.corners_[0].size(), target.size());
+        for (std::size_t i = 0; i < target.size(); ++i)
+            EXPECT_LT(cv::norm(result.corners_[0][i] - target[i]), 3.0);
+
+        marker.copyTo(image(cv::Rect(854, 420, marker.cols, marker.rows)));
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        EXPECT_EQ(result.ids_, (std::vector<int>{42, 42}));
+        image.setTo(255);
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        EXPECT_TRUE(result.ids_.empty());
+        EXPECT_TRUE(result.corners_.empty());
+    }
+}
+
 TEST_F(CpuDetectorTest, shared_square_payload_reads_native_centers_on_pitched_images) {
     struct Family {
         const char* name;

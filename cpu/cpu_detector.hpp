@@ -89,6 +89,8 @@ struct CpuOptions {
     /// Experimental native center sampling when canonical decoding rejects all related contours.
     /// Accept a black border, contrasting exterior and an exact oriented code.
     bool shared_square_payload_ = false;
+    /// Local contour search shared with AprilTag. Sample every 2..4 pixels, or 0 for ArUco3.
+    int sampled_square_stride_px_ = 0;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.

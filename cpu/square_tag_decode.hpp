@@ -65,6 +65,14 @@ inline bool sample_border_planes(const cv::Mat& gray, const Quad& corners, float
                                                   light);
 }
 
+inline bool supports_payload_border(const cv::Mat& gray, const Quad& corners, int side,
+                                    int minimum_ring_matches, float minimum_contrast) {
+    Projection projection;
+    Plane dark, light;
+    return sample_border_planes(gray, corners, .5F / side, minimum_ring_matches, minimum_contrast,
+                                projection, dark, light);
+}
+
 template <bool kAllowPartial = false>
 inline std::pair<MarkerCode, MarkerCode> read_square_cells(const cv::Mat& gray,
                                                            const Projection& projection,

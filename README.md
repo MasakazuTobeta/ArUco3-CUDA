@@ -40,6 +40,10 @@ to both commands. The CPU and CUDA detectors use the same IDs (0–511) as the
 | `native` and ordinary GPU presets | Run the original connected-component detector. It uses less workspace but can miss markers in those connected contours. |
 | `cpu/standalone` | CPU input and host results. The standalone detector uses OpenCV 4.14 for independent images and ordered video. It builds without CUDA. |
 
+For small ArUco, AprilTag or TriOrb Arc markers, try the [shared CPU search](cpu/cpu_detector.md)
+with `CpuOptions::sampled_square_stride_px_` set to 3. Check full-frame latency
+at your target resolution, especially at 4K.
+
 To build the evaluated GPU configuration in the pinned development environment, select
 the preset for your machine. The reported runs used limits of 16,384 candidates and
 1,024 markers, set at runtime. [Configuration and measurement conditions](docs/gpu-steady-state-report.md#measurement-conditions)

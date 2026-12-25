@@ -70,14 +70,6 @@ inline std::pair<MarkerCode, MarkerCode> read_payload_cells(const cv::Mat& gray,
                                                         1);
 }
 
-inline bool supports_payload_border(const cv::Mat& gray, const Quad& corners,
-                                    int minimum_ring_matches, float minimum_contrast) {
-    Projection projection;
-    square_tag::Plane dark, light;
-    return square_tag::sample_border_planes(gray, corners, .5F / kBorderSide, minimum_ring_matches,
-                                            minimum_contrast, projection, dark, light);
-}
-
 template <bool kVisibleExterior = false>
 inline Decode decode(const cv::Mat& gray, const Quad& corners, int minimum_ring_matches,
                      float minimum_contrast, int maximum_corrected_bits) {

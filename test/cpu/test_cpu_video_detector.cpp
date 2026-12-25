@@ -95,6 +95,27 @@ TEST_F(CpuVideoDetectorTest, TriOrbArcRedecodesMovingAndReplacedMarkers) {
     EXPECT_TRUE(result.detections_.ids_.empty());
 }
 
+TEST_F(CpuVideoDetectorTest, SampledSquareSearchTracksSmallMarkersInSourceCoordinates) {
+    CpuVideoOptions options;
+    options.detector_options_.sampled_square_stride_px_ = 2;
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kOk);
+    cv::Mat image(720, 1280, CV_8UC1);
+    CpuVideoResult result;
+    for (int step = 0; step < 2; ++step) {
+        const cv::Point origin(421 + 8 * step, 272);
+        image.setTo(255);
+        draw_marker(image, 17, origin, true, 0, 255, 80);
+        ASSERT_EQ(video.detect(image, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, step == 0);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{17});
+        ASSERT_EQ(result.detections_.corners_.size(), 1U);
+        ASSERT_EQ(result.detections_.corners_[0].size(), 4U);
+        const cv::Point2f top_right = origin + cv::Point(79, 0);
+        EXPECT_LT(cv::norm(result.detections_.corners_[0][0] - top_right), 2.);
+    }
+}
+
 TEST_F(CpuVideoDetectorTest, FitsNewRegionalInkCornersOnStridedFrames) {
     const cv::Point origin(873, 543);
     const int end = kMarkerSidePx - 1;

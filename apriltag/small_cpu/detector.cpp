@@ -6,14 +6,13 @@
 #include "border_search.hpp"
 #include "coarse_mask.hpp"
 #include "component_candidates.hpp"
-#include "cpu_contour_scan.hpp"
 #include "cpu_grid_refine.hpp"
 #include "geometry.hpp"
 #include "gray_view.hpp"
 #include "grid_alignment.hpp"
 #include "local_payload_fit.hpp"
+#include "quad_search.hpp"
 #include "regional_detection.hpp"
-#include "sampled_quad.hpp"
 #include "tag_codebook.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -448,10 +447,7 @@ public:
     }
 
     std::vector<Detection> detect_local_contours(const cv::Mat& gray) {
-        ComponentConfig local;
-        local.local_midrange_side_samples_ = this->config_.native_local_window_samples_;
-        local.local_midrange_offset_ = this->config_.native_local_offset_;
-        local.sharp_edge_refinement_ = true;
+        const auto local = detail::local_contour_config(this->config_);
         return this->extract(gray, this->coarse_mask_.build_components(gray, local), {},
                              local.sample_stride_px_, local.minimum_quad_side_samples_, false, true,
                              &local);
@@ -541,30 +537,13 @@ public:
     }
 
 private:
-    using CandidateQuad = detail::CandidateQuad;
-    void accept_shape(const std::vector<cv::Point>& contour, int minimum_side) {
-        CandidateQuad quad;
-        if (detail::sampled_quad(contour, minimum_side, config_.polygon_tolerance_ratio_, polygon_,
-                                 quad))
-            quads_.push_back(quad);
-    }
-
     std::vector<Detection> extract(const cv::Mat& gray, const cv::Mat& mask, cv::Point origin,
                                    int stride, int minimum_side, bool trimmed,
                                    bool native_samples = true,
                                    const ComponentConfig* local = nullptr) {
-        if (stride > 1 && !mask.empty() && !mask.isSubmatrix() && cv::getNumThreads() == 1) {
-            this->quads_.clear();
-            this->contour_scanner_.for_each<cv::CHAIN_APPROX_SIMPLE, true, false, 128>(
-                    mask, false,
-                    [&](const auto& contour) { this->accept_shape(contour, minimum_side); });
-            // RETR_LIST publishes the reverse of raster discovery order.
-            std::reverse(this->quads_.begin(), this->quads_.end());
-            return this->decode_quads(gray, origin, stride, trimmed, native_samples, local);
-        }
-        cv::findContours(mask, this->contours_, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
-        return this->decode_candidates(gray, origin, stride, minimum_side, trimmed, this->contours_,
-                                       native_samples, local);
+        const auto& quads = this->quad_search_.extract(mask, stride, minimum_side,
+                                                       this->config_.polygon_tolerance_ratio_);
+        return this->decode_quads(gray, quads, origin, stride, trimmed, native_samples, local);
     }
 
     std::vector<Detection> decode_candidates(const cv::Mat& gray, cv::Point origin, int stride,
@@ -572,13 +551,12 @@ private:
                                              const std::vector<std::vector<cv::Point>>& contours,
                                              bool native_samples = true,
                                              const ComponentConfig* local = nullptr) {
-        this->quads_.clear();
-        for (const auto& contour : contours)
-            this->accept_shape(contour, minimum_side);
-        return this->decode_quads(gray, origin, stride, trimmed, native_samples, local);
+        const auto& quads = this->quad_search_.fit(contours, minimum_side,
+                                                   this->config_.polygon_tolerance_ratio_);
+        return this->decode_quads(gray, quads, origin, stride, trimmed, native_samples, local);
     }
 
-    struct QuadSearch {
+    struct DecodeSearch {
         const ComponentConfig* components;
         const CoarseConfig* coarse;
         int stride;
@@ -588,7 +566,7 @@ private:
         int grid_radius;
     };
 
-    bool fit_coarse_grid(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
+    bool fit_coarse_grid(const cv::Mat& gray, const DecodeSearch& search, float shortest_edge,
                          Decode& tag, Quad& corners) {
         const auto* coarse = search.coarse;
         if (!coarse || coarse->grid_radius_px_ <= 0 ||
@@ -606,7 +584,7 @@ private:
         return true;
     }
 
-    bool should_refine(const QuadSearch& search, const Decode& tag, int shorter_side) const {
+    bool should_refine(const DecodeSearch& search, const Decode& tag, int shorter_side) const {
         // A sampled contour may miss the ring until its edges are measured at source resolution.
         if (search.local)
             return true;
@@ -641,7 +619,7 @@ private:
         bool tried_native_robust;
     };
 
-    static EdgeFit fit_edges(const cv::Mat& gray, const QuadSearch& search, Quad refined) {
+    static EdgeFit fit_edges(const cv::Mat& gray, const DecodeSearch& search, Quad refined) {
         if (search.components && search.components->sharp_edge_refinement_ &&
             detail::try_fit_sharp_border(gray, refined))
             return {refined, false};
@@ -672,7 +650,7 @@ private:
         }
     }
 
-    void retry_source_edges(const cv::Mat& gray, const QuadSearch& search, const Quad& initial,
+    void retry_source_edges(const cv::Mat& gray, const DecodeSearch& search, const Quad& initial,
                             float shortest_edge, bool tried_native_robust, Decode& tag,
                             Quad& corners) const {
         const float radius = static_cast<float>(this->config_.native_edge_retry_radius_samples_);
@@ -690,7 +668,7 @@ private:
                 tag, corners);
     }
 
-    void refine_candidate(const cv::Mat& gray, const QuadSearch& search, float shortest_edge,
+    void refine_candidate(const cv::Mat& gray, const DecodeSearch& search, float shortest_edge,
                           Decode& tag, Quad& corners) const {
         const Quad initial = corners;
         const auto fit = fit_edges(gray, search, corners);
@@ -728,7 +706,7 @@ private:
         }
     }
 
-    void decode_candidate(const cv::Mat& gray, const QuadSearch& search, cv::Rect bounds,
+    void decode_candidate(const cv::Mat& gray, const DecodeSearch& search, cv::Rect bounds,
                           Quad corners, std::vector<Detection>& results) {
         const float shortest_edge =
                 std::min({length(corners[1] - corners[0]), length(corners[2] - corners[1]),
@@ -751,19 +729,21 @@ private:
         retain_detection(results, corners, tag);
     }
 
-    std::vector<Detection> decode_quads(const cv::Mat& gray, cv::Point origin, int stride,
-                                        bool trimmed, bool native_samples,
+    std::vector<Detection> decode_quads(const cv::Mat& gray,
+                                        const std::vector<detail::CandidateQuad>& quads,
+                                        cv::Point origin, int stride, bool trimmed,
+                                        bool native_samples,
                                         const ComponentConfig* local = nullptr) {
         const auto* components = this->config_.components_ ? &*this->config_.components_ : local;
         const auto* coarse = this->config_.coarse_ ? &*this->config_.coarse_ : nullptr;
         const int radius = coarse       ? coarse->grid_radius_px_
                            : components ? components->grid_radius_px_
                                         : 0;
-        const QuadSearch search{components,     coarse,           stride, trimmed,
-                                native_samples, local != nullptr, radius};
+        const DecodeSearch search{components,     coarse,           stride, trimmed,
+                                  native_samples, local != nullptr, radius};
         std::vector<Detection> results;
         const int sample_center = (stride - 1) / 2;
-        for (const auto& candidate : this->quads_)
+        for (const auto& candidate : quads)
             this->decode_candidate(gray, search, candidate.bounds_,
                                    detail::source_corners(candidate, gray.size(), origin,
                                                           {stride, stride}, sample_center),
@@ -816,12 +796,10 @@ private:
     const float minimum_contrast_;
     detail::CoarseMask coarse_mask_;
     detail::ComponentCandidates components_;
-    aruco3cuda::cpu::detail::ContourScanner contour_scanner_;
-    std::vector<CandidateQuad> quads_;
+    detail::QuadSearch quad_search_;
     std::vector<Point> grid_corners_;
     cv::Mat binary_;
     std::vector<std::vector<cv::Point>> contours_;
-    std::vector<cv::Point> polygon_;
 };
 
 class Detector::Recovery {

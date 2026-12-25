@@ -235,7 +235,7 @@ Quality compare(const std::vector<Frame>& frames, const Run& run, const Run& bas
 
 void report(const std::string& dictionary, const std::string& scene, int resolution,
             const std::string& digest, int repeat, const std::string& route, const Run& run,
-            const Quality& score) {
+            const Quality& score, int sampled_square_stride_px = 0) {
     aruco3cuda::util::SampleStatistics stats;
     if (!aruco3cuda::util::compute_statistics(run.samples_, &stats)) {
         throw std::runtime_error("empty timing samples");
@@ -247,6 +247,7 @@ void report(const std::string& dictionary, const std::string& scene, int resolut
     row.member_int("height_px", resolution);
     row.member_string("pixels_sha256", digest);
     row.member_string("route", route);
+    row.member_int("sampled_square_stride_px", sampled_square_stride_px);
     row.member_int("repeat", repeat);
     row.member_int("frames", kFrames);
     row.member_int("refresh_interval", kRefreshInterval);
@@ -268,7 +269,7 @@ void report(const std::string& dictionary, const std::string& scene, int resolut
 }
 
 void run_scene(const TrialDictionary& dictionary, const std::string& scene, int resolution,
-               int repeats, bool table_baselines) {
+               int repeats, bool table_baselines, int sampled_square_stride_px = 0) {
     const auto frames = render(scene, resolution / 720, dictionary);
     aruco3cuda::util::Sha256 pixels;
     for (const auto& frame : frames) {
@@ -278,9 +279,10 @@ void run_scene(const TrialDictionary& dictionary, const std::string& scene, int 
     CpuDetector detector;
     CpuVideoDetector video;
     std::string message;
-    check(detector.initialize(dictionary.name_, {}, &message), message);
     aruco3cuda::cpu::CpuVideoOptions options;
     options.refresh_interval_ = kRefreshInterval;
+    options.detector_options_.sampled_square_stride_px_ = sampled_square_stride_px;
+    check(detector.initialize(dictionary.name_, {}, &message, options.detector_options_), message);
     check(video.initialize(dictionary.name_, {}, &message, options), message);
     auto full_call = [&](const cv::Mat& image, CpuResult& result) {
         check(detector.detect(image, &result, &message), message);
@@ -320,7 +322,7 @@ void run_scene(const TrialDictionary& dictionary, const std::string& scene, int 
             report(dictionary.name_, scene, resolution, digest, r + 1, "opencv", reference,
                    compare(frames, reference, control));
             report(dictionary.name_, scene, resolution, digest, r + 1, "no_history", no_history,
-                   compare(frames, no_history, control));
+                   compare(frames, no_history, control), sampled_square_stride_px);
         }
         return;
     }
@@ -338,9 +340,9 @@ void run_scene(const TrialDictionary& dictionary, const std::string& scene, int 
             control = measure(frames, full_call);
         }
         report(dictionary.name_, scene, resolution, digest, r + 1, "full", control,
-               compare(frames, control, control));
+               compare(frames, control, control), sampled_square_stride_px);
         report(dictionary.name_, scene, resolution, digest, r + 1, "video", candidate,
-               compare(frames, candidate, control));
+               compare(frames, candidate, control), sampled_square_stride_px);
     }
 }
 
@@ -360,19 +362,22 @@ int main(int argc, char** argv) {
         std::string name = "DICT_ARUCO_MIP_36h12";
         int repeats = 3;
         int resolution = 720;
+        int sampled_square_stride_px = 0;
         bool table_baselines = false;
         for (int i = 1; i < argc; ++i) {
             const std::string option = argv[i];
             if (option == "--help") {
                 std::cout << "aruco3cuda_cpu_video_tracking_trial [--resolution 720|2160] "
-                             "[--dictionary NAME] [--repeats N] [--table-baselines]\n";
+                             "[--dictionary NAME] [--sampled-square-stride 2|3|4] "
+                             "[--repeats N] [--table-baselines]\n";
                 return EXIT_SUCCESS;
             }
             if (option == "--table-baselines") {
                 table_baselines = true;
                 continue;
             }
-            if ((option != "--resolution" && option != "--repeats" && option != "--dictionary") ||
+            if ((option != "--resolution" && option != "--repeats" && option != "--dictionary" &&
+                 option != "--sampled-square-stride") ||
                 ++i >= argc) {
                 throw std::invalid_argument("unknown option or missing argument: " + option);
             }
@@ -380,6 +385,10 @@ int main(int argc, char** argv) {
                 name = argv[i];
             } else if (option == "--resolution") {
                 resolution = positive_integer(argv[i]);
+            } else if (option == "--sampled-square-stride") {
+                sampled_square_stride_px = positive_integer(argv[i]);
+                if (sampled_square_stride_px < 2 || sampled_square_stride_px > 4)
+                    throw std::invalid_argument("sampled square stride must be 2, 3 or 4");
             } else {
                 repeats = positive_integer(argv[i]);
             }
@@ -395,7 +404,8 @@ int main(int argc, char** argv) {
         const TrialDictionary dictionary{name, *codes};
         for (const char* scene :
              {"steady_clean", "motion_texture", "entry_exit_texture", "cut_texture"}) {
-            run_scene(dictionary, scene, resolution, repeats, table_baselines);
+            run_scene(dictionary, scene, resolution, repeats, table_baselines,
+                      sampled_square_stride_px);
         }
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
