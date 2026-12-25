@@ -7,7 +7,7 @@ Give the detector an 8-bit grayscale image in device or managed memory. It retur
 rotations and four corners in the original image coordinates. Results can stay on the GPU
 for the next stage or be downloaded to the host.
 
-The CUDA library has C++, C and Python interfaces and supports 17 OpenCV dictionaries plus TriOrb 512 Arc.
+The CUDA library has C++, C and Python interfaces and supports 17 OpenCV dictionaries plus three TriOrb Arc families.
 An experimental host-only detector is available for applications with CPU input.
 For AprilTag families, see the separate [AprilTag 3 CPU and GPU detectors](apriltag/README.md).
 
@@ -28,9 +28,10 @@ build/native/examples/detect_image --input build/marker.pgm
 Expect one detection with ID `42`. For Python examples, installation with CMake
 `find_package`, or help with a missed marker, see the [sample guide](examples/README.md).
 
-For [TriOrb 512 Arc](examples/README.md#triorb-512-arc), add `--dictionary DICT_TRIORB_512`
-to both commands. The CPU and CUDA detectors use the same IDs (0–511) as the
-[mobile app](https://masakazutobeta.github.io/Instanttagmonitor/).
+For [TriOrb Arc](examples/README.md#triorb-arc), add `--dictionary DICT_TRIORB_ARC_6X6`
+to both commands. CPU and CUDA share the 5×5 (256 IDs), 6×6 (512 IDs) and 7×7
+(2,048 IDs) dictionaries. The [mobile app](https://masakazutobeta.github.io/Instanttagmonitor/)
+and [TagNC](https://masakazutobeta.github.io/TagNC/) use the same family and ID pairs.
 
 ## Choose a detector
 
@@ -117,7 +118,7 @@ The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more
 
 On camera cuts the project was faster in 217/217 pairs and recovered 286/292 labels, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host. [Eight-workload timings, accuracy and previous-release comparison](docs/measurements/2026-12-04-aruco-accuracy/README.md)
 
-### TriOrb 512 Arc
+### TriOrb Arc 6×6
 
 Median FPS on one pinned CPU core for a moving Arc marker over fixed texture.
 The project uses the shared search with a 3 px stride. Single image processes

@@ -152,7 +152,8 @@ public:
     CpuDetector& operator=(CpuDetector&&) noexcept;
 
     /// Configure a dictionary and independent CPU optimization switches.
-    /// @param dictionary_name Supported OpenCV name or DICT_TRIORB_512, borrowed for the call.
+    /// @param dictionary_name Supported OpenCV or TriOrb Arc dictionary name, borrowed for the
+    /// call.
     /// @param config Shared detection settings. CUDA fields are validated by the shared validator
     ///               but do not impose CPU capacity limits or launch behavior.
     /// @param out_message Optional destination for an actionable failure reason.

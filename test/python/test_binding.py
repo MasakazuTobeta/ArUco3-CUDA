@@ -48,7 +48,16 @@ class DictionaryTest(unittest.TestCase):
     def test_triorb_follows_the_predefined_dictionaries(self):
         entries = aruco3cuda.dictionaries()
         self.assertEqual(entries[16].name, "DICT_ARUCO_MIP_36h12")
-        self.assertEqual(entries[17].name, "DICT_TRIORB_512")
+        for bits, count in [(5, 256), (6, 512), (7, 2048)]:
+            name = f"DICT_TRIORB_ARC_{bits}X{bits}"
+            info = aruco3cuda.find_dictionary(name)
+            self.assertIn(name, [entry.name for entry in entries])
+            self.assertEqual((info.marker_size, info.code_count, info.max_correction_bits), (bits, count, 1))
+            self.assertEqual(len(aruco3cuda.marker_bits(name, count - 1)), bits)
+            with self.assertRaises(aruco3cuda.Error):
+                aruco3cuda.marker_bits(name, count)
+        self.assertEqual(aruco3cuda.marker_bits("DICT_TRIORB_ARC_6X6", 511),
+                         aruco3cuda.marker_bits("DICT_TRIORB_512", 511))
         info = aruco3cuda.find_dictionary("DICT_TRIORB_512")
         self.assertEqual((info.marker_size, info.code_count, info.max_correction_bits), (6, 512, 1))
 

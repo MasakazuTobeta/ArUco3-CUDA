@@ -144,8 +144,9 @@ Two things remain.
 
 ## Handling of the Dictionary
 
-The [TriOrb 512 Arc payloads](dictionaries.md#triorb-512-arc) come from the project's
-Instanttagmonitor marker design. The native generators implement its interior curves
+The [TriOrb Arc](dictionaries.md#triorb-arc) 6×6 payloads come from the project's
+Instanttagmonitor marker design. The project generated the 5×5 and 7×7 payloads
+by screening random words for rotational distance, junctions and cross-family ambiguity. The native generators implement its interior curves
 from the cell geometry. OpenCV supplies the custom Dictionary API.
 
 Regarding "generation" of `DICT_ARUCO_MIP_36h12`, the following operations are distinguished.

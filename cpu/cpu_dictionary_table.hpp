@@ -44,8 +44,8 @@ inline const std::map<std::string, int>& dictionary_table() {
 /// Ownership: OpenCV reference-counted storage. Synchronization: Synchronous host call.
 /// Example input: DICT_TRIORB_512. Example output: The 512-entry TriOrb Arc dictionary.
 inline std::optional<cv::aruco::Dictionary> resolve_dictionary(const std::string& name) {
-    if (name == triorb::kName)
-        return triorb::opencv_dictionary();
+    if (const auto* family = triorb::find_family(name))
+        return triorb::opencv_dictionary(*family);
     const auto found = dictionary_table().find(name);
     if (found == dictionary_table().end())
         return std::nullopt;

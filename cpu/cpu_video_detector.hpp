@@ -85,7 +85,7 @@ public:
     CpuVideoDetector& operator=(CpuVideoDetector&&) noexcept;
 
     /// Initialize both search paths and discard history on success.
-    /// @param dictionary_name Supported OpenCV name or DICT_TRIORB_512.
+    /// @param dictionary_name Supported OpenCV or TriOrb Arc dictionary name.
     /// @param config Base configuration used for full and cropped searches.
     /// @param out_message Optional failure reason.
     /// @param options Temporal search bounds.

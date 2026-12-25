@@ -34,7 +34,7 @@ struct DictionaryCase {
     int minimum_distance_;
 };
 
-/// Cover each marker size and the custom TriOrb dictionary. The CLI separately
+/// Cover each marker size and the custom TriOrb dictionaries. The CLI separately
 /// checks the generated tables for every predefined dictionary.
 const DictionaryCase kCases[] = {
         {"DICT_4X4_50", cv::aruco::DICT_4X4_50, 4},
@@ -42,7 +42,9 @@ const DictionaryCase kCases[] = {
         {"DICT_6X6_250", cv::aruco::DICT_6X6_250, 11},
         {"DICT_7X7_1000", cv::aruco::DICT_7X7_1000, 14},
         {"DICT_ARUCO_MIP_36h12", cv::aruco::DICT_ARUCO_MIP_36h12, 12},
-        {aruco3cuda::triorb::kName, -1, 10},
+        {"DICT_TRIORB_ARC_5X5", -1, 6},
+        {"DICT_TRIORB_ARC_6X6", -1, 10},
+        {"DICT_TRIORB_ARC_7X7", -1, 14},
 };
 
 class DictionaryConformanceTest : public ::testing::TestWithParam<DictionaryCase> {
@@ -56,7 +58,8 @@ protected:
 
     cv::aruco::Dictionary opencv_dictionary() const {
         if (GetParam().opencv_id_ < 0) {
-            return aruco3cuda::triorb::opencv_dictionary();
+            return aruco3cuda::triorb::opencv_dictionary(
+                    *aruco3cuda::triorb::find_family(GetParam().name_));
         }
         return cv::aruco::getPredefinedDictionary(GetParam().opencv_id_);
     }

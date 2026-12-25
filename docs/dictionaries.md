@@ -13,7 +13,7 @@ This document defines the compatibility, generation method, data provenance, and
 
 ## Current state
 
-The registry lists 17 OpenCV ArUco Dictionaries followed by TriOrb 512 Arc. The Dictionary is a parameter of `Detector::initialize`, so which one is used is chosen by the caller.
+The registry lists 17 OpenCV ArUco Dictionaries followed by three TriOrb Arc families. The Dictionary is a parameter of `Detector::initialize`, so which one is used is chosen by the caller.
 
 | Dictionary | Bits | Codes | `maxCorrectionBits` |
 | --- | --- | --- | --- |
@@ -22,17 +22,26 @@ The registry lists 17 OpenCV ArUco Dictionaries followed by TriOrb 512 Arc. The 
 | `DICT_6X6_50` / `_100` / `_250` / `_1000` | 6 | 50 / 100 / 250 / 1000 | 6 / 5 / 5 / 4 |
 | `DICT_7X7_50` / `_100` / `_250` / `_1000` | 7 | 50 / 100 / 250 / 1000 | 9 / 8 / 8 / 6 |
 | `DICT_ARUCO_MIP_36h12` | 6 | 250 | 5 |
-| `DICT_TRIORB_512` | 6 | 512 | 1 |
+| `DICT_TRIORB_ARC_5X5` | 5 | 256 | 1 |
+| `DICT_TRIORB_ARC_6X6` | 6 | 512 | 1 |
+| `DICT_TRIORB_ARC_7X7` | 7 | 2048 | 1 |
 
-### TriOrb 512 Arc
+### TriOrb Arc
 
-The CPU and CUDA paths share [512 canonical words](../src/dictionary/triorb.hpp).
-Each ID is the zero-based index in the [mobile dictionary](https://github.com/MasakazuTobeta/Instanttagmonitor/blob/800cbb66e10c7b2bd2f49b06a33b488b9b6c9dfa/src/native/triorb512.json).
-Pack each row-major bit string with `int(word[::-1], 2)`. Bit zero is the top-left cell and one means white.
-The minimum rotational Hamming distance is 10. To match the mobile correction limit,
-set `error_correction_rate_` to 1.0 for one bit. The default 0.6 rounds down to zero bits.
+Identify each marker by family and zero-based ID. `DICT_TRIORB_512` remains an alias for
+`DICT_TRIORB_ARC_6X6`. The registry enumerates each family once. The [6×6 words](../src/dictionary/triorb.hpp)
+retain their original ID order. The [5×5 and 7×7 words](../src/dictionary/triorb_codes.hpp)
+use the same row-major layout with bit zero at the upper left and one for white.
 
-The [generators](../examples/README.md#triorb-512-arc) round interior corners with a
+The minimum Hamming distances across all four rotations are 6, 10 and 14 respectively.
+The new dictionaries use balanced payloads with at least four diagonal junctions.
+Selection excludes close matches to same-size ArUco and AprilTag words and checks
+cross-size sampling, including both sides of the central grid lines of a 6×6 payload.
+This reduces ambiguity without guaranteeing rejection of every degraded image.
+To allow one bit of correction, set `error_correction_rate_` to 1.0. The default 0.6
+rounds down to zero bits.
+
+The [generators](../examples/README.md#triorb-arc) round interior corners with a
 radius of 0.39 cells, preserving diagonal crossings and the square one-cell black border.
 The detector reads the payload and does not require curves to distinguish an ID.
 

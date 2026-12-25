@@ -44,7 +44,7 @@ No history includes the video reset before each frame. Ordered includes the
 initial scan and uses a 12-frame refresh interval. Input hashes matched across
 all hosts and modes for each dictionary, scene and resolution.
 
-[TriOrb 512 Arc results for the seven hosts](../../../README.md#triorb-512-arc)
+[TriOrb Arc 6×6 results for the seven hosts](../../../README.md#triorb-arc-66)
 
 #### ArUco MIP 36h12
 

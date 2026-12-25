@@ -52,7 +52,7 @@ containing the substring. File and decoded-pixel hashes, dimensions, the complet
 input list and an indexed sequence hash are emitted. Both routes/layouts use the
 same sequence. Worker assignment can differ because dispatch is dynamic.
 
-The default Dictionary is `DICT_ARUCO_MIP_36h12`. Pass `--dictionary DICT_TRIORB_512`
+The default Dictionary is `DICT_ARUCO_MIP_36h12`. Pass `--dictionary DICT_TRIORB_ARC_6X6`
 to compare both detectors on the same TriOrb Arc images. `--aruco3 1` uses canonical minimum
 side 32 and original-image ratio 0.05 with subpixel refinement; `--aruco3 0`
 disables both ArUco3 and refinement. Actual configuration values, threshold

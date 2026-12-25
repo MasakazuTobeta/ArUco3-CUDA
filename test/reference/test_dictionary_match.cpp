@@ -24,6 +24,7 @@
 #include <random>
 #include <vector>
 
+#include "../../reference/triorb_dictionary.hpp"
 #include "aruco3cuda/config.hpp"
 #include "aruco3cuda/dictionary.hpp"
 #include "aruco3cuda/status.hpp"
@@ -235,12 +236,8 @@ TEST(DictionaryMatchTest, many_candidate_waves_reset_border_and_match_failure_st
     }
 }
 
-TEST(DictionaryMatchTest, matches_all_ids_and_rotations) {
-    if (!has_cuda_device()) {
-        GTEST_SKIP() << "skipping: no CUDA device available in this environment";
-    }
-    const cv::aruco::Dictionary dictionary = opencv_dictionary();
-    const aruco3cuda::DictionaryTable& table = generated_table();
+void check_all_ids_and_rotations(const cv::aruco::Dictionary& dictionary,
+                                 const aruco3cuda::DictionaryTable& table) {
     const DetectorConfig config;
     const int border = config.marker_border_bits_;
 
@@ -295,6 +292,25 @@ TEST(DictionaryMatchTest, matches_all_ids_and_rotations) {
     EXPECT_EQ(id_mismatch, 0U);
     EXPECT_EQ(rotation_mismatch, 0U);
     EXPECT_EQ(opencv_mismatch, 0U);
+}
+
+TEST(DictionaryMatchTest, matches_all_ids_and_rotations) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "skipping: no CUDA device available in this environment";
+    }
+    check_all_ids_and_rotations(opencv_dictionary(), generated_table());
+}
+
+TEST(DictionaryMatchTest, matches_all_triorb_arc_ids_and_rotations) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "skipping: no CUDA device available in this environment";
+    }
+    for (const auto& family : aruco3cuda::triorb::kFamilies) {
+        SCOPED_TRACE(family.name_);
+        const auto* table = aruco3cuda::find_builtin_dictionary(family.name_);
+        ASSERT_NE(table, nullptr);
+        check_all_ids_and_rotations(aruco3cuda::triorb::opencv_dictionary(family), *table);
+    }
 }
 
 // Boundary: ratios sitting near the threshold also agree with the CPU

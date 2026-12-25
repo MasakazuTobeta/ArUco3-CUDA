@@ -30,18 +30,18 @@ kBlack = 0
 
 def render_arc(bits, side_px):
     """Round 3:1 corners while preserving diagonal checkerboard junctions."""
-    # Pixel centers are at 8 * (x + 0.5) in a grid with side_px units per cell.
+    cells = len(bits) + 2
     # Scaling by 100 keeps the 0.39-cell radius exact.
-    radius = 39 * side_px
+    radius = 78 * side_px
     axis = []
     for pixel in range(side_px):
-        cell, offset = divmod(8 * pixel + 4, side_px)
-        if 1 <= cell <= 6:
-            neighbor = cell + (-1 if 2 * offset < side_px else 1)
-            delta = radius - 100 * min(offset, side_px - offset)
+        cell, offset = divmod(cells * (2 * pixel + 1), 2 * side_px)
+        if 1 <= cell <= len(bits):
+            neighbor = cell + (-1 if offset < side_px else 1)
+            delta = radius - 100 * min(offset, 2 * side_px - offset)
             axis.append((pixel, cell, neighbor, delta))
 
-    grid = [[0] * 8] + [[0, *row, 0] for row in bits] + [[0] * 8]
+    grid = [[0] * cells] + [[0, *row, 0] for row in bits] + [[0] * cells]
     pixels = bytearray(side_px * side_px)
     for y, row, other_row, dy in axis:
         for x, col, other_col, dx in axis:
@@ -62,9 +62,9 @@ def render_arc(bits, side_px):
 def render_marker(dictionary_name, marker_id, border_bits, side_px):
     """Render one marker at the requested size, without the quiet zone."""
     bits = aruco3cuda.marker_bits(dictionary_name, marker_id)
-    arc = dictionary_name == "DICT_TRIORB_512"
+    arc = dictionary_name.startswith("DICT_TRIORB_")
     if arc and border_bits != 1:
-        raise ValueError("DICT_TRIORB_512 requires --border-bits 1")
+        raise ValueError(f"{dictionary_name} requires --border-bits 1")
     marker_size = len(bits)
     cells = marker_size + 2 * border_bits
     if side_px < cells:
