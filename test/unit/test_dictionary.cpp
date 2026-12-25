@@ -40,7 +40,7 @@ TEST(DictionaryTest, registry_lists_all_builtin_tables) {
     // The sixteen DICT_NxN_* dictionaries plus MIP and TriOrb Arc. Asserted as
     // an exact count so that losing a table, or gaining one that nothing else
     // knows about, fails here.
-    EXPECT_EQ(aruco3cuda::builtin_dictionary_count(), 18U);
+    EXPECT_EQ(aruco3cuda::builtin_dictionary_count(), 20U);
     for (const char* name :
          {"DICT_4X4_50", "DICT_4X4_1000", "DICT_5X5_50", "DICT_5X5_1000", "DICT_6X6_50",
           "DICT_6X6_1000", "DICT_7X7_50", "DICT_7X7_1000", "DICT_ARUCO_MIP_36h12"}) {
@@ -83,10 +83,10 @@ TEST(DictionaryTest, apriltag_lookup_keeps_aruco_enumeration_separate) {
     }
 }
 
-TEST(DictionaryTest, arc_matches_all_printed_ids_and_rotations) {
+TEST(DictionaryTest, arc_preserves_legacy_6x6_prints) {
     const auto* table = aruco3cuda::find_builtin_dictionary("DICT_TRIORB_512");
     ASSERT_NE(table, nullptr);
-    EXPECT_EQ(aruco3cuda::builtin_dictionary_at(17), table);
+    EXPECT_EQ(aruco3cuda::find_builtin_dictionary("DICT_TRIORB_ARC_6X6"), table);
     ASSERT_EQ(table->marker_size_, 6);
     ASSERT_EQ(table->code_count_, 512);
     EXPECT_EQ(table->max_correction_bits_, 1);
@@ -94,17 +94,38 @@ TEST(DictionaryTest, arc_matches_all_printed_ids_and_rotations) {
     EXPECT_EQ(table->codes_[4 * 16], 0x99d933991ULL);
     EXPECT_EQ(table->codes_[4 * 256], 0x70c4eb8d4ULL);
     EXPECT_EQ(table->codes_[4 * 511], 0x54e42ec84ULL);
-    for (int id = 0; id < table->code_count_; ++id) {
-        auto code = table->codes_[4 * id];
-        for (int rotation = 0; rotation < 4; ++rotation) {
-            EXPECT_EQ(code, table->codes_[4 * id + rotation]);
-            aruco3cuda::DictionaryMatch hit;
-            ASSERT_EQ(aruco3cuda::match_dictionary(*table, code ^ 1U, 1, &hit),
-                      aruco3cuda::Status::kOk);
-            EXPECT_EQ(hit.id_, id);
-            EXPECT_EQ(hit.rotation_, rotation);
-            EXPECT_EQ(hit.distance_, 1);
-            ASSERT_EQ(aruco3cuda::rotate_marker_code(code, 6, &code), aruco3cuda::Status::kOk);
+}
+
+TEST(DictionaryTest, arc_matches_all_printed_ids_and_rotations) {
+    struct Expected {
+        const char* name_;
+        int bits_;
+        int count_;
+    };
+    constexpr Expected kCases[] = {{"DICT_TRIORB_ARC_5X5", 5, 256},
+                                   {"DICT_TRIORB_ARC_6X6", 6, 512},
+                                   {"DICT_TRIORB_ARC_7X7", 7, 2048}};
+    EXPECT_EQ(aruco3cuda::find_builtin_dictionary("DICT_TRIORB_ARC_4X4"), nullptr);
+    for (const auto& item : kCases) {
+        SCOPED_TRACE(item.name_);
+        const auto* table = aruco3cuda::find_builtin_dictionary(item.name_);
+        ASSERT_NE(table, nullptr);
+        ASSERT_EQ(table->marker_size_, item.bits_);
+        ASSERT_EQ(table->code_count_, item.count_);
+        EXPECT_EQ(table->max_correction_bits_, 1);
+        for (int id = 0; id < table->code_count_; ++id) {
+            auto code = table->codes_[4 * id];
+            for (int rotation = 0; rotation < 4; ++rotation) {
+                EXPECT_EQ(code, table->codes_[4 * id + rotation]);
+                aruco3cuda::DictionaryMatch hit;
+                ASSERT_EQ(aruco3cuda::match_dictionary(*table, code ^ 1U, 1, &hit),
+                          aruco3cuda::Status::kOk);
+                EXPECT_EQ(hit.id_, id);
+                EXPECT_EQ(hit.rotation_, rotation);
+                EXPECT_EQ(hit.distance_, 1);
+                ASSERT_EQ(aruco3cuda::rotate_marker_code(code, item.bits_, &code),
+                          aruco3cuda::Status::kOk);
+            }
         }
     }
 }

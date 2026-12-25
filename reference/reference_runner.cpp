@@ -223,16 +223,18 @@ bool validate_config(const ReferenceConfig& config, std::string* out_error) {
 }
 
 bool is_known_dictionary(const std::string& name) {
-    return name == triorb::kName || dictionary_table().find(name) != dictionary_table().end();
+    return triorb::find_family(name) != nullptr ||
+           dictionary_table().find(name) != dictionary_table().end();
 }
 
 std::vector<std::string> known_dictionary_names() {
     std::vector<std::string> names;
-    names.reserve(dictionary_table().size());
+    names.reserve(dictionary_table().size() + triorb::kFamilies.size());
     for (const auto& entry : dictionary_table()) {
         names.push_back(entry.first);
     }
-    names.emplace_back(triorb::kName);
+    for (const auto& family : triorb::kFamilies)
+        names.emplace_back(family.name_);
     return names;
 }
 
@@ -316,8 +318,8 @@ bool resolve_dictionary(const ReferenceConfig& config, cv::aruco::Dictionary* ou
     if (!validate_config(config, out_error)) {
         return false;
     }
-    if (config.dictionary_name_ == triorb::kName) {
-        *out_dictionary = triorb::opencv_dictionary();
+    if (const auto* family = triorb::find_family(config.dictionary_name_)) {
+        *out_dictionary = triorb::opencv_dictionary(*family);
         return true;
     }
     const auto dictionary_entry = dictionary_table().find(config.dictionary_name_);

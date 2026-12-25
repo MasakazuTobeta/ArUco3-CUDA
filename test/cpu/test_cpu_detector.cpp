@@ -261,27 +261,76 @@ TEST_F(CpuDetectorTest, predefined_dictionaries_and_all_four_rotations_match) {
 }
 
 TEST_F(CpuDetectorTest, TriOrbArcMatchesOpenCvForAllIdsAndRotations) {
-    const auto dictionary = aruco3cuda::triorb::opencv_dictionary();
+    for (const auto& family : aruco3cuda::triorb::kFamilies) {
+        SCOPED_TRACE(family.name_);
+        const auto dictionary = aruco3cuda::triorb::opencv_dictionary(family);
+        CpuDetector detector;
+        ASSERT_EQ(detector.initialize(family.name_, {}), Status::kOk);
+        cv::Mat image(192, 192, CV_8UC1, cv::Scalar(255));
+        const cv::Rect box(32, 32, 128, 128);
+        const std::array<cv::Point2f, 4> corners{{{32, 32}, {159, 32}, {159, 159}, {32, 159}}};
+        for (int id = 0; id < family.count_; ++id) {
+            SCOPED_TRACE(id);
+            auto marker = aruco3cuda::triorb::render(id, box.width, family);
+            for (std::size_t turn = 0; turn < corners.size(); ++turn) {
+                SCOPED_TRACE(turn);
+                marker.copyTo(image(box));
+                CpuResult actual;
+                ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+                ASSERT_EQ(actual.ids_, std::vector<int>{id});
+                ASSERT_EQ(actual.corners_.size(), 1U);
+                ASSERT_EQ(actual.corners_[0].size(), 4U);
+                for (std::size_t i = 0; i < corners.size(); ++i)
+                    EXPECT_LT(cv::norm(actual.corners_[0][i] - corners[(i + turn) % 4]), 2.);
+                expect_same_detections(actual, reference_detect(image, {}, dictionary));
+                cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+            }
+        }
+    }
+}
+
+TEST_F(CpuDetectorTest, TriOrbArcRejectsOtherFamiliesWithOneBitCorrection) {
+    CpuOptions options;
+    options.sampled_square_stride_px_ = 2;
+    DetectorConfig config;
+    config.error_correction_rate_ = 1.;
     CpuDetector detector;
-    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", {}), Status::kOk);
-    cv::Mat image(192, 192, CV_8UC1, cv::Scalar(255));
-    const cv::Rect box(32, 32, 128, 128);
-    const std::array<cv::Point2f, 4> corners{{{32, 32}, {159, 32}, {159, 159}, {32, 159}}};
-    for (int id = 0; id < 512; ++id) {
-        SCOPED_TRACE(id);
-        auto marker = aruco3cuda::triorb::render(id, box.width);
-        for (std::size_t turn = 0; turn < corners.size(); ++turn) {
-            SCOPED_TRACE(turn);
+    cv::Mat image(240, 240, CV_8UC1, cv::Scalar(255));
+    const cv::Rect box(72, 72, 96, 96);
+    for (const auto& family : aruco3cuda::triorb::kFamilies) {
+        SCOPED_TRACE(family.name_);
+        ASSERT_EQ(detector.initialize(family.name_, config, nullptr, options), Status::kOk);
+        const auto check = [&](const cv::Mat& marker) {
             marker.copyTo(image(box));
-            CpuResult actual;
-            ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
-            ASSERT_EQ(actual.ids_, std::vector<int>{id});
-            ASSERT_EQ(actual.corners_.size(), 1U);
-            ASSERT_EQ(actual.corners_[0].size(), 4U);
-            for (std::size_t i = 0; i < corners.size(); ++i)
-                EXPECT_LT(cv::norm(actual.corners_[0][i] - corners[(i + turn) % 4]), 2.);
-            expect_same_detections(actual, reference_detect(image, {}, dictionary));
-            cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+            CpuResult result;
+            ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+            EXPECT_TRUE(result.ids_.empty());
+        };
+        for (const auto& other : aruco3cuda::triorb::kFamilies) {
+            if (other.bits_ != family.bits_)
+                check(aruco3cuda::triorb::render(other.count_ - 1, box.width, other));
+        }
+        // The central row and column of a 5x5 sample fall on 6x6 grid lines.
+        cv::Mat crossing;
+        cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11)
+                .generateImageMarker(451, box.width, crossing);
+        check(crossing);
+        const auto original = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_ORIGINAL);
+        for (const int id : {0, 187, 213, 999, original.bytesList.rows - 1}) {
+            SCOPED_TRACE(id);
+            cv::Mat marker;
+            original.generateImageMarker(id, box.width, marker);
+            check(marker);
+        }
+        for (const auto type :
+             {cv::aruco::DICT_4X4_1000, cv::aruco::DICT_5X5_1000, cv::aruco::DICT_6X6_1000,
+              cv::aruco::DICT_7X7_1000, cv::aruco::DICT_ARUCO_MIP_36h12,
+              cv::aruco::DICT_APRILTAG_16h5, cv::aruco::DICT_APRILTAG_25h9,
+              cv::aruco::DICT_APRILTAG_36h10, cv::aruco::DICT_APRILTAG_36h11}) {
+            SCOPED_TRACE(type);
+            cv::Mat marker;
+            cv::aruco::getPredefinedDictionary(type).generateImageMarker(0, box.width, marker);
+            check(marker);
         }
     }
 }
@@ -458,13 +507,13 @@ TEST_F(CpuDetectorTest, SampledSquareSearchPreservesRotatedCornersAcrossFamilies
     CpuDetector detector;
     cv::Mat storage(725, 1293, CV_8UC1, cv::Scalar(0));
     auto image = storage(cv::Rect(5, 3, 1280, 720));
-    for (const std::string name :
-         {"DICT_TRIORB_512", "DICT_ARUCO_MIP_36h12", "DICT_APRILTAG_36h11"}) {
+    for (const std::string name : {"DICT_TRIORB_ARC_5X5", "DICT_TRIORB_512", "DICT_TRIORB_ARC_7X7",
+                                   "DICT_ARUCO_MIP_36h12", "DICT_APRILTAG_36h11"}) {
         SCOPED_TRACE(name);
         ASSERT_EQ(detector.initialize(name, {}, nullptr, options), Status::kOk);
         cv::Mat marker;
-        if (name == aruco3cuda::triorb::kName) {
-            marker = aruco3cuda::triorb::render(42, 160);
+        if (const auto* arc = aruco3cuda::triorb::find_family(name)) {
+            marker = aruco3cuda::triorb::render(42, 160, *arc);
         } else {
             const auto family = name == "DICT_ARUCO_MIP_36h12" ? cv::aruco::DICT_ARUCO_MIP_36h12
                                                                : cv::aruco::DICT_APRILTAG_36h11;

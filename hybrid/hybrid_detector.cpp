@@ -307,7 +307,8 @@ Status HybridDetector::Impl::initialize(const DetectorConfig& config,
         return Status::kInvalidArgument;
     }
     const auto entry = dictionary_table().find(dictionary_name);
-    if (dictionary_name != triorb::kName && entry == dictionary_table().end()) {
+    const auto* family = triorb::find_family(dictionary_name);
+    if (family == nullptr && entry == dictionary_table().end()) {
         if (out_message != nullptr) {
             *out_message = "unsupported dictionary: " + dictionary_name;
         }
@@ -315,9 +316,8 @@ Status HybridDetector::Impl::initialize(const DetectorConfig& config,
     }
 
     this->config_ = config;
-    this->dictionary_ = dictionary_name == triorb::kName
-                                ? triorb::opencv_dictionary()
-                                : cv::aruco::getPredefinedDictionary(entry->second);
+    this->dictionary_ = family != nullptr ? triorb::opencv_dictionary(*family)
+                                          : cv::aruco::getPredefinedDictionary(entry->second);
     this->parameters_ = to_detector_parameters(config);
 
     // Derive the required capacity from the maximum resolution and allocate it

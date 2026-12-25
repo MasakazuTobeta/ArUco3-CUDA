@@ -754,8 +754,8 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
         }
         this->source_dictionary_.clear();
         // Arc rounds cell corners but preserves the center of every cell.
-        if (options.shared_square_payload_ ||
-            (options.sampled_square_stride_px_ != 0 && dictionary_name == triorb::kName))
+        if (options.shared_square_payload_ || (options.sampled_square_stride_px_ != 0 &&
+                                               triorb::find_family(dictionary_name) != nullptr))
             prepare_source_dictionary(this->codes_, total_bits, this->source_dictionary_);
         const int side = (this->dictionary_.markerSize + 2 * config.marker_border_bits_) *
                          config.perspective_remove_pixel_per_cell_;

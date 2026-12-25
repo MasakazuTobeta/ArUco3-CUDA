@@ -9,10 +9,11 @@ namespace aruco3cuda::triorb {
 
 /// Sample the center of a pixel in a TriOrb Arc marker.
 ///
-/// @param code Packed 6x6 payload, bit zero at the upper left, row-major.
+/// @param code Packed square payload, bit zero at the upper left, row-major.
 /// @param x Zero-based pixel column from the left edge of the black square.
 /// @param y Zero-based pixel row from the top edge of the black square.
 /// @param side Width in pixels including the one-cell border, excluding the quiet zone.
+/// @param bits Payload width in cells (5, 6 or 7).
 /// @return True for white, false for black or coordinates outside the square.
 ///
 /// Ownership: all arguments are values.
@@ -20,18 +21,18 @@ namespace aruco3cuda::triorb {
 ///
 /// Example input: code=1, x=18, y=18, side=96
 /// Example output: true
-inline bool white_pixel(std::uint64_t code, int x, int y, int side) {
-    if (x < 0 || y < 0 || x >= side || y >= side) {
+inline bool white_pixel(std::uint64_t code, int x, int y, int side, int bits = 6) {
+    if (bits < 5 || bits > 7 || x < 0 || y < 0 || x >= side || y >= side) {
         return false;
     }
-    const auto white_cell = [code](int col, int row) {
-        return col >= 1 && col <= 6 && row >= 1 && row <= 6 &&
-               ((code >> ((row - 1) * 6 + col - 1)) & 1U) != 0U;
+    const auto white_cell = [code, bits](int col, int row) {
+        return col >= 1 && col <= bits && row >= 1 && row <= bits &&
+               ((code >> ((row - 1) * bits + col - 1)) & 1U) != 0U;
     };
 
-    // One cell spans 'side' units, so pixel centers are at 8 * (x + 0.5).
-    const double u = 8.0 * x + 4.0;
-    const double v = 8.0 * y + 4.0;
+    const int cells = bits + 2;
+    const double u = cells * (x + 0.5);
+    const double v = cells * (y + 0.5);
     const int col = static_cast<int>(u / side);
     const int row = static_cast<int>(v / side);
     const bool white = white_cell(col, row);

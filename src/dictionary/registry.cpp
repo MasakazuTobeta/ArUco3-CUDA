@@ -56,37 +56,61 @@ extern const DictionaryTable kDictArucoMip36h12Table;
 namespace {
 
 // Expand only the canonical payloads shared with the CPU implementation.
+template <std::size_t Index>
 constexpr auto arc_rotations() {
-    std::array<MarkerCode, triorb::kCodes.size() * 4> codes{};
+    constexpr auto family = triorb::kFamilies[Index];
+    constexpr int n = family.bits_;
+    std::array<MarkerCode, family.count_ * 4> codes{};
     std::size_t index = 0;
-    for (const auto code : triorb::kCodes) {
-        codes[index++] = code;
-        for (int r = 1; r < 4; ++r) {
-            MarkerCode rotated = 0;
-            for (int bit = 0; bit < 36; ++bit) {
-                const int dest = (5 - bit % 6) * 6 + bit / 6;
-                rotated |= ((codes[index - 1] >> bit) & 1U) << dest;
-            }
-            codes[index++] = rotated;
+    for (int id = 0; id < family.count_; ++id) {
+        const MarkerCode code = family.codes_[id];
+        MarkerCode quarter = 0;
+        MarkerCode half = 0;
+        MarkerCode three_quarters = 0;
+        for (int bit = 0; bit < n * n; ++bit) {
+            const auto value = (code >> bit) & 1U;
+            const int rotated = (n - 1 - bit % n) * n + bit / n;
+            quarter |= value << rotated;
+            half |= value << (n * n - 1 - bit);
+            three_quarters |= value << (n * n - 1 - rotated);
         }
+        codes[index++] = code;
+        codes[index++] = quarter;
+        codes[index++] = half;
+        codes[index++] = three_quarters;
     }
     return codes;
 }
 
-constexpr auto kArcCodes = arc_rotations();
-constexpr DictionaryTable kArcTable{triorb::kName, 6, triorb::kCorrectionBits,
-                                    static_cast<int>(triorb::kCodes.size()), kArcCodes.data()};
+template <std::size_t Index>
+constexpr auto kArcCodes = arc_rotations<Index>();
+
+template <std::size_t Index>
+constexpr DictionaryTable kArcTable{triorb::kFamilies[Index].name_, triorb::kFamilies[Index].bits_,
+                                    triorb::kCorrectionBits, triorb::kFamilies[Index].count_,
+                                    kArcCodes<Index>.data()};
 
 const DictionaryTable* const kBuiltinTables[] = {
-        &generated::kDict4x450Table,         &generated::kDict4x4100Table,
-        &generated::kDict4x4250Table,        &generated::kDict4x41000Table,
-        &generated::kDict5x550Table,         &generated::kDict5x5100Table,
-        &generated::kDict5x5250Table,        &generated::kDict5x51000Table,
-        &generated::kDict6x650Table,         &generated::kDict6x6100Table,
-        &generated::kDict6x6250Table,        &generated::kDict6x61000Table,
-        &generated::kDict7x750Table,         &generated::kDict7x7100Table,
-        &generated::kDict7x7250Table,        &generated::kDict7x71000Table,
-        &generated::kDictArucoMip36h12Table, &kArcTable,
+        &generated::kDict4x450Table,
+        &generated::kDict4x4100Table,
+        &generated::kDict4x4250Table,
+        &generated::kDict4x41000Table,
+        &generated::kDict5x550Table,
+        &generated::kDict5x5100Table,
+        &generated::kDict5x5250Table,
+        &generated::kDict5x51000Table,
+        &generated::kDict6x650Table,
+        &generated::kDict6x6100Table,
+        &generated::kDict6x6250Table,
+        &generated::kDict6x61000Table,
+        &generated::kDict7x750Table,
+        &generated::kDict7x7100Table,
+        &generated::kDict7x7250Table,
+        &generated::kDict7x71000Table,
+        &generated::kDictArucoMip36h12Table,
+        &kArcTable<0>,
+        &kArcTable<1>,
+        &kArcTable<2>,
 };
 
 constexpr std::size_t kBuiltinCount = sizeof(kBuiltinTables) / sizeof(kBuiltinTables[0]);
@@ -108,6 +132,8 @@ const DictionaryTable* find_builtin_dictionary(const char* name) {
     if (name == nullptr) {
         return nullptr;
     }
+    if (std::strcmp(name, triorb::kName) == 0)
+        return &kArcTable<1>;
     for (std::size_t i = 0; i < kBuiltinCount; ++i) {
         if (std::strcmp(kBuiltinTables[i]->name_, name) == 0) {
             return kBuiltinTables[i];

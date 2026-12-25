@@ -3,6 +3,9 @@
 
 #include <array>
 #include <cstdint>
+#include <string_view>
+
+#include "triorb_codes.hpp"
 
 namespace aruco3cuda::triorb {
 inline constexpr char kName[] = "DICT_TRIORB_512";
@@ -114,4 +117,40 @@ inline constexpr std::array<std::uint64_t, 512> kCodes = {
         0x6a411daaeULL, 0x7240b2371ULL, 0xb1159d87eULL, 0x19a96f7b9ULL, 0x7cb5156e7ULL,
         0x3ebd756a8ULL, 0x54e42ec84ULL,
 };
+
+/// Describe one Arc payload grid and its canonical codes in ID order.
+/// Ownership: name and codes refer to immutable static storage.
+/// Synchronization: no synchronization is required.
+/// Example input: the 6x6 family.
+/// Example output: a descriptor with 512 codes.
+struct Family {
+    const char* name_;
+    int bits_;
+    int count_;
+    const std::uint64_t* codes_;
+};
+
+inline constexpr std::array<Family, 3> kFamilies{{
+        {"DICT_TRIORB_ARC_5X5", 5, static_cast<int>(kCodes5.size()), kCodes5.data()},
+        {"DICT_TRIORB_ARC_6X6", 6, static_cast<int>(kCodes.size()), kCodes.data()},
+        {"DICT_TRIORB_ARC_7X7", 7, static_cast<int>(kCodes7.size()), kCodes7.data()},
+}};
+
+/// Resolve a canonical Arc name or the legacy 6x6 alias.
+/// @param name Exact dictionary name, borrowed for the call.
+/// @return Matching family or nullptr if the name is unknown.
+/// Ownership: returned pointer refers to immutable static storage.
+/// Synchronization: synchronous host lookup.
+/// Example input: DICT_TRIORB_512.
+/// Example output: the DICT_TRIORB_ARC_6X6 descriptor.
+inline constexpr const Family* find_family(std::string_view name) {
+    // Preserve the original name for printed 6x6 tags without enumerating it twice.
+    if (name == kName)
+        return &kFamilies[1];
+    for (const auto& family : kFamilies) {
+        if (name == family.name_)
+            return &family;
+    }
+    return nullptr;
+}
 }  // namespace aruco3cuda::triorb

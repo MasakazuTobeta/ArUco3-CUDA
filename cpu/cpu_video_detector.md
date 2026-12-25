@@ -268,7 +268,7 @@ taskset -c "$core" build/cpu-video/cpu/aruco3cuda_cpu_video_tracking_trial --res
 taskset -c "$core" build/cpu-video/cpu/aruco3cuda_cpu_video_tracking_trial --resolution 2160 --repeats 3
 ```
 
-To render TriOrb Arc in the same sequences, add `--dictionary DICT_TRIORB_512`.
+To render TriOrb Arc in the same sequences, add `--dictionary DICT_TRIORB_ARC_6X6`.
 The trial uses IDs 7, 33 and 77 and records the Dictionary name in each result.
 
 Use `--sampled-square-stride 2`, `3` or `4` to sample square candidates at that

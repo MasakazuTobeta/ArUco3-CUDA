@@ -112,9 +112,9 @@ void list_dictionaries(std::ostream& out) {
 /// Render one marker at the requested size, without the quiet zone.
 bool render_marker(const DictionaryTable& table, int id, int border_bits, int side_px,
                    GrayImage* out) {
-    const bool arc = std::string_view(table.name_) == "DICT_TRIORB_512";
+    const bool arc = std::string_view(table.name_).find("DICT_TRIORB_") == 0;
     if (arc && border_bits != 1) {
-        std::cerr << "DICT_TRIORB_512 requires --border-bits 1\n";
+        std::cerr << table.name_ << " requires --border-bits 1\n";
         return false;
     }
     const int cells = table.marker_size_ + 2 * border_bits;
@@ -129,7 +129,7 @@ bool render_marker(const DictionaryTable& table, int id, int border_bits, int si
     const aruco3cuda::MarkerCode code = table.codes_[static_cast<std::size_t>(id) * 4U];
     const auto white_pixel = [&](int x, int y) {
         if (arc) {
-            return aruco3cuda::triorb::white_pixel(code, x, y, side_px);
+            return aruco3cuda::triorb::white_pixel(code, x, y, side_px, table.marker_size_);
         }
         // OpenCV dictionaries use nearest-neighbour scaling from the cell grid.
         const int col = x * cells / side_px - border_bits;

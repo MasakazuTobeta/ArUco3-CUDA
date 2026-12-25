@@ -348,7 +348,7 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
     if (out_scene == nullptr || out_error == nullptr) {
         return false;
     }
-    const bool arc = config.dictionary_name_ == triorb::kName;
+    const auto* arc = triorb::find_family(config.dictionary_name_);
     if (arc && config.marker_border_bits_ != 1) {
         *out_error = "TriOrb Arc requires a one-cell border";
         return false;
@@ -364,7 +364,7 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
 
     std::mt19937_64 rng = make_rng(config.seed_, scene_index);
     const cv::aruco::Dictionary dictionary =
-            arc ? triorb::opencv_dictionary()
+            arc ? triorb::opencv_dictionary(*arc)
                 : cv::aruco::getPredefinedDictionary(dictionary_entry->second);
 
     // The background is a uniform light gray. Pure white would let the noise swing in
@@ -398,7 +398,7 @@ bool generate_scene(const CorpusConfig& config, const SceneSpec& spec, std::size
                 static_cast<int>(rng() % static_cast<std::uint64_t>(dictionary.bytesList.rows));
         cv::Mat marker;
         if (arc) {
-            marker = triorb::render(marker_id, config.canonical_marker_px_);
+            marker = triorb::render(marker_id, config.canonical_marker_px_, *arc);
         } else {
             dictionary.generateImageMarker(marker_id, config.canonical_marker_px_, marker,
                                            config.marker_border_bits_);

@@ -83,8 +83,8 @@ void add_marker(Frame& frame, const TrialDictionary& dictionary, int scale, int 
     const cv::Rect backing(box.x - margin, box.y - margin, side + 2 * margin, side + 2 * margin);
     frame.image_(backing).setTo(255);
     cv::Mat marker;
-    if (dictionary.name_ == aruco3cuda::triorb::kName)
-        marker = aruco3cuda::triorb::render(id, side);
+    if (const auto* family = aruco3cuda::triorb::find_family(dictionary.name_))
+        marker = aruco3cuda::triorb::render(id, side, *family);
     else
         dictionary.codes_.generateImageMarker(id, side, marker);
     if (clockwise) {

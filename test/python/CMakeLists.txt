@@ -127,6 +127,9 @@ if(TARGET aruco3cuda_example_generate_marker)
   foreach(spec "42;200;40;1;DICT_ARUCO_MIP_36h12"
                "0;61;0;1;DICT_ARUCO_MIP_36h12"
                "249;96;8;2;DICT_ARUCO_MIP_36h12"
+               "255;139;24;1;DICT_TRIORB_ARC_5X5"
+               "511;157;24;1;DICT_TRIORB_ARC_6X6"
+               "2047;181;28;1;DICT_TRIORB_ARC_7X7"
                "511;192;32;1;DICT_TRIORB_512")
     list(GET spec 0 kId)
     list(GET spec 1 kSize)
@@ -150,12 +153,12 @@ if(TARGET aruco3cuda_example_generate_marker)
               -P "${CMAKE_CURRENT_SOURCE_DIR}/compare_markers.cmake")
     set_tests_properties("${kCompareTest}"
       PROPERTIES ENVIRONMENT "${kSampleEnvironment}" TIMEOUT 300)
-    if(kDictionary STREQUAL "DICT_TRIORB_512")
-      set_tests_properties("${kCompareTest}" PROPERTIES FIXTURES_SETUP triorb_marker)
-      aruco3cuda_add_python_sample_test(python.example.detect_image.triorb_round_trip
+    if(kDictionary MATCHES "^DICT_TRIORB_")
+      set_tests_properties("${kCompareTest}" PROPERTIES FIXTURES_SETUP triorb_marker_${kDictionary})
+      aruco3cuda_add_python_sample_test(python.example.detect_image.triorb_round_trip_${kDictionary}
         detect_image.py TRUE --dictionary "${kDictionary}" --input "${kMarkerBase}-py.pgm")
-      set_tests_properties(python.example.detect_image.triorb_round_trip PROPERTIES
-        FIXTURES_REQUIRED triorb_marker PASS_REGULAR_EXPRESSION "id=${kId} rotation=[0-3] "
+      set_tests_properties(python.example.detect_image.triorb_round_trip_${kDictionary} PROPERTIES
+        FIXTURES_REQUIRED triorb_marker_${kDictionary} PASS_REGULAR_EXPRESSION "id=${kId} rotation=[0-3] "
         FAIL_REGULAR_EXPRESSION "detections   : ([^1]|1[0-9])")
     endif()
   endforeach()

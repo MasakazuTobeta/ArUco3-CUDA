@@ -21,9 +21,8 @@ containment traversal, representative retry and refinement rules as `hybrid/`. H
 The reference version is OpenCV 4.14.0, commit
 `0654a42e19215ef25b1d367d822f3c630447e7c7`.
 
-Use `DICT_TRIORB_512` for TriOrb Arc in `CpuDetector`, `CpuVideoDetector` or
-`aruco3cuda_cpu_benchmark --dictionary DICT_TRIORB_512`. The [shared codewords](../src/dictionary/triorb.hpp)
-form a custom OpenCV Dictionary with 512 IDs and a 6×6 payload. Both detectors use the
+Select a [TriOrb Arc Dictionary](../docs/dictionaries.md#triorb-arc) in `CpuDetector`,
+`CpuVideoDetector` or `aruco3cuda_cpu_benchmark --dictionary DICT_TRIORB_ARC_6X6`. Both detectors use the
 ordinary square-marker pipeline. The default correction rate of 0.6 permits zero bit
 errors in this Dictionary. Set `error_correction_rate_` to 1.0 to allow one.
 
