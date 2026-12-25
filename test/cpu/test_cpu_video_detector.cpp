@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 
+#include "../../reference/triorb_dictionary.hpp"
 #include "cpu_test_support.hpp"
 
 namespace aruco3cuda::cpu {
@@ -66,6 +67,52 @@ void expect_marker_geometry(const CpuResult& expected, const CpuResult& actual,
                     cv::norm(expected.corners_[baseline][corner] - actual.corners_[video][corner]);
             EXPECT_LE(delta_px, tolerance_px) << "ordered corner " << corner;
         }
+    }
+}
+
+TEST_F(CpuVideoDetectorTest, TriOrbArcRedecodesMovingAndReplacedMarkers) {
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize("DICT_TRIORB_512", {}), Status::kOk);
+    cv::Mat storage(725, 1291, CV_8UC1, cv::Scalar(255));
+    auto frame = storage(cv::Rect(5, 3, 1280, 720));
+    CpuVideoResult result;
+    const auto dictionary = triorb::opencv_dictionary();
+    for (int step = 0; step < 3; ++step) {
+        const int id = step == 2 ? 511 : 0;
+        auto marker = triorb::render(id, kMarkerSidePx);
+        if (step == 2)
+            cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
+        frame.setTo(255);
+        marker.copyTo(frame(cv::Rect({320 + step * 8, 224}, marker.size())));
+        ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, step != 1);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{id});
+        expect_marker_geometry(test_support::reference_detect(frame, {}, dictionary),
+                               result.detections_, 2.);
+    }
+    frame.setTo(255);
+    ASSERT_EQ(video.detect(frame, &result), Status::kOk);
+    EXPECT_TRUE(result.detections_.ids_.empty());
+}
+
+TEST_F(CpuVideoDetectorTest, SampledSquareSearchTracksSmallMarkersInSourceCoordinates) {
+    CpuVideoOptions options;
+    options.detector_options_.sampled_square_stride_px_ = 2;
+    CpuVideoDetector video;
+    ASSERT_EQ(video.initialize(kDictionaryName, {}, nullptr, options), Status::kOk);
+    cv::Mat image(720, 1280, CV_8UC1);
+    CpuVideoResult result;
+    for (int step = 0; step < 2; ++step) {
+        const cv::Point origin(421 + 8 * step, 272);
+        image.setTo(255);
+        draw_marker(image, 17, origin, true, 0, 255, 80);
+        ASSERT_EQ(video.detect(image, &result), Status::kOk);
+        EXPECT_EQ(result.full_frame_, step == 0);
+        ASSERT_EQ(result.detections_.ids_, std::vector<int>{17});
+        ASSERT_EQ(result.detections_.corners_.size(), 1U);
+        ASSERT_EQ(result.detections_.corners_[0].size(), 4U);
+        const cv::Point2f top_right = origin + cv::Point(79, 0);
+        EXPECT_LT(cv::norm(result.detections_.corners_[0][0] - top_right), 2.);
     }
 }
 

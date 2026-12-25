@@ -23,6 +23,8 @@
 #include "aruco3cuda/util/json_writer.hpp"
 #include "aruco3cuda/util/sha256.hpp"
 
+#include "triorb_dictionary.hpp"
+
 namespace aruco3cuda::reference {
 namespace {
 
@@ -221,7 +223,7 @@ bool validate_config(const ReferenceConfig& config, std::string* out_error) {
 }
 
 bool is_known_dictionary(const std::string& name) {
-    return dictionary_table().find(name) != dictionary_table().end();
+    return name == triorb::kName || dictionary_table().find(name) != dictionary_table().end();
 }
 
 std::vector<std::string> known_dictionary_names() {
@@ -230,6 +232,7 @@ std::vector<std::string> known_dictionary_names() {
     for (const auto& entry : dictionary_table()) {
         names.push_back(entry.first);
     }
+    names.emplace_back(triorb::kName);
     return names;
 }
 
@@ -312,6 +315,10 @@ bool resolve_dictionary(const ReferenceConfig& config, cv::aruco::Dictionary* ou
     // through the bool return value and out_error.
     if (!validate_config(config, out_error)) {
         return false;
+    }
+    if (config.dictionary_name_ == triorb::kName) {
+        *out_dictionary = triorb::opencv_dictionary();
+        return true;
     }
     const auto dictionary_entry = dictionary_table().find(config.dictionary_name_);
     if (dictionary_entry == dictionary_table().end()) {

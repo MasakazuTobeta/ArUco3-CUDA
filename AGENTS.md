@@ -135,3 +135,7 @@ When a failure that could recur or an environment-specific caveat comes to light
 ### Portable byte shifts in OpenCV SIMD
 
 - OpenCV 4.14 exposes a byte-lane `v_shr<1>` on NEON but not on SSE. For the local midpoint mask, shift 16-bit lanes and mask each byte with `0x7f` on other SIMD backends. Run `aruco3_apriltag_local_midrange` on both architectures to check rounding and cross-byte isolation.
+
+### OpenCV image codecs on Jetson AGX Orin
+
+- When staging the Jetson Orin OpenCV build in a GCC 13 container, check `ldd libopencv_imgcodecs.so` before linking photographic trials. The video trial can pass while image loading still needs `libtiff.so.5`. Stage that library and its matching WebP and JBIG dependencies from the same image in the trial library directory.

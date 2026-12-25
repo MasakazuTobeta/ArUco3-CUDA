@@ -3,10 +3,13 @@
 
 #include <map>
 #include <opencv2/objdetect/aruco_dictionary.hpp>
+#include <optional>
 #include <string>
 
+#include "../reference/triorb_dictionary.hpp"
+
 namespace aruco3cuda::cpu::detail {
-/// Resolve the names supported by CPU detection and its OpenCV oracle.
+/// List the OpenCV predefined dictionaries supported by the CPU detector.
 /// @return The name-to-OpenCV-enumeration lookup table.
 /// Ownership: Static read-only storage. Synchronization: Thread-safe initialization.
 /// Example input: No arguments. Example output: A map containing DICT_4X4_50.
@@ -33,5 +36,19 @@ inline const std::map<std::string, int>& dictionary_table() {
             {"DICT_ARUCO_MIP_36h12", cv::aruco::DICT_ARUCO_MIP_36h12},
     };
     return kTable;
+}
+
+/// Load the same dictionary for the CPU detector and its OpenCV oracle.
+/// @param name Exact dictionary name, borrowed for the call.
+/// @return Dictionary or an empty optional for an unknown name.
+/// Ownership: OpenCV reference-counted storage. Synchronization: Synchronous host call.
+/// Example input: DICT_TRIORB_512. Example output: The 512-entry TriOrb Arc dictionary.
+inline std::optional<cv::aruco::Dictionary> resolve_dictionary(const std::string& name) {
+    if (name == triorb::kName)
+        return triorb::opencv_dictionary();
+    const auto found = dictionary_table().find(name);
+    if (found == dictionary_table().end())
+        return std::nullopt;
+    return cv::aruco::getPredefinedDictionary(found->second);
 }
 }  // namespace aruco3cuda::cpu::detail

@@ -124,24 +124,39 @@ set_tests_properties(python.example.detect_image.round_trip PROPERTIES
 if(TARGET aruco3cuda_example_generate_marker)
   # Sizes chosen to cover both an exact multiple of the 8 cell grid and sizes
   # that are not, because that is where the two scalings could disagree.
-  foreach(spec "42;200;40;1" "0;61;0;1" "249;96;8;2")
+  foreach(spec "42;200;40;1;DICT_ARUCO_MIP_36h12"
+               "0;61;0;1;DICT_ARUCO_MIP_36h12"
+               "249;96;8;2;DICT_ARUCO_MIP_36h12"
+               "511;192;32;1;DICT_TRIORB_512")
     list(GET spec 0 kId)
     list(GET spec 1 kSize)
     list(GET spec 2 kMargin)
     list(GET spec 3 kBorder)
-    add_test(NAME "python.example.matches_cxx.id${kId}_size${kSize}_border${kBorder}"
+    list(GET spec 4 kDictionary)
+    set(kCompareTest "python.example.matches_cxx.id${kId}_size${kSize}_border${kBorder}")
+    set(kMarkerBase "${CMAKE_CURRENT_BINARY_DIR}/cross-${kId}-${kSize}-${kBorder}")
+    add_test(NAME "${kCompareTest}"
       COMMAND "${CMAKE_COMMAND}"
               -DPYTHON=${Python3_EXECUTABLE}
               -DPYTHON_SAMPLE=${kSampleDir}/generate_marker.py
               -DCXX_SAMPLE=$<TARGET_FILE:aruco3cuda_example_generate_marker>
+              -DDICTIONARY=${kDictionary}
               -DMARKER_ID=${kId}
               -DMARKER_SIZE=${kSize}
               -DMARKER_MARGIN=${kMargin}
               -DBORDER_BITS=${kBorder}
-              -DPYTHON_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/cross-${kId}-${kSize}-${kBorder}-py.pgm
-              -DCXX_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/cross-${kId}-${kSize}-${kBorder}-cxx.pgm
+              -DPYTHON_OUTPUT=${kMarkerBase}-py.pgm
+              -DCXX_OUTPUT=${kMarkerBase}-cxx.pgm
               -P "${CMAKE_CURRENT_SOURCE_DIR}/compare_markers.cmake")
-    set_tests_properties("python.example.matches_cxx.id${kId}_size${kSize}_border${kBorder}"
+    set_tests_properties("${kCompareTest}"
       PROPERTIES ENVIRONMENT "${kSampleEnvironment}" TIMEOUT 300)
+    if(kDictionary STREQUAL "DICT_TRIORB_512")
+      set_tests_properties("${kCompareTest}" PROPERTIES FIXTURES_SETUP triorb_marker)
+      aruco3cuda_add_python_sample_test(python.example.detect_image.triorb_round_trip
+        detect_image.py TRUE --dictionary "${kDictionary}" --input "${kMarkerBase}-py.pgm")
+      set_tests_properties(python.example.detect_image.triorb_round_trip PROPERTIES
+        FIXTURES_REQUIRED triorb_marker PASS_REGULAR_EXPRESSION "id=${kId} rotation=[0-3] "
+        FAIL_REGULAR_EXPRESSION "detections   : ([^1]|1[0-9])")
+    endif()
   endforeach()
 endif()

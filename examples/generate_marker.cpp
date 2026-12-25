@@ -8,12 +8,12 @@
 //   include/aruco3cuda/dictionary.hpp turns back into a bit pattern.
 //
 // Provenance:
-//   The rendering rule is the one OpenCV 4.x uses in
+//   For OpenCV dictionaries the rendering rule follows OpenCV 4.x
 //   cv::aruco::Dictionary::generateImageMarker (Apache-2.0): the border cells are
 //   black, an inner bit of 1 is white and 0 is black, and the cell grid is scaled
 //   up by nearest neighbour. Only the observable rule is reproduced; no OpenCV
 //   code is copied, and nothing here derives from the GPLv3 ArUco distribution.
-//   See docs/ip-and-licensing.md.
+//   TriOrb Arc uses its own geometry. See examples/README.md for provenance.
 //
 // Usage:
 //   generate_marker --id 42 --size 200 --margin 40 --output marker.pgm
@@ -23,10 +23,10 @@
 #include <exception>
 #include <iostream>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include "aruco3cuda/dictionary.hpp"
-#include "aruco3cuda/status.hpp"
+#include "aruco3cuda/triorb_render.hpp"
 
 #include "pgm.hpp"
 
@@ -50,7 +50,7 @@ void print_usage(std::ostream& out) {
         << "  --id <n>               Marker id. Default 0\n"
         << "  --size <px>            Side of the marker itself, in pixels. Default 200\n"
         << "  --margin <px>          White quiet zone on each side, in pixels. Default 40\n"
-        << "  --border-bits <n>      Width of the black border, in cells. Default 1\n"
+        << "  --border-bits <n>      Black border in cells. Default 1. TriOrb requires 1\n"
         << "  --list-dictionaries    List the built-in dictionaries and exit\n"
         << "  --help                 Print this help and exit\n"
         << "\n"
@@ -110,15 +110,13 @@ void list_dictionaries(std::ostream& out) {
 }
 
 /// Render one marker at the requested size, without the quiet zone.
-///
-/// The cell grid is (marker_size + 2 * border_bits) on a side. Each output pixel
-/// takes the cell that covers it, which is nearest-neighbour scaling: cell
-/// boundaries stay exactly on pixel boundaries only when side_px is a multiple of
-/// the cell count, and otherwise some cells are one pixel wider than others. That
-/// is the same behaviour as an INTER_NEAREST resize, and it is why a size that is
-/// a multiple of the cell count gives the cleanest marker.
 bool render_marker(const DictionaryTable& table, int id, int border_bits, int side_px,
                    GrayImage* out) {
+    const bool arc = std::string_view(table.name_) == "DICT_TRIORB_512";
+    if (arc && border_bits != 1) {
+        std::cerr << "DICT_TRIORB_512 requires --border-bits 1\n";
+        return false;
+    }
     const int cells = table.marker_size_ + 2 * border_bits;
     if (side_px < cells) {
         std::cerr << "--size must be at least the cell count (" << cells << "): " << side_px
@@ -129,33 +127,24 @@ bool render_marker(const DictionaryTable& table, int id, int border_bits, int si
     // Rotation 0 is the codeword as it is drawn. The table stores all four
     // rotations, and index id * 4 + rotation selects one of them.
     const aruco3cuda::MarkerCode code = table.codes_[static_cast<std::size_t>(id) * 4U];
-    std::vector<std::uint8_t> bits(static_cast<std::size_t>(table.bit_count()), 0U);
-    if (aruco3cuda::unpack_marker_code(code, table.marker_size_, bits.data()) !=
-        aruco3cuda::Status::kOk) {
-        std::cerr << "failed to unpack the codeword: id=" << id << '\n';
-        return false;
-    }
+    const auto white_pixel = [&](int x, int y) {
+        if (arc) {
+            return aruco3cuda::triorb::white_pixel(code, x, y, side_px);
+        }
+        // OpenCV dictionaries use nearest-neighbour scaling from the cell grid.
+        const int col = x * cells / side_px - border_bits;
+        const int row = y * cells / side_px - border_bits;
+        return col >= 0 && col < table.marker_size_ && row >= 0 && row < table.marker_size_ &&
+               ((code >> (row * table.marker_size_ + col)) & 1U) != 0U;
+    };
 
     out->width_px_ = side_px;
     out->height_px_ = side_px;
-    out->pixels_.assign(static_cast<std::size_t>(side_px) * static_cast<std::size_t>(side_px),
-                        kBlack);
-    for (int row_px = 0; row_px < side_px; ++row_px) {
-        const int cell_row = row_px * cells / side_px;
-        for (int col_px = 0; col_px < side_px; ++col_px) {
-            const int cell_col = col_px * cells / side_px;
-            const int inner_row = cell_row - border_bits;
-            const int inner_col = cell_col - border_bits;
-            std::uint8_t value = kBlack;
-            if (inner_row >= 0 && inner_col >= 0 && inner_row < table.marker_size_ &&
-                inner_col < table.marker_size_) {
-                const std::size_t bit_index = static_cast<std::size_t>(inner_row) *
-                                                      static_cast<std::size_t>(table.marker_size_) +
-                                              static_cast<std::size_t>(inner_col);
-                value = bits[bit_index] != 0U ? kWhite : kBlack;
-            }
-            out->pixels_[static_cast<std::size_t>(row_px) * static_cast<std::size_t>(side_px) +
-                         static_cast<std::size_t>(col_px)] = value;
+    out->pixels_.resize(static_cast<std::size_t>(side_px) * static_cast<std::size_t>(side_px));
+    std::size_t index = 0;
+    for (int y = 0; y < side_px; ++y) {
+        for (int x = 0; x < side_px; ++x) {
+            out->pixels_[index++] = white_pixel(x, y) ? kWhite : kBlack;
         }
     }
     return true;

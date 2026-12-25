@@ -6,6 +6,14 @@
 
 namespace aruco3cuda::apriltag_small_cpu::detail {
 
+inline ComponentConfig local_contour_config(const Config& config) {
+    ComponentConfig local;
+    local.local_midrange_side_samples_ = config.native_local_window_samples_;
+    local.local_midrange_offset_ = config.native_local_offset_;
+    local.sharp_edge_refinement_ = true;
+    return local;
+}
+
 class CoarseMask {
 public:
     // The result belongs to this workspace and lasts until the next build call.

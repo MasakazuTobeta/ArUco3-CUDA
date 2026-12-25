@@ -22,6 +22,7 @@
 #include "aruco3cuda/util/json_writer.hpp"
 #include "aruco3cuda/util/sha256.hpp"
 #include "aruco3cuda/util/statistics.hpp"
+#include "cpu_dictionary_table.hpp"
 #include "cpu_video_detector.hpp"
 
 namespace {
@@ -34,7 +35,12 @@ using Quad = std::array<cv::Point2f, 4>;
 using Labels = std::map<int, Quad>;
 constexpr int kFrames = 24;
 constexpr int kRefreshInterval = 12;
-constexpr char kDictionary[] = "DICT_ARUCO_MIP_36h12";
+constexpr int kCutMarkerId = 77;
+
+struct TrialDictionary {
+    std::string name_;
+    cv::aruco::Dictionary codes_;
+};
 
 struct Frame {
     cv::Mat image_;
@@ -69,15 +75,18 @@ cv::Mat texture(int scale, int seed) {
     return image;
 }
 
-void add_marker(Frame& frame, const cv::aruco::Dictionary& dictionary, int scale, int id, int x,
-                int y, bool clockwise) {
+void add_marker(Frame& frame, const TrialDictionary& dictionary, int scale, int id, int x, int y,
+                bool clockwise) {
     const int side = 160 * scale;
     const cv::Rect box(x * scale, y * scale, side, side);
     const int margin = 14 * scale;
     const cv::Rect backing(box.x - margin, box.y - margin, side + 2 * margin, side + 2 * margin);
     frame.image_(backing).setTo(255);
     cv::Mat marker;
-    dictionary.generateImageMarker(id, side, marker);
+    if (dictionary.name_ == aruco3cuda::triorb::kName)
+        marker = aruco3cuda::triorb::render(id, side);
+    else
+        dictionary.codes_.generateImageMarker(id, side, marker);
     if (clockwise) {
         cv::rotate(marker, marker, cv::ROTATE_90_CLOCKWISE);
     }
@@ -93,8 +102,7 @@ void add_marker(Frame& frame, const cv::aruco::Dictionary& dictionary, int scale
     frame.labels_.emplace(id, corners);
 }
 
-std::vector<Frame> render(const std::string& scene, int scale) {
-    const auto dictionary = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_MIP_36h12);
+std::vector<Frame> render(const std::string& scene, int scale, const TrialDictionary& dictionary) {
     const cv::Mat background =
             scene == "steady_clean" ? cv::Mat(720 * scale, 1280 * scale, CV_8UC1, cv::Scalar(223))
                                     : texture(scale, 1451);
@@ -104,7 +112,7 @@ std::vector<Frame> render(const std::string& scene, int scale) {
         const bool after_cut = !cut.empty() && t >= 11;
         Frame frame{(after_cut ? cut : background).clone(), {}};
         if (after_cut) {
-            add_marker(frame, dictionary, scale, 77, 842, 450 + t, true);
+            add_marker(frame, dictionary, scale, kCutMarkerId, 842, 450 + t, true);
         } else {
             if (scene != "entry_exit_texture" || t < 16) {
                 const int shift = scene == "steady_clean" ? 0 : 4 * t;
@@ -225,18 +233,21 @@ Quality compare(const std::vector<Frame>& frames, const Run& run, const Run& bas
     return score;
 }
 
-void report(const std::string& scene, int resolution, const std::string& digest, int repeat,
-            const std::string& route, const Run& run, const Quality& score) {
+void report(const std::string& dictionary, const std::string& scene, int resolution,
+            const std::string& digest, int repeat, const std::string& route, const Run& run,
+            const Quality& score, int sampled_square_stride_px = 0) {
     aruco3cuda::util::SampleStatistics stats;
     if (!aruco3cuda::util::compute_statistics(run.samples_, &stats)) {
         throw std::runtime_error("empty timing samples");
     }
     aruco3cuda::util::JsonWriter row(std::cout, 0);
     row.begin_object();
+    row.member_string("dictionary", dictionary);
     row.member_string("scene", scene);
     row.member_int("height_px", resolution);
     row.member_string("pixels_sha256", digest);
     row.member_string("route", route);
+    row.member_int("sampled_square_stride_px", sampled_square_stride_px);
     row.member_int("repeat", repeat);
     row.member_int("frames", kFrames);
     row.member_int("refresh_interval", kRefreshInterval);
@@ -257,8 +268,9 @@ void report(const std::string& scene, int resolution, const std::string& digest,
     std::cout << '\n';
 }
 
-void run_scene(const std::string& scene, int resolution, int repeats, bool table_baselines) {
-    const auto frames = render(scene, resolution / 720);
+void run_scene(const TrialDictionary& dictionary, const std::string& scene, int resolution,
+               int repeats, bool table_baselines, int sampled_square_stride_px = 0) {
+    const auto frames = render(scene, resolution / 720, dictionary);
     aruco3cuda::util::Sha256 pixels;
     for (const auto& frame : frames) {
         pixels.update(frame.image_.data, frame.image_.total());
@@ -267,10 +279,11 @@ void run_scene(const std::string& scene, int resolution, int repeats, bool table
     CpuDetector detector;
     CpuVideoDetector video;
     std::string message;
-    check(detector.initialize(kDictionary, {}, &message), message);
     aruco3cuda::cpu::CpuVideoOptions options;
     options.refresh_interval_ = kRefreshInterval;
-    check(video.initialize(kDictionary, {}, &message, options), message);
+    options.detector_options_.sampled_square_stride_px_ = sampled_square_stride_px;
+    check(detector.initialize(dictionary.name_, {}, &message, options.detector_options_), message);
+    check(video.initialize(dictionary.name_, {}, &message, options), message);
     auto full_call = [&](const cv::Mat& image, CpuResult& result) {
         check(detector.detect(image, &result, &message), message);
         return true;
@@ -288,8 +301,7 @@ void run_scene(const std::string& scene, int resolution, int repeats, bool table
         parameters.minSideLengthCanonicalImg = config.min_side_length_canonical_img_px_;
         parameters.minMarkerLengthRatioOriginalImg = config.min_marker_length_ratio_original_img_;
         parameters.cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
-        const cv::aruco::ArucoDetector opencv(
-                cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_MIP_36h12), parameters);
+        const cv::aruco::ArucoDetector opencv(dictionary.codes_, parameters);
         auto opencv_call = [&](const cv::Mat& image, CpuResult& result) {
             opencv.detectMarkers(image, result.corners_, result.ids_);
             return true;
@@ -307,10 +319,10 @@ void run_scene(const std::string& scene, int resolution, int repeats, bool table
                 no_history = measure(frames, video_call, &video);
                 reference = measure(frames, opencv_call);
             }
-            report(scene, resolution, digest, r + 1, "opencv", reference,
+            report(dictionary.name_, scene, resolution, digest, r + 1, "opencv", reference,
                    compare(frames, reference, control));
-            report(scene, resolution, digest, r + 1, "no_history", no_history,
-                   compare(frames, no_history, control));
+            report(dictionary.name_, scene, resolution, digest, r + 1, "no_history", no_history,
+                   compare(frames, no_history, control), sampled_square_stride_px);
         }
         return;
     }
@@ -327,10 +339,10 @@ void run_scene(const std::string& scene, int resolution, int repeats, bool table
             candidate = measure(frames, video_call);
             control = measure(frames, full_call);
         }
-        report(scene, resolution, digest, r + 1, "full", control,
-               compare(frames, control, control));
-        report(scene, resolution, digest, r + 1, "video", candidate,
-               compare(frames, candidate, control));
+        report(dictionary.name_, scene, resolution, digest, r + 1, "full", control,
+               compare(frames, control, control), sampled_square_stride_px);
+        report(dictionary.name_, scene, resolution, digest, r + 1, "video", candidate,
+               compare(frames, candidate, control), sampled_square_stride_px);
     }
 }
 
@@ -347,13 +359,16 @@ int positive_integer(const std::string& text) {
 
 int main(int argc, char** argv) {
     try {
+        std::string name = "DICT_ARUCO_MIP_36h12";
         int repeats = 3;
         int resolution = 720;
+        int sampled_square_stride_px = 0;
         bool table_baselines = false;
         for (int i = 1; i < argc; ++i) {
             const std::string option = argv[i];
             if (option == "--help") {
                 std::cout << "aruco3cuda_cpu_video_tracking_trial [--resolution 720|2160] "
+                             "[--dictionary NAME] [--sampled-square-stride 2|3|4] "
                              "[--repeats N] [--table-baselines]\n";
                 return EXIT_SUCCESS;
             }
@@ -361,11 +376,19 @@ int main(int argc, char** argv) {
                 table_baselines = true;
                 continue;
             }
-            if ((option != "--resolution" && option != "--repeats") || ++i >= argc) {
+            if ((option != "--resolution" && option != "--repeats" && option != "--dictionary" &&
+                 option != "--sampled-square-stride") ||
+                ++i >= argc) {
                 throw std::invalid_argument("unknown option or missing argument: " + option);
             }
-            if (option == "--resolution") {
+            if (option == "--dictionary") {
+                name = argv[i];
+            } else if (option == "--resolution") {
                 resolution = positive_integer(argv[i]);
+            } else if (option == "--sampled-square-stride") {
+                sampled_square_stride_px = positive_integer(argv[i]);
+                if (sampled_square_stride_px < 2 || sampled_square_stride_px > 4)
+                    throw std::invalid_argument("sampled square stride must be 2, 3 or 4");
             } else {
                 repeats = positive_integer(argv[i]);
             }
@@ -374,9 +397,15 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("resolution must be 720 or 2160");
         }
         cv::setNumThreads(1);
+        const auto codes = aruco3cuda::cpu::detail::resolve_dictionary(name);
+        if (!codes || codes->bytesList.rows <= kCutMarkerId)
+            throw std::invalid_argument("the trial requires a dictionary containing ID " +
+                                        std::to_string(kCutMarkerId) + ": " + name);
+        const TrialDictionary dictionary{name, *codes};
         for (const char* scene :
              {"steady_clean", "motion_texture", "entry_exit_texture", "cut_texture"}) {
-            run_scene(scene, resolution, repeats, table_baselines);
+            run_scene(dictionary, scene, resolution, repeats, table_baselines,
+                      sampled_square_stride_px);
         }
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

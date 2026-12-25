@@ -37,10 +37,10 @@ TEST(DictionaryTest, builtin_table_metadata_matches_specification) {
 
 // Nominal: the registry count and index-based lookup agree.
 TEST(DictionaryTest, registry_lists_all_builtin_tables) {
-    // The sixteen DICT_NxN_* dictionaries plus DICT_ARUCO_MIP_36h12. Asserted as
+    // The sixteen DICT_NxN_* dictionaries plus MIP and TriOrb Arc. Asserted as
     // an exact count so that losing a table, or gaining one that nothing else
     // knows about, fails here.
-    EXPECT_EQ(aruco3cuda::builtin_dictionary_count(), 17U);
+    EXPECT_EQ(aruco3cuda::builtin_dictionary_count(), 18U);
     for (const char* name :
          {"DICT_4X4_50", "DICT_4X4_1000", "DICT_5X5_50", "DICT_5X5_1000", "DICT_6X6_50",
           "DICT_6X6_1000", "DICT_7X7_50", "DICT_7X7_1000", "DICT_ARUCO_MIP_36h12"}) {
@@ -80,6 +80,32 @@ TEST(DictionaryTest, apriltag_lookup_keeps_aruco_enumeration_separate) {
         ASSERT_NE(table, nullptr);
         EXPECT_STREQ(table->name_, name);
         EXPECT_EQ(aruco3cuda::find_builtin_dictionary(name), nullptr);
+    }
+}
+
+TEST(DictionaryTest, arc_matches_all_printed_ids_and_rotations) {
+    const auto* table = aruco3cuda::find_builtin_dictionary("DICT_TRIORB_512");
+    ASSERT_NE(table, nullptr);
+    EXPECT_EQ(aruco3cuda::builtin_dictionary_at(17), table);
+    ASSERT_EQ(table->marker_size_, 6);
+    ASSERT_EQ(table->code_count_, 512);
+    EXPECT_EQ(table->max_correction_bits_, 1);
+    EXPECT_EQ(table->codes_[0], 0x82c496ad5ULL);
+    EXPECT_EQ(table->codes_[4 * 16], 0x99d933991ULL);
+    EXPECT_EQ(table->codes_[4 * 256], 0x70c4eb8d4ULL);
+    EXPECT_EQ(table->codes_[4 * 511], 0x54e42ec84ULL);
+    for (int id = 0; id < table->code_count_; ++id) {
+        auto code = table->codes_[4 * id];
+        for (int rotation = 0; rotation < 4; ++rotation) {
+            EXPECT_EQ(code, table->codes_[4 * id + rotation]);
+            aruco3cuda::DictionaryMatch hit;
+            ASSERT_EQ(aruco3cuda::match_dictionary(*table, code ^ 1U, 1, &hit),
+                      aruco3cuda::Status::kOk);
+            EXPECT_EQ(hit.id_, id);
+            EXPECT_EQ(hit.rotation_, rotation);
+            EXPECT_EQ(hit.distance_, 1);
+            ASSERT_EQ(aruco3cuda::rotate_marker_code(code, 6, &code), aruco3cuda::Status::kOk);
+        }
     }
 }
 

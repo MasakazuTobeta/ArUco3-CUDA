@@ -47,14 +47,18 @@ inline cv::aruco::DetectorParameters reference_parameters(const DetectorConfig& 
 }
 
 inline CpuResult reference_detect(const cv::Mat& image, const DetectorConfig& config,
-                                  cv::aruco::PredefinedDictionaryType dictionary_id) {
-    cv::aruco::ArucoDetector reference(cv::aruco::getPredefinedDictionary(dictionary_id),
-                                       reference_parameters(config));
+                                  const cv::aruco::Dictionary& dictionary) {
+    cv::aruco::ArucoDetector reference(dictionary, reference_parameters(config));
     CpuResult out;
     std::vector<std::vector<cv::Point2f>> rejected;
     reference.detectMarkers(image, out.corners_, out.ids_, rejected);
     out.rejected_count_ = rejected.size();
     return out;
+}
+
+inline CpuResult reference_detect(const cv::Mat& image, const DetectorConfig& config,
+                                  cv::aruco::PredefinedDictionaryType dictionary_id) {
+    return reference_detect(image, config, cv::aruco::getPredefinedDictionary(dictionary_id));
 }
 
 inline std::vector<std::size_t> detection_order(const CpuResult& result) {

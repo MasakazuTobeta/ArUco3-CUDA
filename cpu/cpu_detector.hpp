@@ -89,6 +89,13 @@ struct CpuOptions {
     /// Experimental native center sampling when canonical decoding rejects all related contours.
     /// Accept a black border, contrasting exterior and an exact oriented code.
     bool shared_square_payload_ = false;
+    /// Local contour search shared with AprilTag. Sample every 2..4 pixels, or 0 for ArUco3.
+    /// With TriOrb Arc, also retry rejected groups at the original cell centers.
+    int sampled_square_stride_px_ = 0;
+    /// Required matching inner/outer border pairs out of 32 during sampled search.
+    int sampled_square_minimum_ring_matches_ = 25;
+    /// Minimum fitted border contrast in Gray8 levels, in (0, 255].
+    float sampled_square_minimum_contrast_ = 15.F;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.
@@ -145,7 +152,7 @@ public:
     CpuDetector& operator=(CpuDetector&&) noexcept;
 
     /// Configure a dictionary and independent CPU optimization switches.
-    /// @param dictionary_name OpenCV predefined dictionary name, borrowed for the call.
+    /// @param dictionary_name Supported OpenCV name or DICT_TRIORB_512, borrowed for the call.
     /// @param config Shared detection settings. CUDA fields are validated by the shared validator
     ///               but do not impose CPU capacity limits or launch behavior.
     /// @param out_message Optional destination for an actionable failure reason.

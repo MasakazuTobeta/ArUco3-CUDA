@@ -9,6 +9,7 @@
 # difference an eye does not catch.
 execute_process(
   COMMAND "${PYTHON}" "${PYTHON_SAMPLE}"
+          --dictionary "${DICTIONARY}"
           --id "${MARKER_ID}" --size "${MARKER_SIZE}" --margin "${MARKER_MARGIN}"
           --border-bits "${BORDER_BITS}" --output "${PYTHON_OUTPUT}"
   RESULT_VARIABLE python_result
@@ -19,6 +20,7 @@ endif()
 
 execute_process(
   COMMAND "${CXX_SAMPLE}"
+          --dictionary "${DICTIONARY}"
           --id "${MARKER_ID}" --size "${MARKER_SIZE}" --margin "${MARKER_MARGIN}"
           --border-bits "${BORDER_BITS}" --output "${CXX_OUTPUT}"
   RESULT_VARIABLE cxx_result

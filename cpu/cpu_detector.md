@@ -21,6 +21,12 @@ containment traversal, representative retry and refinement rules as `hybrid/`. H
 The reference version is OpenCV 4.14.0, commit
 `0654a42e19215ef25b1d367d822f3c630447e7c7`.
 
+Use `DICT_TRIORB_512` for TriOrb Arc in `CpuDetector`, `CpuVideoDetector` or
+`aruco3cuda_cpu_benchmark --dictionary DICT_TRIORB_512`. The [shared codewords](../src/dictionary/triorb.hpp)
+form a custom OpenCV Dictionary with 512 IDs and a 6×6 payload. Both detectors use the
+ordinary square-marker pipeline. The default correction rate of 0.6 permits zero bit
+errors in this Dictionary. Set `error_correction_rate_` to 1.0 to allow one.
+
 Independent `CpuOptions` switches expose these experiments:
 
 | Switch | Implementation | Compatibility requirement |
@@ -28,7 +34,9 @@ Independent `CpuOptions` switches expose these experiments:
 | `reuse_pyramid_` | Retain buffers and generate pyramid levels only when decoding or refinement needs their pixels. Compute all level dimensions before decoding. | Every generated level uses the same `pyrDown` operation, size and default border as `buildPyramid`. No previous-frame pixels are reused. |
 | `exact_dictionary_lookup_` | Precompute the complete first-acceptable-ID/rotation result for each known exact dictionary word, then binary-search definite input words. | For 36- and 49-bit payloads permitting at most three errors, four disjoint byte indices locate every possible match. A wildcard in the indexed bytes uses the ordinary scan. Both searches retain the first qualifying ID and its best rotation, including ties. |
 | `packed_dictionary_` | Cache the four rotations per ID as 64-bit words. Compute the error with two masks and a CPU population count. | Preserve ambiguous cells, the first acceptable ID, rotation tie breaking and early exact-match termination. |
-| `shared_square_payload_` | Use the shared native candidate reader on the original Gray8 image with the loaded Dictionary and grid. Off by default. | Require contrast across the black frame and an exact oriented Dictionary word. Give canonical decoding priority across related contours and try native sampling after all canonical checks reject the group. Evaluate acceptance and localization against ground truth. |
+| `sampled_square_stride_px_` | Set 2, 3 or 4 to share [local contour extraction](../apriltag/small_cpu/quad_search.hpp) with AprilTag. Zero keeps the default search. | Sample a local threshold mask, check the black border and fit edges at source resolution before dictionary decoding. The minimum side is `local_component_min_side_` in mask samples. This bypasses ArUco3 pyramid scaling. Disable exposure bracketing, source-resolution decode mode, component candidates and component prefiltering. |
+| `sampled_square_minimum_ring_matches_`, `sampled_square_minimum_contrast_` | Require 1–32 matching border pairs (default 25) and fitted contrast in (0, 255] Gray8 levels (default 15). A pair matches when the exterior is brighter by at least 65% of the contrast threshold. | Applied before decoding when sampled search is enabled. Lowering `min_otsu_std_dev_` alone cannot relax this check. |
+| `shared_square_payload_` | Use the shared native candidate reader on the original Gray8 image with the loaded Dictionary and grid. Sampled TriOrb Arc searches always include this retry because rounding preserves cell centers. Otherwise off by default. | Require contrast across the black frame and an exact oriented Dictionary word. Give canonical decoding priority across related contours and try native sampling after all canonical checks reject the group. Evaluate acceptance and localization against ground truth. |
 | `fused_cells_` | Reuse canonical-image and ratio buffers. A variance lower bound can establish sufficient contrast from a subset of pixels. Small patches with a clear Otsu optimum use an integer histogram. | Preserve warp interpolation, inner crop, Otsu, cell margins and floating-point ratio division. |
 | `multiwindow_threshold_` | Use the separately tested shared-integral threshold workspace. | See [threshold design](cpu_threshold.md). |
 | `dryrun_otsu_` | When fused decoding calls OpenCV for a large patch or an ambiguous Otsu optimum, request only the threshold and compare the original samples directly. | OpenCV `THRESH_DRYRUN` must return exactly the same threshold. No canonical-image threshold write pass is performed. |
@@ -228,7 +236,8 @@ observable behavior of the pinned Apache-2.0 OpenCV ArUco detector and dictionar
 traversal reproduce the equations already documented in
 [the detector pipeline](../docs/design/detector-pipeline.md). `packed_dictionary_` uses the
 existing two-mask representation from `src/core/dictionary_match.cu`, mapped onto the byte
-ordering of OpenCV's predefined tables at initialization. No dictionary is regenerated.
+ordering of OpenCV's Dictionary tables at initialization. The [TriOrb adapter](../reference/triorb_dictionary.hpp)
+packs the project's canonical payloads using OpenCV's public API.
 
 `cpu_component_candidates.cpp` adapts this repository's `src/core/quad_extract.cu` extreme
 point search and `src/core/candidate_filter.cu` inlier/edge support tests to host memory,

@@ -30,6 +30,7 @@
 #include "aruco3cuda/util/sha256.hpp"
 #include "aruco3cuda/util/statistics.hpp"
 #include "cpu_detector.hpp"
+#include "cpu_dictionary_table.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -40,6 +41,7 @@ using aruco3cuda::util::JsonWriter;
 
 struct Settings {
     std::string input_dir_ = "data/cpu-experiment";
+    std::string dictionary_ = "DICT_ARUCO_MIP_36h12";
     std::string filter_ = "cpu_1280x720_";
     std::vector<std::string> inputs_;
     std::string route_ = "both";
@@ -90,7 +92,7 @@ Settings parse(int argc, char** argv) {
         if (name == "--help") {
             std::cout << "usage: aruco3cuda_cpu_video [--input-dir DIR --filter TEXT | "
                          "--input FILE ...] [--frames N] [--workers W] [--opencv-threads T] "
-                         "[--cpu-list LIST] [--layout both|intra|workers] "
+                         "[--cpu-list LIST] [--layout both|intra|workers] [--dictionary NAME] "
                          "[--route both|opencv|cpu] [--aruco3 0|1] [--warmup N] "
                          "[--tuning "
                          "default|previous|control|spatial|sparse|contours|cached|lookup|round2] "
@@ -117,6 +119,8 @@ Settings parse(int argc, char** argv) {
         const std::string value = argv[index];
         if (name == "--input-dir")
             settings.input_dir_ = value;
+        else if (name == "--dictionary")
+            settings.dictionary_ = value;
         else if (name == "--input")
             settings.inputs_.push_back(value);
         else if (name == "--filter")
@@ -336,13 +340,15 @@ public:
                     config.min_marker_length_ratio_original_img_;
             parameters.cornerRefinementMethod = settings.aruco3_ ? cv::aruco::CORNER_REFINE_SUBPIX
                                                                  : cv::aruco::CORNER_REFINE_NONE;
-            this->reference_ = std::make_unique<cv::aruco::ArucoDetector>(
-                    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_ARUCO_MIP_36h12),
-                    parameters);
+            const auto dictionary =
+                    aruco3cuda::cpu::detail::resolve_dictionary(settings.dictionary_);
+            if (!dictionary)
+                throw std::invalid_argument("unsupported dictionary: " + settings.dictionary_);
+            this->reference_ = std::make_unique<cv::aruco::ArucoDetector>(*dictionary, parameters);
         } else {
             this->candidate_ = std::make_unique<CpuDetector>();
             std::string message;
-            if (this->candidate_->initialize("DICT_ARUCO_MIP_36h12", config, &message,
+            if (this->candidate_->initialize(settings.dictionary_, config, &message,
                                              cpu_options(settings.tuning_)) !=
                 aruco3cuda::Status::kOk) {
                 throw std::runtime_error(message);
@@ -688,7 +694,7 @@ void run(const Settings& settings) {
     environment.member_string("opencv_version", CV_VERSION);
     environment.member_string("compiler", __VERSION__);
     environment.member_string("binary_sha256", binary_sha256);
-    environment.member_string("dictionary", "DICT_ARUCO_MIP_36h12");
+    environment.member_string("dictionary", settings.dictionary_);
     environment.member_bool("aruco3", settings.aruco3_);
     environment.member_int("cpu_budget", budget);
     environment.member_int("frames", settings.frames_);

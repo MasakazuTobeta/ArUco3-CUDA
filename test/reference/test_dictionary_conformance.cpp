@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../../reference/triorb_dictionary.hpp"
 #include "aruco3cuda/dictionary.hpp"
 #include "aruco3cuda/status.hpp"
 
@@ -33,21 +34,15 @@ struct DictionaryCase {
     int minimum_distance_;
 };
 
-/// The dictionaries exercised here.
-///
-/// Not all eighteen. Every marker size is represented, plus the two 6x6
-/// dictionaries that differ only in their codewords, and the largest of each
-/// size. What this file checks beyond the tables themselves is the decode and
-/// identify paths, and those depend on the marker size rather than on which
-/// dictionary of that size is used. Table correctness for all eighteen is
-/// covered mechanically by `dictgen --check` in test/cli, which compares every
-/// committed table against OpenCV.
+/// Cover each marker size and the custom TriOrb dictionary. The CLI separately
+/// checks the generated tables for every predefined dictionary.
 const DictionaryCase kCases[] = {
         {"DICT_4X4_50", cv::aruco::DICT_4X4_50, 4},
         {"DICT_5X5_1000", cv::aruco::DICT_5X5_1000, 5},
         {"DICT_6X6_250", cv::aruco::DICT_6X6_250, 11},
         {"DICT_7X7_1000", cv::aruco::DICT_7X7_1000, 14},
         {"DICT_ARUCO_MIP_36h12", cv::aruco::DICT_ARUCO_MIP_36h12, 12},
+        {aruco3cuda::triorb::kName, -1, 10},
 };
 
 class DictionaryConformanceTest : public ::testing::TestWithParam<DictionaryCase> {
@@ -60,6 +55,9 @@ protected:
     }
 
     cv::aruco::Dictionary opencv_dictionary() const {
+        if (GetParam().opencv_id_ < 0) {
+            return aruco3cuda::triorb::opencv_dictionary();
+        }
         return cv::aruco::getPredefinedDictionary(GetParam().opencv_id_);
     }
 
@@ -301,14 +299,13 @@ TEST_P(DictionaryConformanceTest, minimum_hamming_distance_matches_nominal) {
     ASSERT_EQ(aruco3cuda::minimum_hamming_distance(table, &distance), aruco3cuda::Status::kOk);
     EXPECT_EQ(distance, GetParam().minimum_distance_);
 
-    // A code of minimum distance d can correct at most (d - 1) / 2 errors.
-    // Checking that against the maxCorrectionBits OpenCV publishes ties our
-    // recomputation to a number obtained independently, which comparing against
-    // a literal alone would not do. It holds for every bundled dictionary.
-    // DICT_ARUCO_ORIGINAL, which is not bundled, is where it breaks: its minimum
-    // distance is 1 while OpenCV declares one correctable bit. See
-    // docs/dictionaries.md for why that dictionary is left out.
-    EXPECT_EQ(table.max_correction_bits_, (distance - 1) / 2);
+    const int limit = (distance - 1) / 2;
+    if (GetParam().opencv_id_ < 0) {
+        // Arc limits correction to one bit even when its distance permits more.
+        EXPECT_LE(table.max_correction_bits_, limit);
+    } else {
+        EXPECT_EQ(table.max_correction_bits_, limit);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllMarkerSizes, DictionaryConformanceTest, ::testing::ValuesIn(kCases),

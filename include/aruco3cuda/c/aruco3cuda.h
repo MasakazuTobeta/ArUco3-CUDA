@@ -247,7 +247,7 @@ ARUCO3CUDA_C_API const char* aruco3cuda_last_cuda_error_message(void);
 /// Synchronization: host only, with no synchronization point.
 ///
 /// Example input: no arguments
-/// Example output: 1
+/// Example output: 18
 ARUCO3CUDA_C_API size_t aruco3cuda_builtin_dictionary_count(void);
 
 /// Returns the metadata of the built-in dictionary at the given index.
@@ -260,7 +260,7 @@ ARUCO3CUDA_C_API size_t aruco3cuda_builtin_dictionary_count(void);
 /// Ownership: out->name points into static storage and is not freed by the caller.
 /// Synchronization: host only, with no synchronization point.
 ///
-/// Example input: index 0
+/// Example input: index 16
 /// Example output: OK, with out->name "DICT_ARUCO_MIP_36h12" and marker_size 6
 ARUCO3CUDA_C_API Aruco3CudaStatus aruco3cuda_builtin_dictionary_at(size_t index,
                                                                    Aruco3CudaDictionaryInfo* out);

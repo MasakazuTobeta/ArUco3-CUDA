@@ -7,7 +7,7 @@ Give the detector an 8-bit grayscale image in device or managed memory. It retur
 rotations and four corners in the original image coordinates. Results can stay on the GPU
 for the next stage or be downloaded to the host.
 
-The CUDA library has C++, C and Python interfaces and supports 17 predefined dictionaries.
+The CUDA library has C++, C and Python interfaces and supports 17 OpenCV dictionaries plus TriOrb 512 Arc.
 An experimental host-only detector is available for applications with CPU input.
 For AprilTag families, see the separate [AprilTag 3 CPU and GPU detectors](apriltag/README.md).
 
@@ -28,6 +28,10 @@ build/native/examples/detect_image --input build/marker.pgm
 Expect one detection with ID `42`. For Python examples, installation with CMake
 `find_package`, or help with a missed marker, see the [sample guide](examples/README.md).
 
+For [TriOrb 512 Arc](examples/README.md#triorb-512-arc), add `--dictionary DICT_TRIORB_512`
+to both commands. The CPU and CUDA detectors use the same IDs (0–511) as the
+[mobile app](https://masakazutobeta.github.io/Instanttagmonitor/).
+
 ## Choose a detector
 
 | Build | When to use it |
@@ -35,6 +39,10 @@ Expect one detection with ID `42`. For Python examples, installation with CMake
 | `dgx-spark-steady` or `jetson-orin-steady` | GPU input on Spark or Orin. Ordered contours recover markers whose borders connect to dark background lines. The expanded quality evaluation uses these presets. |
 | `native` and ordinary GPU presets | Run the original connected-component detector. It uses less workspace but can miss markers in those connected contours. |
 | `cpu/standalone` | CPU input and host results. The standalone detector uses OpenCV 4.14 for independent images and ordered video. It builds without CUDA. |
+
+For small ArUco, AprilTag or TriOrb Arc markers, try the [shared CPU search](cpu/cpu_detector.md)
+with `CpuOptions::sampled_square_stride_px_` set to 3. Check full-frame latency
+at your target resolution, especially at 4K.
 
 To build the evaluated GPU configuration in the pinned development environment, select
 the preset for your machine. The reported runs used limits of 16,384 candidates and
@@ -108,6 +116,28 @@ The ordered detector recovered 65/65 FRC labels and 45/47 field labels, two more
 | Core Ultra 7 265 | 6,168 | 5,673 | 8/8 |
 
 On camera cuts the project was faster in 217/217 pairs and recovered 286/292 labels, including all 245 found by NAPA. NAPA had lower p95 and p99 call latency on every host. [Eight-workload timings, accuracy and previous-release comparison](docs/measurements/2026-12-04-aruco-accuracy/README.md)
+
+### TriOrb 512 Arc
+
+Median FPS on one pinned CPU core for a moving Arc marker over fixed texture.
+The project uses the shared search with a 3 px stride. Single image processes
+each frame independently. No history resets the video detector every frame.
+Ordered retains history across all 24 frames.
+
+| CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DGX Spark | 433 | 1,606 | 1,511 | 8,093 | 245 | 376 | 365 | 2,355 |
+| Jetson Orin NX | 171 | 512 | 499 | 2,431 | 88 | 124 | 120 | 761 |
+| Jetson AGX Orin | 195 | 533 | 524 | 2,476 | 93 | 124 | 120 | 722 |
+| Jetson AGX Thor | 241 | 825 | 769 | 4,003 | 100 | 153 | 145 | 826 |
+| Xeon w7-3565X | 372 | 926 | 906 | 4,897 | 184 | 210 | 203 | 1,420 |
+| Core i9-12900KS | 437 | 1,028 | 1,009 | 5,542 | 226 | 254 | 250 | 1,638 |
+| Core Ultra 7 265 | 462 | 1,083 | 1,064 | 5,938 | 232 | 271 | 268 | 1,689 |
+
+Across four scenes, each project mode found all 105 Arc markers at both
+resolutions. OpenCV found 104 at 720p and 100 at 4K. On separate 720p
+composites, the project read 510/512 Arc markers at 72 px and 512/512 at 100 px.
+[Small markers and matched ArUco and AprilTag benchmarks](docs/measurements/2026-12-25-shared-cpu/README.md)
 
 ### AprilTag
 

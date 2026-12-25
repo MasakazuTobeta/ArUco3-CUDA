@@ -13,7 +13,7 @@ This document defines the compatibility, generation method, data provenance, and
 
 ## Current state
 
-The ArUco registry bundles seventeen Dictionaries: the sixteen `DICT_NxN_*` of OpenCV 4.x, and `DICT_ARUCO_MIP_36h12`. The Dictionary is a parameter of `Detector::initialize`, so which one is used is chosen by the caller.
+The registry lists 17 OpenCV ArUco Dictionaries followed by TriOrb 512 Arc. The Dictionary is a parameter of `Detector::initialize`, so which one is used is chosen by the caller.
 
 | Dictionary | Bits | Codes | `maxCorrectionBits` |
 | --- | --- | --- | --- |
@@ -22,8 +22,19 @@ The ArUco registry bundles seventeen Dictionaries: the sixteen `DICT_NxN_*` of O
 | `DICT_6X6_50` / `_100` / `_250` / `_1000` | 6 | 50 / 100 / 250 / 1000 | 6 / 5 / 5 / 4 |
 | `DICT_7X7_50` / `_100` / `_250` / `_1000` | 7 | 50 / 100 / 250 / 1000 | 9 / 8 / 8 / 6 |
 | `DICT_ARUCO_MIP_36h12` | 6 | 250 | 5 |
+| `DICT_TRIORB_512` | 6 | 512 | 1 |
 
-Measured on OpenCV 4.14.0. The packed ArUco tables come to 708 KB of generated source.
+### TriOrb 512 Arc
+
+The CPU and CUDA paths share [512 canonical words](../src/dictionary/triorb.hpp).
+Each ID is the zero-based index in the [mobile dictionary](https://github.com/MasakazuTobeta/Instanttagmonitor/blob/800cbb66e10c7b2bd2f49b06a33b488b9b6c9dfa/src/native/triorb512.json).
+Pack each row-major bit string with `int(word[::-1], 2)`. Bit zero is the top-left cell and one means white.
+The minimum rotational Hamming distance is 10. To match the mobile correction limit,
+set `error_correction_rate_` to 1.0 for one bit. The default 0.6 rounds down to zero bits.
+
+The [generators](../examples/README.md#triorb-512-arc) round interior corners with a
+radius of 0.39 cells, preserving diagonal crossings and the square one-cell black border.
+The detector reads the payload and does not require curves to distinguish an ID.
 
 ### AprilTag families
 
@@ -38,7 +49,7 @@ The tag36h11 table and its CPU lookup index use the same generated
 
 ### What is deliberately not bundled
 
-**`DICT_ARUCO_ORIGINAL`.** It contains markers that are unchanged by a 180 degree rotation, so their orientation cannot be recovered: decoding a marker rotated by 2 reports rotation 0, and by 3 reports rotation 1. Its minimum Hamming distance over all ids and rotations is also 1, meaning two of its markers differ by a single bit, while OpenCV declares one correctable bit for it. Every other bundled Dictionary satisfies `maxCorrectionBits = (minimum distance - 1) / 2`; this one does not. Bundling a Dictionary whose orientation is ambiguous would put a defect into every pose a caller computes from it.
+**`DICT_ARUCO_ORIGINAL`.** It contains markers that are unchanged by a 180 degree rotation, so their orientation cannot be recovered: decoding a marker rotated by 2 reports rotation 0, and by 3 reports rotation 1. Its minimum Hamming distance over all ids and rotations is also 1, meaning two of its markers differ by a single bit, while OpenCV declares one correctable bit for it. Every bundled OpenCV ArUco Dictionary satisfies `maxCorrectionBits = (minimum distance - 1) / 2`; this one does not. Bundling a Dictionary whose orientation is ambiguous would put a defect into every pose a caller computes from it.
 
 **The other MIP families.** `DICT_ARUCO_MIP_36h12` is the only MIP Dictionary OpenCV ships. `ARUCO_MIP_16h3` and `ARUCO_MIP_25h7` exist solely in the GPLv3 ArUco distribution, which the [code provenance rules](../CONTRIBUTING.md) rule out as a source. They cannot be reconstructed from the paper either: the codewords are the output of a search, not a formula. A Dictionary generated with `extendDictionary()` to the same parameters is a different Dictionary, and must be identified as one.
 
@@ -92,7 +103,7 @@ Verifications 1 through 5 are implemented as `test/reference/test_dictionary_con
 
 ## Goals
 
-- Keep every bundled Dictionary byte-for-byte compatible with OpenCV 4.x.
+- Keep every bundled OpenCV Dictionary byte-for-byte compatible with OpenCV 4.x.
 - Be able to explain the provenance of the Dictionary data and the generating code within the bounds of Apache-2.0.
 - Guarantee by automated test that changes to the CUDA memory layout still match the authoritative source.
 - Keep the API such that adding custom Dictionaries in the future will not be confused with the predefined ones.

@@ -187,7 +187,7 @@ bool read_source_quad(const cv::Mat& gray, Quad q, Detection& tag, int ring, flo
     // A noisy thumbnail can shift the seed enough to cross a native payload cell.
     if (code.id < 0 && faint_radius &&
         (!require_outline || code.supported ||
-         supports_payload_border(gray, q, 18, contrast * .65F))) {
+         square_tag::supports_payload_border(gray, q, kBorderSide, 18, contrast * .65F))) {
         Quad fit;
         if (fit_faint_border(gray, q, faint_radius, contrast, fit, spread)) {
             q = fit;

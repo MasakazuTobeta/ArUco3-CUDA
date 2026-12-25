@@ -24,6 +24,7 @@
 #include "aruco3cuda/util/statistics.hpp"
 #include "corpus_generator.hpp"
 #include "cpu_detector.hpp"
+#include "cpu_dictionary_table.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -293,39 +294,16 @@ void run(const Settings& settings) {
     config.corner_refine_method_ = settings.aruco3_ ? aruco3cuda::CornerRefineMethod::kSubpix
                                                     : aruco3cuda::CornerRefineMethod::kNone;
     std::string message;
-    // Names are resolved through the installed OpenCV dictionary registry.
-    const std::vector<std::pair<std::string, cv::aruco::PredefinedDictionaryType>> dictionaries = {
-            {"DICT_ARUCO_MIP_36h12", cv::aruco::DICT_ARUCO_MIP_36h12},
-            {"DICT_4X4_50", cv::aruco::DICT_4X4_50},
-            {"DICT_4X4_100", cv::aruco::DICT_4X4_100},
-            {"DICT_4X4_250", cv::aruco::DICT_4X4_250},
-            {"DICT_4X4_1000", cv::aruco::DICT_4X4_1000},
-            {"DICT_5X5_50", cv::aruco::DICT_5X5_50},
-            {"DICT_5X5_100", cv::aruco::DICT_5X5_100},
-            {"DICT_5X5_250", cv::aruco::DICT_5X5_250},
-            {"DICT_5X5_1000", cv::aruco::DICT_5X5_1000},
-            {"DICT_6X6_50", cv::aruco::DICT_6X6_50},
-            {"DICT_6X6_100", cv::aruco::DICT_6X6_100},
-            {"DICT_6X6_250", cv::aruco::DICT_6X6_250},
-            {"DICT_6X6_1000", cv::aruco::DICT_6X6_1000},
-            {"DICT_7X7_50", cv::aruco::DICT_7X7_50},
-            {"DICT_7X7_100", cv::aruco::DICT_7X7_100},
-            {"DICT_7X7_250", cv::aruco::DICT_7X7_250},
-            {"DICT_ARUCO_ORIGINAL", cv::aruco::DICT_ARUCO_ORIGINAL},
-            {"DICT_7X7_1000", cv::aruco::DICT_7X7_1000}};
-    auto dictionary =
-            std::find_if(dictionaries.begin(), dictionaries.end(),
-                         [&](const auto& entry) { return entry.first == settings.dictionary_; });
-    if (dictionary == dictionaries.end())
-        throw std::invalid_argument("benchmark dictionary unsupported");
+    const auto dictionary = aruco3cuda::cpu::detail::resolve_dictionary(settings.dictionary_);
+    if (!dictionary)
+        throw std::invalid_argument("unsupported dictionary: " + settings.dictionary_);
     cv::aruco::DetectorParameters parameters;
     parameters.useAruco3Detection = settings.aruco3_;
     parameters.minSideLengthCanonicalImg = config.min_side_length_canonical_img_px_;
     parameters.minMarkerLengthRatioOriginalImg = config.min_marker_length_ratio_original_img_;
     parameters.cornerRefinementMethod =
             settings.aruco3_ ? cv::aruco::CORNER_REFINE_SUBPIX : cv::aruco::CORNER_REFINE_NONE;
-    cv::aruco::ArucoDetector reference(cv::aruco::getPredefinedDictionary(dictionary->second),
-                                       parameters);
+    cv::aruco::ArucoDetector reference(*dictionary, parameters);
     std::vector<Variant> variants;
     std::size_t position = 0;
     while (position <= settings.variants_.size()) {
