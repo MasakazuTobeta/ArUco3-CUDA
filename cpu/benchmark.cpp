@@ -226,7 +226,8 @@ CpuOptions options_for(const std::string& name, bool profile) {
     options.parallel_windows_ = false;
     options.parallel_decode_ = false;
     options.profile_stages_ = profile;
-    const bool optimized = name == "optimized" || name == "optimized_serial" ||
+    const bool prefilter = name == "optimized_prefilter" || name == "optimized_prefilter_compact";
+    const bool optimized = prefilter || name == "optimized" || name == "optimized_serial" ||
                            name == "optimized_windows" || name == "optimized_legacy" ||
                            name == "components" || name == "previous" || name == "spatial" ||
                            name == "sparse" || name == "contours" || name == "round2" ||
@@ -238,19 +239,22 @@ CpuOptions options_for(const std::string& name, bool profile) {
     options.fused_cells_ = name == "cells" || name == "dryrun" || optimized;
     options.multiwindow_threshold_ = name == "threshold" || optimized;
     options.simple_contours_ = name == "simple" || name == "combined";
-    options.component_prefilter_ = name == "prefilter" || name == "combined";
+    options.component_prefilter_ =
+            name == "prefilter" || name == "combined" || name == "optimized_prefilter";
+    options.compact_component_prefilter_ = name == "optimized_prefilter_compact";
     options.dryrun_otsu_ = name == "dryrun";
     options.component_candidates_ = name == "components";
-    options.parallel_windows_ = name == "parallel" || name == "optimized" ||
+    options.parallel_windows_ = prefilter || name == "parallel" || name == "optimized" ||
                                 name == "optimized_windows" || name == "optimized_legacy" ||
                                 name == "previous" || name == "spatial" || name == "sparse" ||
                                 name == "contours" || name == "round2" || name == "cached" ||
                                 name == "lookup";
-    options.parallel_decode_ = name == "decode" || name == "optimized" || name == "components" ||
-                               name == "optimized_legacy" || name == "previous" ||
-                               name == "spatial" || name == "sparse" || name == "contours" ||
-                               name == "round2" || name == "cached" || name == "lookup";
-    const bool current = name == "optimized" || name == "optimized_serial" ||
+    options.parallel_decode_ = prefilter || name == "decode" || name == "optimized" ||
+                               name == "components" || name == "optimized_legacy" ||
+                               name == "previous" || name == "spatial" || name == "sparse" ||
+                               name == "contours" || name == "round2" || name == "cached" ||
+                               name == "lookup";
+    const bool current = prefilter || name == "optimized" || name == "optimized_serial" ||
                          name == "optimized_windows" || name == "optimized_legacy";
     options.exact_dictionary_lookup_ = current || name == "lookup" || name == "round2";
     options.spatial_grouping_ = name == "spatial" || name == "round2";
@@ -269,6 +273,8 @@ CpuOptions options_for(const std::string& name, bool profile) {
                                             "parallel",
                                             "decode",
                                             "optimized",
+                                            "optimized_prefilter",
+                                            "optimized_prefilter_compact",
                                             "optimized_serial",
                                             "optimized_windows",
                                             "optimized_legacy",

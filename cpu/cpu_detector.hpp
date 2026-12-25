@@ -89,6 +89,8 @@ struct CpuOptions {
     /// Experimental native center sampling when canonical decoding rejects all related contours.
     /// Accept a black border, contrasting exterior and an exact oriented code.
     bool shared_square_payload_ = false;
+    /// Use a compact union-find for the component prefilter.
+    bool compact_component_prefilter_ = false;
 };
 
 /// Host wall-clock stage times; zero unless profile_stages_ is enabled.

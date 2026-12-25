@@ -5,11 +5,37 @@
 #include <opencv2/core.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "aruco3cuda/config.hpp"
 
 namespace aruco3cuda::cpu::detail {
+
+/// Reusable compact component forest and filtered mask for the CPU prefilter.
+/// Ownership: owns the forest and output buffer; all operations are synchronous.
+/// Synchronization: one workspace per serial candidate scan.
+/// Example input: one foreground pixel and a minimum perimeter of nine pixels.
+/// Example output: a zero mask because the component can contribute at most eight steps.
+class CompactComponentPrefilter {
+public:
+    /// Remove eight-connected components too small to supply the minimum perimeter.
+    /// @param binary Validated Gray8 threshold mask with entries 0 or 255 and at most INT_MAX
+    /// pixels.
+    /// @param minimum_perimeter Minimum allowed contour length in pixels.
+    /// @return The borrowed input or a mask sharing workspace storage until the next call.
+    /// Ownership: returns an OpenCV matrix header; the input is borrowed during processing.
+    /// Synchronization: synchronous host operation.
+    /// Example input: two diagonally touching pixels and minimum perimeter 16.
+    /// Example output: the original mask with both pixels retained.
+    cv::Mat apply(const cv::Mat& binary, std::size_t minimum_perimeter);
+
+private:
+    int root(int index) const;
+    int merge(int first, int second);
+    std::vector<std::int32_t> forest_;
+    cv::Mat filtered_;
+};
 
 /// Reusable host storage for the non-compatible component/extrema experiment.
 /// Ownership: owns labels, statistics and the packed foreground points.

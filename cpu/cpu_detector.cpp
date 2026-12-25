@@ -492,6 +492,7 @@ private:
     FrameCandidateWorkspace frame_candidates_;
     cv::TLSData<DecodeWorkspace> parallel_workspaces_;
     cv::Mat component_labels_;
+    detail::CompactComponentPrefilter compact_component_prefilter_;
     cv::Mat component_statistics_;
     cv::Mat component_centroids_;
     cv::Mat filtered_binary_;
@@ -834,6 +835,10 @@ cv::Mat CpuDetector::Impl::prefilter_components(const cv::Mat& binary) {
     // change the boundaries of another eight-disconnected foreground component.
     if (minimum <= 8U) {
         return binary;
+    }
+    if (this->options_.compact_component_prefilter_ &&
+        binary.total() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return this->compact_component_prefilter_.apply(binary, minimum);
     }
     const int count = cv::connectedComponentsWithStats(
             binary, this->component_labels_, this->component_statistics_,
@@ -1462,6 +1467,7 @@ void CpuDetector::Impl::trace_threshold_windows(std::vector<std::vector<cv::Poin
                                                 std::vector<std::vector<cv::Point>>& contours) {
     const bool parallel = this->options_.parallel_windows_ && cv::getNumThreads() > 1 &&
                           !this->options_.component_prefilter_ &&
+                          !this->options_.compact_component_prefilter_ &&
                           !this->options_.component_candidates_;
     if (parallel) {
         std::vector<std::vector<std::vector<cv::Point2f>>> window_candidates(this->binary_.size());
@@ -1485,7 +1491,8 @@ void CpuDetector::Impl::trace_threshold_windows(std::vector<std::vector<cv::Poin
     } else {
         for (std::size_t w = 0; w < this->binary_.size(); ++w) {
             const cv::Mat& binary = this->binary_[w];
-            const cv::Mat filtered = this->options_.component_prefilter_
+            const cv::Mat filtered = (this->options_.component_prefilter_ ||
+                                      this->options_.compact_component_prefilter_)
                                              ? this->prefilter_components(binary)
                                              : binary;
             if (this->options_.component_candidates_) {

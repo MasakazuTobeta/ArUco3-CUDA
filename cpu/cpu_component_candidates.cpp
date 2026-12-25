@@ -37,6 +37,74 @@ bool inside(const std::array<cv::Point, 4>& corners, const cv::Point& point) {
 
 }  // namespace
 
+int CompactComponentPrefilter::root(int index) const {
+    while (this->forest_[index] > 0)
+        index = this->forest_[index] - 1;
+    return index;
+}
+
+int CompactComponentPrefilter::merge(int first, int second) {
+    second = this->root(second);
+    if (first == second)
+        return first;
+    const int first_weight = std::min(-1, this->forest_[first]);
+    const int second_weight = std::min(-1, this->forest_[second]);
+    if (first_weight > second_weight)
+        std::swap(first, second);
+    this->forest_[first] = first_weight + second_weight;
+    this->forest_[second] = first + 1;
+    return first;
+}
+
+cv::Mat CompactComponentPrefilter::apply(const cv::Mat& binary, std::size_t minimum_perimeter) {
+    if (minimum_perimeter <= 8U || binary.empty())
+        return binary;
+
+    // A root stores a negative size, a singleton stores zero, and a child stores
+    // its parent's index plus one. All values fit for at most INT_MAX pixels.
+    this->forest_.assign(binary.total(), 0);
+    const int width = binary.cols;
+    for (int y = 0; y < binary.rows; ++y) {
+        const auto* row = binary.ptr<std::uint8_t>(y);
+        const auto* above = y == 0 ? nullptr : binary.ptr<std::uint8_t>(y - 1);
+        for (int x = 0; x < width; ++x) {
+            if (row[x] == 0U)
+                continue;
+            const int index = y * width + x;
+            int representative = index;
+            if (x > 0 && row[x - 1] != 0U)
+                representative = this->merge(representative, index - 1);
+            if (above != nullptr) {
+                if (x > 0 && above[x - 1] != 0U)
+                    representative = this->merge(representative, index - width - 1);
+                if (above[x] != 0U)
+                    representative = this->merge(representative, index - width);
+                if (x + 1 < width && above[x + 1] != 0U)
+                    this->merge(representative, index - width + 1);
+            }
+        }
+    }
+
+    const std::size_t minimum_area = minimum_perimeter / 8U + (minimum_perimeter % 8U != 0U);
+    this->filtered_.create(binary.size(), CV_8UC1);
+    bool changed = false;
+    for (int y = 0; y < binary.rows; ++y) {
+        const auto* row = binary.ptr<std::uint8_t>(y);
+        auto* destination = this->filtered_.ptr<std::uint8_t>(y);
+        for (int x = 0; x < width; ++x) {
+            destination[x] = 0U;
+            if (row[x] == 0U)
+                continue;
+            const int weight = this->forest_[this->root(y * width + x)];
+            if (static_cast<std::size_t>(-std::min(-1, weight)) >= minimum_area)
+                destination[x] = row[x];
+            else
+                changed = true;
+        }
+    }
+    return changed ? this->filtered_ : binary;
+}
+
 void ComponentCandidates::append(const cv::Mat& binary, const DetectorConfig& config,
                                  double edge_band_px,
                                  std::vector<std::vector<cv::Point2f>>& candidates,

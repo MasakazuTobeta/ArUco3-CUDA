@@ -72,6 +72,45 @@ private:
     int previous_thread_count_ = 1;
 };
 
+TEST_F(CpuDetectorTest, compact_prefilter_matches_grana_masks) {
+    aruco3cuda::cpu::detail::CompactComponentPrefilter filter;
+    const auto compare = [&filter](const cv::Mat& binary, std::size_t perimeter) {
+        cv::Mat labels, stats, centroids;
+        cv::connectedComponentsWithStats(binary, labels, stats, centroids, 8, CV_32S,
+                                         cv::CCL_GRANA);
+        cv::Mat expected = cv::Mat::zeros(binary.size(), CV_8UC1);
+        for (int y = 0; y < binary.rows; ++y) {
+            for (int x = 0; x < binary.cols; ++x) {
+                const int label = labels.at<int>(y, x);
+                if (label != 0 &&
+                    8U * static_cast<std::size_t>(stats.at<int>(label, cv::CC_STAT_AREA)) >=
+                            perimeter)
+                    expected.at<std::uint8_t>(y, x) = 255U;
+            }
+        }
+        EXPECT_EQ(cv::norm(filter.apply(binary, perimeter), expected, cv::NORM_INF), 0.0);
+    };
+
+    cv::Mat backing(6, 10, CV_8UC1, cv::Scalar(255));
+    cv::Mat roi = backing(cv::Rect(1, 1, 3, 3));
+    for (unsigned mask = 0U; mask < 512U; ++mask) {
+        for (int i = 0; i < 9; ++i)
+            roi.at<std::uint8_t>(i / 3, i % 3) = (mask & (1U << i)) != 0U ? 255U : 0U;
+        for (std::size_t perimeter : {8U, 9U, 16U, 17U, 33U, 73U})
+            compare(roi, perimeter);
+    }
+
+    cv::RNG rng(20261126);
+    for (cv::Size size : {cv::Size(1, 19), cv::Size(25, 1), cv::Size(47, 71)}) {
+        cv::Mat binary(size, CV_8UC1);
+        rng.fill(binary, cv::RNG::UNIFORM, 0, 256);
+        cv::threshold(binary, binary, 170, 255, cv::THRESH_BINARY);
+        compare(binary, 17U);
+        compare(binary, 137U);
+        EXPECT_EQ(filter.apply(binary, 8U).data, binary.data);
+    }
+}
+
 TEST_F(CpuDetectorTest, rejects_uninitialized_calls_and_invalid_images) {
     CpuDetector detector;
     CpuResult result;
@@ -168,18 +207,19 @@ TEST_F(CpuDetectorTest, full_corpus_matches_opencv_with_and_without_aruco3) {
     std::vector<aruco3cuda::corpusgen::SceneSpec> specs;
     ASSERT_TRUE(aruco3cuda::corpusgen::build_preset("full", &specs));
     ASSERT_EQ(specs.size(), 91U);
-    std::array<CpuDetector, 8> detectors;
+    CpuOptions compact_prefilter;
+    compact_prefilter.compact_component_prefilter_ = true;
+    const std::array variants = {options_for_mask(0U), options_for_mask(399U),
+                                 options_for_mask(511U), CpuOptions{}, compact_prefilter};
+    std::array<std::array<CpuDetector, variants.size()>, 2> detectors;
     std::array<DetectorConfig, 2> configs;
     configs[0].use_aruco3_detection_ = false;
     configs[0].corner_refine_method_ = CornerRefineMethod::kNone;
     std::string message;
-    for (std::size_t mode = 0; mode < 2U; ++mode) {
-        for (std::size_t variant = 0; variant < 4U; ++variant) {
-            const std::array<unsigned int, 3> masks{0U, 399U, 511U};
-            const CpuOptions options =
-                    variant < masks.size() ? options_for_mask(masks[variant]) : CpuOptions{};
-            ASSERT_EQ(detectors[mode * 4U + variant].initialize(corpus.dictionary_name_,
-                                                                configs[mode], &message, options),
+    for (std::size_t mode = 0; mode < detectors.size(); ++mode) {
+        for (std::size_t variant = 0; variant < variants.size(); ++variant) {
+            ASSERT_EQ(detectors[mode][variant].initialize(corpus.dictionary_name_, configs[mode],
+                                                          &message, variants[variant]),
                       Status::kOk)
                     << message;
         }
@@ -192,17 +232,17 @@ TEST_F(CpuDetectorTest, full_corpus_matches_opencv_with_and_without_aruco3) {
                 << message;
         const cv::Mat image = cv::imread(scene.path_, cv::IMREAD_GRAYSCALE);
         ASSERT_FALSE(image.empty());
-        for (std::size_t mode = 0; mode < 2U; ++mode) {
+        for (std::size_t mode = 0; mode < detectors.size(); ++mode) {
             SCOPED_TRACE("aruco3=" + std::to_string(mode));
             for (int threads : {1, 2, 4}) {
                 SCOPED_TRACE("threads=" + std::to_string(threads));
                 cv::setNumThreads(threads);
                 const CpuResult expected =
                         reference_detect(image, configs[mode], cv::aruco::DICT_ARUCO_MIP_36h12);
-                for (std::size_t variant = 0; variant < 4U; ++variant) {
+                for (std::size_t variant = 0; variant < variants.size(); ++variant) {
                     SCOPED_TRACE("optimized=" + std::to_string(variant));
                     CpuResult actual;
-                    ASSERT_EQ(detectors[mode * 4U + variant].detect(image, &actual, &message),
+                    ASSERT_EQ(detectors[mode][variant].detect(image, &actual, &message),
                               Status::kOk)
                             << message;
                     expect_same_detections(actual, expected);

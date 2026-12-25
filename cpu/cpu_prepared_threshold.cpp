@@ -7,7 +7,8 @@ namespace {
 bool compatible_routes(const CpuOptions& options) {
     return options.prepared_threshold_masks_ && options.multiwindow_threshold_ &&
            options.filtered_contours_ && !options.simple_contours_ &&
-           !options.component_prefilter_ && !options.component_candidates_;
+           !options.component_prefilter_ && !options.compact_component_prefilter_ &&
+           !options.component_candidates_;
 }
 bool compatible_geometry(const CpuOptions& options, const DetectorConfig& config) {
     return !config.use_aruco3_detection_ && !options.decode_at_source_resolution_ &&
