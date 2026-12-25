@@ -127,6 +127,7 @@ Ordered retains history across all 24 frames.
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | DGX Spark | 433 | 1,606 | 1,511 | 8,093 | 245 | 376 | 365 | 2,355 |
+| Jetson Orin NX | 171 | 512 | 499 | 2,431 | 88 | 124 | 120 | 761 |
 | Jetson AGX Orin | 195 | 533 | 524 | 2,476 | 93 | 124 | 120 | 722 |
 | Jetson AGX Thor | 241 | 825 | 769 | 4,003 | 100 | 153 | 145 | 826 |
 | Xeon w7-3565X | 372 | 926 | 906 | 4,897 | 184 | 210 | 203 | 1,420 |

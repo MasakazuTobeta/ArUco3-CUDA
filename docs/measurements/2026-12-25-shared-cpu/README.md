@@ -7,8 +7,9 @@ Compare TriOrb 512 Arc, ArUco MIP 36h12 and AprilTag 36h11 with the same CPU sea
 ## Scope
 
 Revision `534b106`, GCC 13.3 Release, OpenCV 4.14.0, one pinned core
-(Arm core 6, x86 core 2). DGX Spark used the steady build. The other five
+(Arm core 6, x86 core 2). DGX Spark used the steady build. The other six
 hosts used the standalone build with `-march=armv8.2-a` on Jetson.
+The Orin NX trial ran on a shared Jetson with a portable build prepared on DGX Spark.
 All project runs used `sampled_square_stride_px_ = 3`.
 OpenCV used ArUco3 with subpixel refinement and the corresponding dictionary,
 including the custom Arc dictionary. AprilTag results here use the shared CPU
@@ -43,13 +44,14 @@ No history includes the video reset before each frame. Ordered includes the
 initial scan and uses a 12-frame refresh interval. Input hashes matched across
 all hosts and modes for each dictionary, scene and resolution.
 
-[TriOrb 512 Arc results for the six targets](../../../README.md#triorb-512-arc)
+[TriOrb 512 Arc results for the seven hosts](../../../README.md#triorb-512-arc)
 
 #### ArUco MIP 36h12
 
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | DGX Spark | 434 | 1,629 | 1,511 | 8,348 | 245 | 382 | 371 | 2,368 |
+| Jetson Orin NX | 171 | 510 | 498 | 2,437 | 87 | 126 | 121 | 775 |
 | Jetson AGX Orin | 195 | 535 | 519 | 2,484 | 94 | 127 | 122 | 730 |
 | Jetson AGX Thor | 243 | 854 | 769 | 4,019 | 126 | 155 | 212 | 832 |
 | Xeon w7-3565X | 373 | 932 | 919 | 4,936 | 185 | 212 | 206 | 1,453 |
@@ -61,6 +63,7 @@ all hosts and modes for each dictionary, scene and resolution.
 | CPU host | 720p OpenCV | 720p single image | 720p no history | 720p ordered | 4K OpenCV | 4K single image | 4K no history | 4K ordered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | DGX Spark | 433 | 1,608 | 1,514 | 8,339 | 244 | 383 | 370 | 2,392 |
+| Jetson Orin NX | 170 | 511 | 499 | 2,442 | 87 | 126 | 122 | 776 |
 | Jetson AGX Orin | 194 | 534 | 523 | 2,508 | 94 | 127 | 122 | 738 |
 | Jetson AGX Thor | 241 | 858 | 754 | 4,126 | 100 | 155 | 148 | 840 |
 | Xeon w7-3565X | 373 | 925 | 930 | 4,893 | 183 | 212 | 206 | 1,438 |
