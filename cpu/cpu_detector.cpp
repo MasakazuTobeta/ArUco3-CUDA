@@ -744,7 +744,9 @@ Status CpuDetector::Impl::initialize(const std::string& dictionary_name,
             }
         }
         this->source_dictionary_.clear();
-        if (options.shared_square_payload_)
+        // Arc rounds cell corners but preserves the center of every cell.
+        if (options.shared_square_payload_ ||
+            (options.sampled_square_stride_px_ != 0 && dictionary_name == triorb::kName))
             prepare_source_dictionary(this->codes_, total_bits, this->source_dictionary_);
         const int side = (this->dictionary_.markerSize + 2 * config.marker_border_bits_) *
                          config.perspective_remove_pixel_per_cell_;
@@ -1250,7 +1252,7 @@ bool CpuDetector::Impl::decode_candidate(CandidateNode& node, std::size_t index,
     const auto native = [&](const std::vector<cv::Point2f>& corners) {
         return this->identify_square_payload(image, corners, source_scale, id, rotation);
     };
-    if (this->options_.shared_square_payload_ && try_contours(native))
+    if (!this->source_dictionary_.empty() && try_contours(native))
         return true;
 
     if (this->small_code_error_limit_ < 0)

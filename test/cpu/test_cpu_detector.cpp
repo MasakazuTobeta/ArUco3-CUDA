@@ -286,29 +286,54 @@ TEST_F(CpuDetectorTest, TriOrbArcMatchesOpenCvForAllIdsAndRotations) {
     }
 }
 
-TEST_F(CpuDetectorTest, TriOrbArcAppliesConfiguredCorrectionLimit) {
-    cv::Mat image(256, 256, CV_8UC1, cv::Scalar(255));
-    auto marker = aruco3cuda::triorb::render(511, 160);
-    const auto flip_cell = [&](int x) {
-        cv::Mat cell = marker(cv::Rect(20 * x, 60, 20, 20));
-        cv::bitwise_not(cell, cell);
-        marker.copyTo(image(cv::Rect(48, 48, 160, 160)));
-    };
+TEST_F(CpuDetectorTest, SampledSquareSearchReadsBlurredTriOrbArcCenters) {
+    CpuOptions options;
+    options.sampled_square_stride_px_ = 3;
     CpuDetector detector;
-    CpuResult actual;
-    ASSERT_EQ(detector.initialize("DICT_TRIORB_51", {}), Status::kUnsupportedDictionary);
-    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", {}), Status::kOk);
-    flip_cell(2);
-    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
-    EXPECT_TRUE(actual.ids_.empty());
-    DetectorConfig config;
-    config.error_correction_rate_ = 1.;
-    ASSERT_EQ(detector.initialize("DICT_TRIORB_512", config), Status::kOk);
-    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
-    EXPECT_EQ(actual.ids_, std::vector<int>{511});
-    flip_cell(4);
-    ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
-    EXPECT_TRUE(actual.ids_.empty());
+    ASSERT_EQ(detector.initialize(aruco3cuda::triorb::kName, {}, nullptr, options), Status::kOk);
+
+    // Foreshortening and blur mix adjacent cells near the rounded edges.
+    cv::Mat image(200, 200, CV_8UC1, cv::Scalar(255));
+    const cv::Rect box(80, 64, 36, 72);
+    cv::resize(aruco3cuda::triorb::render(42, 480), image(box), box.size(), 0, 0, cv::INTER_AREA);
+    cv::GaussianBlur(image, image, {}, 2.);
+    for (int turn = 0; turn < 4; ++turn) {
+        SCOPED_TRACE(turn);
+        CpuResult result;
+        ASSERT_EQ(detector.detect(image, &result), Status::kOk);
+        ASSERT_EQ(result.ids_, std::vector<int>{42});
+        cv::rotate(image, image, cv::ROTATE_90_CLOCKWISE);
+    }
+}
+
+TEST_F(CpuDetectorTest, TriOrbArcAppliesConfiguredCorrectionLimit) {
+    for (const int stride : {0, 3}) {
+        SCOPED_TRACE(stride);
+        CpuOptions options;
+        options.sampled_square_stride_px_ = stride;
+        cv::Mat image(256, 256, CV_8UC1, cv::Scalar(255));
+        auto marker = aruco3cuda::triorb::render(511, 160);
+        const auto flip_cell = [&](int x) {
+            cv::Mat cell = marker(cv::Rect(20 * x, 60, 20, 20));
+            cv::bitwise_not(cell, cell);
+            marker.copyTo(image(cv::Rect(48, 48, 160, 160)));
+        };
+        CpuDetector detector;
+        CpuResult actual;
+        ASSERT_EQ(detector.initialize("DICT_TRIORB_51", {}), Status::kUnsupportedDictionary);
+        ASSERT_EQ(detector.initialize("DICT_TRIORB_512", {}, nullptr, options), Status::kOk);
+        flip_cell(2);
+        ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+        EXPECT_TRUE(actual.ids_.empty());
+        DetectorConfig config;
+        config.error_correction_rate_ = 1.;
+        ASSERT_EQ(detector.initialize("DICT_TRIORB_512", config, nullptr, options), Status::kOk);
+        ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+        EXPECT_EQ(actual.ids_, std::vector<int>{511});
+        flip_cell(4);
+        ASSERT_EQ(detector.detect(image, &actual), Status::kOk);
+        EXPECT_TRUE(actual.ids_.empty());
+    }
 }
 
 TEST_F(CpuDetectorTest, changing_size_stride_and_pixels_never_reuses_stale_data) {
